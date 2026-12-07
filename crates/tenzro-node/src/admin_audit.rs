@@ -60,8 +60,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tracing::{error, info, warn};
 
-use tenzro_crypto::composite::{
-    CompositePublicKey, CompositeSignature, HybridSigner, PqPolicy, SignatureContext,
+use tenzro_crypto::account_signature::{
+    AccountPublicKey, AccountSignature, AccountSigner, SlhDsaPolicy, SignatureContext,
 };
 use tenzro_types::node_access::Surface;
 
@@ -310,7 +310,7 @@ pub struct Delegation {
     pub agent_name: String,
     /// The human or machine at the root of the delegation.
     pub controller_did: String,
-    /// What the root's authority rests on: `passkey` or `machine`.
+    /// What the root's authority rests on: `human` or `machine`.
     pub root_kind: String,
     /// The Terms version in force.
     pub terms_version: u64,
@@ -327,7 +327,7 @@ pub struct Delegation {
 pub struct Principal {
     /// The DID the access token proved.
     pub did: Option<String>,
-    /// What the DID is rooted in: `passkey` (a human), `machine`, or `None`
+    /// What the DID is rooted in: `human`, `machine`, or `None`
     /// for any other DID.
     pub root: Option<String>,
     /// `operator` or `policy_admin` when the DID administers this node.
@@ -445,10 +445,10 @@ pub struct Checkpoint {
     /// Hash of that record.
     pub covers_hash: String,
     /// The identity key that signed, when one did.
-    pub signer: Option<CompositePublicKey>,
+    pub signer: Option<AccountPublicKey>,
     /// The signature over [`checkpoint_message`], when the node holds a
     /// hardware identity key.
-    pub signature: Option<CompositeSignature>,
+    pub signature: Option<AccountSignature>,
 }
 
 /// The log opened by a starting node.
@@ -1176,7 +1176,7 @@ impl AdminAudit {
     fn write_checkpoint(
         &self,
         head: &mut Head,
-        signer: Option<&dyn HybridSigner>,
+        signer: Option<&dyn AccountSigner>,
     ) -> Result<(), String> {
         let covers_seq = head.next_seq.saturating_sub(1);
         let covers_hash = head.hash.clone();
@@ -1212,7 +1212,7 @@ impl AdminAudit {
     fn rotate_if_due(
         &self,
         head: &mut Head,
-        signer: Option<&dyn HybridSigner>,
+        signer: Option<&dyn AccountSigner>,
     ) -> Result<(), String> {
         let path = self.active_path();
         let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -1234,7 +1234,7 @@ impl AdminAudit {
     pub fn append(
         &self,
         entry: Entry,
-        signer: Option<&dyn HybridSigner>,
+        signer: Option<&dyn AccountSigner>,
     ) -> Result<(u64, String), String> {
         let mut head = self.head.lock();
         self.rotate_if_due(&mut head, signer)?;
@@ -1262,7 +1262,7 @@ impl AdminAudit {
     pub fn record_call(
         &self,
         call: Call,
-        signer: Option<&dyn HybridSigner>,
+        signer: Option<&dyn AccountSigner>,
     ) -> Result<u64, String> {
         let method = call.method.clone();
         let refused = matches!(call.decision, Decision::Refused { .. });
@@ -1316,7 +1316,7 @@ impl AdminAudit {
     }
 
     /// Record how an admitted call ended, and count it.
-    pub fn record_completion(&self, completion: Completion, signer: Option<&dyn HybridSigner>) {
+    pub fn record_completion(&self, completion: Completion, signer: Option<&dyn AccountSigner>) {
         let method = completion.method.clone();
         let outcome = match completion.outcome {
             Outcome::Ok => "ok",
@@ -1398,7 +1398,7 @@ impl AdminAudit {
     /// sequence number, every checkpoint covers a record in the chain and
     /// its signature verifies (under `identity`, this node's identity key,
     /// when given), and the log ends where this process last wrote.
-    pub fn verify(&self, identity: Option<&CompositePublicKey>) -> Verification {
+    pub fn verify(&self, identity: Option<&AccountPublicKey>) -> Verification {
         let mut v = Verification::default();
         let segments = match self.segments() {
             Ok(s) => s,
@@ -1492,12 +1492,12 @@ impl AdminAudit {
                                 cp.covers_seq,
                                 &cp.covers_hash,
                             );
-                            let verified = tenzro_crypto::composite::verify_composite(
+                            let verified = tenzro_crypto::account_signature::verify_account_signature(
                                 key,
                                 SignatureContext::AdminAuditCheckpoint,
                                 &message,
                                 sig,
-                                PqPolicy::WhenPresent,
+                                SlhDsaPolicy::WhenPresent,
                             )
                             .is_ok();
                             if !verified {
@@ -1572,7 +1572,7 @@ pub(crate) fn role_of(node: &TenzroNode, did: &str) -> Option<String> {
 
 fn root_of(did: &str) -> Option<String> {
     tenzro_types::agent_terms::RootKind::of(did).map(|k| match k {
-        tenzro_types::agent_terms::RootKind::Passkey => "passkey".to_string(),
+        tenzro_types::agent_terms::RootKind::Human => "human".to_string(),
         tenzro_types::agent_terms::RootKind::Machine => "machine".to_string(),
     })
 }
@@ -1646,7 +1646,7 @@ fn answer(id: Value, code: i32, message: String) -> JsonRpcResponse {
 }
 
 /// The identity key checkpoints are signed with.
-fn signer_of(node: &TenzroNode) -> Option<&dyn HybridSigner> {
+fn signer_of(node: &TenzroNode) -> Option<&dyn AccountSigner> {
     node.identity_signer().map(|s| s.as_ref())
 }
 
@@ -1988,7 +1988,7 @@ pub(crate) async fn handle_verify(node: &Arc<TenzroNode>) -> Result<Value, JsonR
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
 
     fn open(dir: &Path, cfg: &AdminConfig) -> AdminAudit {
         AdminAudit::open(dir, cfg, 1337).expect("open audit log")
@@ -2160,23 +2160,23 @@ mod tests {
             ..cfg()
         };
         let audit = open(dir.path(), &config);
-        let signer = TestHybridSigner::hybrid(3);
+        let signer = TestAccountSigner::new(3);
         for _ in 0..4 {
             audit
                 .record_call(
                     call("tenzro_stopModel", "did:a"),
-                    Some(&signer as &dyn HybridSigner),
+                    Some(&signer as &dyn AccountSigner),
                 )
                 .unwrap();
         }
-        let v = audit.verify(Some(HybridSigner::public_key(&signer)));
+        let v = audit.verify(Some(AccountSigner::public_key(&signer)));
         assert!(v.ok, "{:?}", v.problems);
         assert!(v.signed_checkpoints >= 2, "{v:?}");
         assert_eq!(v.unsigned_checkpoints, 0);
 
         // The same log checked against another node's key.
-        let other = TestHybridSigner::p256_only(4);
-        let v = audit.verify(Some(HybridSigner::public_key(&other)));
+        let other = TestAccountSigner::new(4);
+        let v = audit.verify(Some(AccountSigner::public_key(&other)));
         assert!(
             v.problems
                 .iter()
@@ -2199,7 +2199,7 @@ mod tests {
         line.hash = record_hash(&line.record).unwrap();
         l[at] = serde_json::to_string(&line).unwrap();
         rewrite(dir.path(), &l);
-        let v = audit.verify(Some(HybridSigner::public_key(&signer)));
+        let v = audit.verify(Some(AccountSigner::public_key(&signer)));
         assert!(
             v.problems
                 .iter()
@@ -2456,7 +2456,7 @@ mod tests {
             assert_eq!(c.decision, Decision::Admitted);
             assert_eq!(c.principal.did.as_deref(), Some(OPERATOR));
             assert_eq!(c.principal.role.as_deref(), Some("operator"));
-            assert_eq!(c.principal.root.as_deref(), Some("passkey"));
+            assert_eq!(c.principal.root.as_deref(), Some("human"));
             assert_eq!(c.source.client_ip.as_deref(), Some("127.0.0.1"));
             assert_eq!(c.source.peer.as_deref(), Some("127.0.0.1:53000"));
             assert_eq!(c.source.transport, Transport::Http);

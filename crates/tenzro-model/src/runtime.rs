@@ -30,7 +30,7 @@ use std::time::Instant;
 
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// Global singleton for the llama.cpp backend — can only be initialized once per process.
 static LLAMA_BACKEND: OnceLock<Arc<LlamaBackend>> = OnceLock::new();
@@ -688,6 +688,9 @@ enum LoadedEntry {
     /// The first stage of a layer pipeline across several machines; the rest
     /// of the model's blocks run on the other stages.
     Pipeline(Arc<crate::layer_pipeline::PipelineDriver>),
+    /// A model in the ds4 layout (Amazon Ergo), served in this process by the
+    /// Praecise engine's ds4 backend: one session, one request at a time.
+    Ds4(Arc<dyn crate::ds4_serve::Ds4Session>),
 }
 
 /// A loaded Multi-Token-Prediction drafter, keyed under the target's
@@ -1034,6 +1037,7 @@ impl ModelRuntime {
             LoadedEntry::Hosted(backend, ..) => self
                 .host
                 .release(model_id, crate::model_host::Engine::Hosted(*backend)),
+            LoadedEntry::Ds4(_) => self.host.release(model_id, crate::model_host::Engine::Ds4),
         }
         drop(entry);
         warn!("{model_id}: stopped while loading; the loaded weights were discarded");
@@ -1192,7 +1196,7 @@ impl ModelRuntime {
             .map_err(|denied| ModelError::InsufficientMemory {
                 model_id: model_id.to_string(),
                 required_mb: denied.requested_bytes / 1_048_576,
-                available_mb: denied.tier_available_bytes / 1_048_576,
+                available_mb: denied.binding_available_bytes() / 1_048_576,
             })?;
 
         if let Err(denied) =
@@ -1667,6 +1671,46 @@ impl ModelRuntime {
             .await
     }
 
+    /// Open the ds4 engine natively over `path`, within the resident memory
+    /// the node has left.
+    #[cfg(feature = "ds4")]
+    async fn load_native_ds4(
+        &self,
+        model_id: &str,
+        path: &Path,
+        context_length: Option<u32>,
+        ticket: LoadTicket,
+    ) -> Result<()> {
+        use praecise_runtime::ds4::native;
+        let budget = crate::memory_budget::global().available_in(crate::memory_budget::Tier::Resident);
+        let path = path.to_path_buf();
+        self.install_ds4(model_id, ticket, budget, move |plan| {
+            let mut options = native::OpenOptions::new(plan);
+            if let Some(context) = context_length {
+                options.context_size = context;
+            }
+            let engine = native::open(&path, &options)?;
+            Ok(Arc::new(engine) as Arc<dyn crate::ds4_serve::Ds4Session>)
+        })
+        .await
+    }
+
+    /// This build has no ds4 engine: the file cannot be served.
+    #[cfg(not(feature = "ds4"))]
+    #[allow(clippy::unused_async)]
+    async fn load_native_ds4(
+        &self,
+        model_id: &str,
+        _path: &Path,
+        _context_length: Option<u32>,
+        _ticket: LoadTicket,
+    ) -> Result<()> {
+        Err(ModelError::InvalidModel(format!(
+            "{model_id} is in the ds4 layout, and this build of the node has no ds4 engine \
+             (build with the `ds4` feature, or `ds4-cuda` on a CUDA machine)"
+        )))
+    }
+
     async fn load(
         &self,
         model_id: &str,
@@ -1696,6 +1740,20 @@ impl ModelRuntime {
         if self.load_ticket(model_id)?.0 != ticket.0 {
             return Err(Self::stopped_error(model_id));
         }
+        // A file in the ds4 layout is Amazon Ergo: served by the ds4 engine,
+        // which sizes its own memory. Routed before llama.cpp's admission,
+        // which would measure the whole file against the ledger.
+        if crate::ds4_serve::is_ds4_file(gguf_path) {
+            if adapter.is_some() {
+                return Err(ModelError::InvalidModel(format!(
+                    "{model_id} is served by the ds4 engine, which takes no adapter"
+                )));
+            }
+            return self
+                .load_native_ds4(model_id, gguf_path, context_length, ticket)
+                .await;
+        }
+
         // One engine per model: refused here, before any weights are read,
         // while an ONNX runtime holds it. Given back if the load fails.
         let claim = self
@@ -2215,6 +2273,8 @@ impl ModelRuntime {
                 // Releasing the claim below stops the runtime host once its
                 // last request ends, and returns its memory to the budget.
                 LoadedEntry::Hosted(backend, ..) => crate::model_host::Engine::Hosted(*backend),
+                // The claim is released below, after the session is dropped.
+                LoadedEntry::Ds4(_) => crate::model_host::Engine::Ds4,
                 LoadedEntry::Pipeline(driver) => {
                     driver.shutdown();
                     crate::model_host::Engine::Praecise
@@ -2282,7 +2342,7 @@ impl ModelRuntime {
             Some(entry) => {
                 if matches!(
                     entry.as_ref(),
-                    LoadedEntry::Hosted(..) | LoadedEntry::Pipeline(_)
+                    LoadedEntry::Hosted(..) | LoadedEntry::Pipeline(_) | LoadedEntry::Ds4(_)
                 ) {
                     return Err(ModelError::Other(format!(
                         "Cannot load drafter for `{target_model_id}`: target is served by a \
@@ -2493,7 +2553,7 @@ impl ModelRuntime {
             .clone();
         let _guard = self.track_inflight(model_id);
         match entry.as_ref() {
-            LoadedEntry::Hosted(..) | LoadedEntry::Pipeline(_) => Err(ModelError::InferenceError(
+            LoadedEntry::Hosted(..) | LoadedEntry::Pipeline(_) | LoadedEntry::Ds4(_) => Err(ModelError::InferenceError(
                 "commitment verification needs the model on the serial or the batch engine"
                     .to_string(),
             )),
@@ -2636,6 +2696,136 @@ impl ModelRuntime {
             &recomputed,
             tolerance,
         ))
+    }
+
+    /// Run a chat turn on the ds4 engine and await its result, optionally
+    /// streaming text pieces through `token_tx`. The engine is driven on a
+    /// blocking thread. Dropping the returned future (a client that went away),
+    /// a dropped `token_tx` receiver, or `cancel` stops the request at its next
+    /// step; a second request while one runs is refused as busy.
+    async fn run_ds4(
+        session: &Arc<dyn crate::ds4_serve::Ds4Session>,
+        system: Option<String>,
+        prompt: String,
+        config: &GenerationConfig,
+        token_tx: Option<tokio::sync::mpsc::Sender<String>>,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<InferenceResult> {
+        let session = Arc::clone(session);
+        let config = config.clone();
+        // The caller's flag (a spot request's yield flag) when given, else our
+        // own; raised if this future is dropped before the request returns.
+        let flag = cancel.unwrap_or_default();
+        let on_drop = CancelOnDrop::new(Arc::clone(&flag));
+        let result = tokio::task::spawn_blocking(move || {
+            crate::ds4_serve::run_blocking(&*session, system, prompt, &config, token_tx, &flag)
+        })
+        .await
+        .map_err(|e| ModelError::InferenceError(format!("spawn_blocking: {e}")))?;
+        on_drop.disarm();
+        result
+    }
+
+    /// Serve the ds4-layout file at `path` (Amazon Ergo) in this process.
+    /// `budget_bytes` is the memory the engine is planned within and claims
+    /// in the node's ledger; `open` builds the session from that plan, on a
+    /// blocking thread. A failed open leaves ds4's process-wide state
+    /// unusable: the node is then marked as needing a restart for this
+    /// backend ([`crate::ds4_serve::restart_required`]) and every later load
+    /// is refused with that reason.
+    async fn install_ds4<F>(
+        &self,
+        model_id: &str,
+        ticket: LoadTicket,
+        budget_bytes: u64,
+        open: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(
+                praecise_runtime::ds4::MemoryPlan,
+            ) -> std::result::Result<
+                Arc<dyn crate::ds4_serve::Ds4Session>,
+                praecise_runtime::ds4::Ds4Error,
+            > + Send
+            + 'static,
+    {
+        if crate::ds4_serve::restart_required() {
+            return Err(ModelError::InferenceError(format!(
+                "cannot load {model_id}: an earlier ds4 open failed in this process, so the \
+                 ds4 engine cannot open again until the node is restarted"
+            )));
+        }
+        let plan = praecise_runtime::ds4::plan_memory(budget_bytes, None).map_err(|e| match e {
+            praecise_runtime::ds4::Ds4Error::BudgetTooSmall { budget, needed } => {
+                ModelError::InsufficientMemory {
+                    model_id: model_id.to_string(),
+                    required_mb: needed / 1_048_576,
+                    available_mb: budget / 1_048_576,
+                }
+            }
+            other => crate::ds4_serve::map_error(other),
+        })?;
+        // One engine per model, and the plan's memory reserved in the ledger;
+        // both are given back if the open fails.
+        let claim = self.host.claim_reserving(
+            model_id,
+            crate::model_host::Engine::Ds4,
+            plan.claim_bytes(),
+        )?;
+        info!(
+            "Opening {model_id} on the ds4 engine: {} MiB resident, {} MiB expert cache",
+            plan.gpu_vram_bytes / 1_048_576,
+            plan.cache_bytes / 1_048_576
+        );
+        let started = Instant::now();
+        let session = tokio::task::spawn_blocking(move || open(plan))
+            .await
+            .map_err(|e| ModelError::InferenceError(format!("spawn_blocking: {e}")))?
+            .map_err(|e| {
+                crate::ds4_serve::mark_failed_open();
+                error!("{model_id}: the ds4 open failed; the node must be restarted before ds4 can open again: {e}");
+                ModelError::InferenceError(format!(
+                    "ds4 could not open {model_id}: {e}; the node must be restarted before the ds4 engine can open again"
+                ))
+            })?;
+        if let Err(entry) = self.install(model_id, ticket, LoadedEntry::Ds4(session)) {
+            return Err(self.discard(model_id, entry));
+        }
+        claim.commit();
+        info!(
+            "Loaded model {model_id} on the ds4 engine in {:.1}s",
+            started.elapsed().as_secs_f64()
+        );
+        Ok(())
+    }
+
+    /// Load a ds4-layout model with a caller-supplied opener. The node loads
+    /// through [`Self::load_model_with_context`], which opens the native
+    /// engine; this entry point exists so another core (a test's) can stand
+    /// in for ds4.
+    pub async fn load_ds4_with<F>(&self, model_id: &str, budget_bytes: u64, open: F) -> Result<()>
+    where
+        F: FnOnce(
+                praecise_runtime::ds4::MemoryPlan,
+            ) -> std::result::Result<
+                Arc<dyn crate::ds4_serve::Ds4Session>,
+                praecise_runtime::ds4::Ds4Error,
+            > + Send
+            + 'static,
+    {
+        let ticket = self.load_ticket(model_id)?;
+        let load_lock = self.load_lock(model_id);
+        let _load_guard = load_lock.lock().await;
+        if self.is_loaded(model_id) {
+            return Ok(());
+        }
+        self.install_ds4(model_id, ticket, budget_bytes, open).await
+    }
+
+    /// Whether a ds4 open failed in this process, so the node must be
+    /// restarted before it can serve a ds4 model.
+    pub fn ds4_restart_required(&self) -> bool {
+        crate::ds4_serve::restart_required()
     }
 
     /// Run a prompt on a hosted engine and await its result, optionally
@@ -2952,6 +3142,9 @@ impl ModelRuntime {
             LoadedEntry::Hosted(_, model, _) => {
                 Self::run_hosted(model, BatchPrompt::Raw(prompt.to_string()), config, None).await
             }
+            LoadedEntry::Ds4(session) => {
+                Self::run_ds4(session, None, prompt.to_string(), config, None, None).await
+            }
             LoadedEntry::Pipeline(driver) => {
                 driver
                     .generate(BatchPrompt::Raw(prompt.to_string()), config, None, None)
@@ -3051,6 +3244,11 @@ impl ModelRuntime {
                 let mut config = turn.config;
                 config.reasoning_tx = reasoning_tx;
                 Self::run_hosted(model, BatchPrompt::Raw(turn.prompt), &config, token_tx).await
+            }
+            LoadedEntry::Ds4(session) => {
+                let (system, prompt) =
+                    crate::ds4_serve::turn_from_messages(messages, !tools.is_empty())?;
+                Self::run_ds4(session, system, prompt, config, token_tx, yield_flag).await
             }
             LoadedEntry::Pipeline(driver) => {
                 let turn = render_turn(
@@ -3221,6 +3419,8 @@ impl ModelRuntime {
         let template = match entry.as_ref() {
             LoadedEntry::Batched(engine) => engine.chat_template().cloned(),
             LoadedEntry::Hosted(_, _, template) => template.clone(),
+            // ds4 renders the model's own template inside the engine.
+            LoadedEntry::Ds4(_) => None,
             LoadedEntry::Pipeline(driver) => driver.chat_template().cloned(),
             LoadedEntry::Serial(model_mutex) => {
                 ChatTemplateSource::from_model(&model_mutex.lock().await.model).ok()
@@ -3363,6 +3563,9 @@ impl ModelRuntime {
             LoadedEntry::Pipeline(_) => Err(ModelError::InferenceError(format!(
                 "model {model_id} is served across a layer pipeline, which takes text only"
             ))),
+            LoadedEntry::Ds4(_) => Err(ModelError::InferenceError(format!(
+                "model {model_id} is served by the ds4 engine, which takes text only"
+            ))),
             LoadedEntry::Batched(engine) => {
                 if !self.media_capable.contains(model_id) {
                     return Err(ModelError::InferenceError(format!(
@@ -3489,6 +3692,17 @@ impl ModelRuntime {
                     BatchPrompt::Raw(prompt.to_string()),
                     config,
                     Some(token_tx),
+                )
+                .await
+            }
+            LoadedEntry::Ds4(session) => {
+                Self::run_ds4(
+                    session,
+                    None,
+                    prompt.to_string(),
+                    config,
+                    Some(token_tx),
+                    None,
                 )
                 .await
             }

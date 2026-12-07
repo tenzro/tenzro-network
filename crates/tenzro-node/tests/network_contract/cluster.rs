@@ -35,7 +35,7 @@ use iroh::endpoint::{Builder, presets};
 use iroh::protocol::{Router, RouterBuilder};
 use iroh::tls::CaTlsConfig;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl};
-use tenzro_device_key::HardwareSigner;
+use tenzro_iroh::MachineKey;
 use tenzro_iroh::discovery::{ALPN_DISCOVERY, DiscoveryProtocol, DiscoveryRequest, ask};
 use tenzro_iroh::gossip::{ALPN_GOSSIP, GossipGate, GossipTransport};
 use tenzro_iroh::identity_record::BootIdentity;
@@ -101,7 +101,7 @@ pub const TOPOLOGY: [Reach; 4] = [
 pub struct Identity {
     pub transport: Arc<IdentityTransport>,
     pub did: String,
-    signer: &'static dyn HardwareSigner,
+    signer: &'static dyn MachineKey,
     /// Whether the node publishes its record (a node that serves nothing and
     /// publishes nothing only learns).
     publishes: bool,
@@ -184,40 +184,28 @@ fn attach_gossip(
     (Gossip { layer }, router)
 }
 
-/// The machine keys of an identified cluster: one key per node, opened once
-/// per process so concurrent tests do not race to create them. A host with a
-/// TPM holds them in it. A host without one is admitted all the same: each
-/// node's key is then held by a provider, reached through the key holder
-/// whose socket for node `i` is `$TENZRO_TEST_KEY_HOLDER_DIR/node-{i}.sock`
-/// (the same delegated path a TPM-less node runs on).
-fn machine_signers(count: usize) -> Vec<&'static dyn HardwareSigner> {
+/// A software ML-DSA-65 key standing in for a machine's key.
+struct TestMachineKey(tenzro_crypto::pq::MlDsaSigningKey);
+
+impl MachineKey for TestMachineKey {
+    fn public_key(&self) -> tenzro_iroh::IrohResult<Vec<u8>> {
+        Ok(self.0.verifying_key_bytes().to_vec())
+    }
+    fn sign(&self, context: &'static [u8], message: &[u8]) -> tenzro_iroh::IrohResult<Vec<u8>> {
+        Ok(self.0.sign(context, message))
+    }
+}
+
+/// The machine keys of an identified cluster: one software key per node,
+/// made once per process so concurrent tests share them.
+fn machine_signers(count: usize) -> Vec<&'static dyn MachineKey> {
     static OPEN: Mutex<()> = Mutex::new(());
     let _guard = OPEN.lock().unwrap_or_else(|e| e.into_inner());
-    let holders = std::env::var_os("TENZRO_TEST_KEY_HOLDER_DIR").map(std::path::PathBuf::from);
     (0..count)
         .map(|i| {
-            let label = format!("network-contract-{i}");
-            let signer: Box<dyn HardwareSigner> =
-                if tenzro_device_key::signer::platform_backend().is_some() {
-                    tenzro_device_key::signer::open_or_create(&label).unwrap_or_else(|e| {
-                        panic!("the machine key of node {i} does not open in this host's TPM: {e}")
-                    })
-                } else if let Some(dir) = &holders {
-                    let config = tenzro_node::remote_tpm::RemoteConfig {
-                        label,
-                        key_holder: dir.join(format!("node-{i}.sock")),
-                    };
-                    Box::new(tenzro_node::remote_tpm::open(&config).unwrap_or_else(|e| {
-                        panic!("the delegated machine key of node {i} does not open: {e}")
-                    }))
-                } else {
-                    panic!(
-                        "an identified cluster needs a machine key per node: this host has no TPM, \
-                         so set TENZRO_TEST_KEY_HOLDER_DIR to the directory of the key holders \
-                         (node-N.sock) that reach a provider"
-                    )
-                };
-            let signer: &'static dyn HardwareSigner = Box::leak(signer);
+            let key = tenzro_crypto::pq::MlDsaSigningKey::from_seed(&[i as u8 + 1; 32])
+                .expect("a 32-byte seed");
+            let signer: &'static dyn MachineKey = Box::leak(Box::new(TestMachineKey(key)));
             signer
         })
         .collect()
@@ -300,9 +288,7 @@ impl Cluster {
         let dids: Vec<String> = signers
             .iter()
             .map(|s| {
-                tenzro_types::did_derivation::machine_did(
-                    &s.public_key_sec1().expect("machine key"),
-                )
+                tenzro_types::did_derivation::machine_did(&s.public_key().expect("machine key"))
             })
             .collect();
         let port = tenzro_iroh::test_ports::tcp();
@@ -596,7 +582,7 @@ impl Cluster {
 
     /// Node `index`'s machine key, to sign records with in tests that
     /// publish a record of their own.
-    pub fn signer_of(&self, index: usize) -> &'static dyn HardwareSigner {
+    pub fn signer_of(&self, index: usize) -> &'static dyn MachineKey {
         self.nodes[index].identity().signer
     }
 }

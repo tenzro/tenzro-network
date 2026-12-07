@@ -173,6 +173,12 @@ webgpu = ["engine", "llama-cpp-2/webgpu"]
 blas = ["engine", "llama-cpp-2/blas"]
 # IBM Z zDNN — Telum on-chip AI accelerator.
 zdnn = ["engine", "llama-cpp-2/zdnn"]
+# The Praecise engine's ds4 backend: Amazon Ergo served in this process, with
+# the expert weights streamed from SSD. Off by default; `ds4-cuda` runs it on
+# NVIDIA GPUs and needs nvcc. A node built without it refuses a ds4-layout file
+# with a clear error.
+ds4 = ["engine", "praecise-runtime/ds4"]
+ds4-cuda = ["ds4", "praecise-runtime/ds4-cuda"]
 # CoreML execution provider for the ONNX runtimes on Apple machines. CUDA and
 # TensorRT come with the `cuda` feature above. Provider selection is in
 # the Praecise engine's praecise-onnx session module.

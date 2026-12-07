@@ -49,6 +49,8 @@ subtle = { workspace = true }
 # Post-quantum signature (NIST FIPS 204).
 ml-dsa = { workspace = true }
 libcrux-ml-dsa = { workspace = true }
+# Hash-based signature (NIST FIPS 205).
+slh-dsa = { workspace = true }
 tracing = { workspace = true }
 getrandom = { workspace = true }
 
@@ -62,8 +64,8 @@ getrandom = { workspace = true }
 getrandom_0_4 = { package = "getrandom", version = "0.4", features = ["std"] }
 
 [features]
-# In-memory P-256 keys for other crates' tests. Enable it only from
-# `[dev-dependencies]`: no release build may hold a P-256 key in software.
+# In-memory signing keys for other crates' tests. Enable it only from
+# `[dev-dependencies]`: no release build holds a signing key in software.
 test-keys = []
 
 [dev-dependencies]

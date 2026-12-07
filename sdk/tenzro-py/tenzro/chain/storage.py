@@ -24,7 +24,7 @@ from typing import Any, TypedDict
 
 from ..did_envelope import with_request_envelope
 from ..rpc import RpcClient
-from ..wallet import HybridSigner
+from ..wallet import AccountSigner
 
 
 class StoredObject(TypedDict):
@@ -68,7 +68,7 @@ class StorageClient:
         owner: str,
         data: bytes,
         owner_did: str,
-        signer: HybridSigner,
+        signer: AccountSigner,
         *,
         data_shards: int = 4,
         parity_shards: int = 2,
@@ -103,7 +103,7 @@ class StorageClient:
         self,
         object_id: str,
         reader_did: str,
-        signer: HybridSigner,
+        signer: AccountSigner,
         *,
         voucher: dict[str, Any] | None = None,
     ) -> bytes:

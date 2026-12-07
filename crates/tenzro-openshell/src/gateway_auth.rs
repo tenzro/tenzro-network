@@ -5,7 +5,8 @@
 //! - A bearer token the gateway signed: an OpenShell extension token (EdDSA
 //!   under the gateway's JWT key, `typ` [`EXTENSION_JWT_TYP`]) naming this
 //!   service's audience and the gateway's issuer, unexpired and at most an
-//!   hour long. The gateway sends one to each interceptor, and each sandbox's
+//!   hour long. EdDSA is the format OpenShell fixes for these tokens: an
+//!   external format, not Tenzro authority. The gateway sends one to each interceptor, and each sandbox's
 //!   supervisor sends its own, naming its sandbox, to each middleware.
 //! - Over a Unix socket, the process at the other end: it must run as the
 //!   gateway's user and, when the binary is named, be that binary. The

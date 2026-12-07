@@ -6,21 +6,23 @@ network is bounded. Every claim names the code that enforces it.
 
 ## 1. The guarantee
 
-> A break of classical cryptography alone (ECDSA over secp256k1 or P-256,
-> Ed25519, X25519) cannot forge a validator vote or certificate, move funds
-> from a Tenzro account, forge a bridge committee attestation, or read a
-> protected secret that Tenzro wraps.
+> A break of classical cryptography (ECDSA over secp256k1 or P-256, Ed25519,
+> X25519) cannot forge a validator vote or certificate, move funds from a
+> Tenzro account, forge a bridge committee attestation, or read a protected
+> secret that Tenzro wraps.
 
-"Alone" matters: the guarantee holds while the post-quantum primitive of each
-path holds. Breaking both legs of a path breaks the path. The exceptions are
-listed in section 4; they are places where the verifier is somebody else's
-(an external chain, a hardware vendor, a standard).
+No classical signature is an authority on Tenzro. The guarantee holds while
+ML-DSA-65 (and, where required, SLH-DSA-SHAKE-192s) holds, and key agreement
+holds while either X25519 or ML-KEM-768 holds. The exceptions are in section
+4: places where the verifier is somebody else's (an external chain, a
+hardware vendor, a standard).
 
 ### Primitives and parameter sets
 
 | Purpose | Primitive | Parameter set | Where |
 |---|---|---|---|
-| Signatures | ML-DSA (FIPS 204) | ML-DSA-65 by default; ML-DSA-87 for the optional validator scheme | `tenzro-types/src/signature_scheme.rs`, `tenzro-crypto/src/pq.rs` |
+| Signatures | ML-DSA (FIPS 204) | ML-DSA-65 | `tenzro-crypto/src/pq.rs`, `tenzro-crypto/src/account_signature.rs` |
+| Second signature on root objects | SLH-DSA (FIPS 205) | SLH-DSA-SHAKE-192s | `tenzro-crypto/src/slh_dsa.rs` |
 | Key encapsulation | ML-KEM (FIPS 203) | ML-KEM-768 | `tenzro-crypto/src/ml_kem768.rs` |
 | Hashing, commitments, MACs | SHA-256, SHA-512, Keccak-256, BLAKE3 | 256-bit and above (Grover leaves about 128-bit) | `tenzro-crypto/src/hash.rs` |
 | Symmetric encryption | AES-256-GCM | 256-bit keys | `tenzro-crypto/src/encryption.rs` |
@@ -34,201 +36,150 @@ accept, and a disagreement is an error that halts a validator
 likewise runs two implementations and refuses the exchange when they differ
 (`tenzro-crypto/src/ml_kem768.rs`).
 
-### Composition rule
+### Signature rule
 
-Where a classical primitive remains, it is paired with a post-quantum one and
-**both legs are mandatory**: a signature verifies only if every leg verifies,
-a shared secret is derived from every exchange.
+- **Message.** A signature is FIPS 204 context-bound over a SHA-512 prehash
+  of the message under the domain `TenzroSignature2026`, with a context
+  string per use (for example `TENZRO-MLDSA65-SHA512`), so a signature made
+  for one use does not verify for another.
+- **Accounts.** An account address is the first 20 bytes of
+  SHA-256("tenzro/account" || 0x03 || ML-DSA-65 public key), padded to 32
+  bytes. An account key is an ML-DSA-65 key with an optional SLH-DSA key
+  (`AccountPublicKey`). Once an SLH-DSA key is enrolled, every signature from
+  the account must carry the SLH-DSA leg too, so the leg cannot be stripped
+  (`SlhDsaPolicy`).
+- **Root objects.** Release manifests, validator and validator-machine keys,
+  the identity root and its rotation, and bridge signers require both
+  ML-DSA-65 and SLH-DSA-SHAKE-192s. Votes, sessions, receipts and heartbeats
+  carry ML-DSA-65 alone.
 
-- **Signatures.** The composite is a conjunction. Validators sign the LAMPS
-  composite `COMPSIG-MLDSA65-ECDSA-P256-SHA512` (or the ML-DSA-87 / P-384
-  variant); accounts sign P-256 plus ML-DSA-65 over the transaction hash;
-  bridge committee members sign secp256k1 plus ML-DSA-65 over the attestation
-  digest. A verifier that sees one leg valid and the other missing or invalid
-  refuses.
-- **Key agreement and key wrapping.** The secret is
-  `HKDF-SHA256(ikm = X25519 secret || ML-KEM-768 secret, salt = SHA-256(domain || recipient key fingerprint || sender X25519 share || ML-KEM-768 ciphertext || context))`,
-  domain-separated per use (`tenzro-crypto/src/hybrid_seal.rs`). Reading the
-  wrapped value needs both exchanges broken; a changed share, ciphertext or
-  context derives a different key. Transport (TLS 1.3 `X25519MLKEM768`) and
-  the consensus channels use the same shape (`tenzro-iroh/src/identity_transport.rs`,
-  `tenzro-consensus/src/channel.rs`).
-- **Proof systems.** The canonical proof is the STARK; the Groth16 wrap over
-  BN254 is optional, is labelled classical-assumption wherever it is exposed,
-  and is not the default form (`ProofForm::default()` is `Stark`).
+### Key agreement
+
+The secret is
+`HKDF-SHA256(ikm = X25519 secret || ML-KEM-768 secret, salt = SHA-256(domain || recipient key fingerprint || sender X25519 share || ML-KEM-768 ciphertext || context))`,
+domain-separated per use (`tenzro-crypto/src/hybrid_seal.rs`). Reading the
+wrapped value needs both exchanges broken; a changed share, ciphertext or
+context derives a different key. Transport (TLS 1.3 `X25519MLKEM768`) and
+the consensus channels use the same shape (`tenzro-iroh/src/identity_transport.rs`,
+`tenzro-consensus/src/channel.rs`).
+
+### Proof systems
+
+The canonical proof is the STARK; the Groth16 wrap over BN254 is optional,
+is labelled classical-assumption wherever it is exposed, and is not the
+default form (`ProofForm::default()` is `Stark`).
 
 ## 2. What each path guarantees
 
 | Path | Guarantee | Enforced in |
 |---|---|---|
-| Validator votes, session certificates, registration, epoch handover | Composite signature, both legs mandatory | `tenzro-finality/src/key.rs` (verify requires both), `tenzro-consensus/src/validator_key.rs`, `tenzro-consensus/src/core.rs` |
-| Consensus channels between validators | X25519 + ML-KEM-768 into HKDF, handshake signed by composite session keys | `tenzro-consensus/src/channel.rs` |
-| Account transactions and every other message an account signs (payment authorizations, escrow vouchers, payer signatures, settlement preferences, owner-signed RPC actions, smart-account validators, root approvals of agent terms) | P-256 and ML-DSA-65 both required; an account with no ML-DSA-65 key enrolled signs nothing until it enrols one (the first transaction of a new sender is its enrolment; `tenzro pq-hybrid enroll`) | `tenzro-vm/src/account_keys.rs` (`pq_key_for`), `tenzro-vm/src/runtime.rs`, `tenzro-node/src/event_loop.rs` (`verify_transaction_pq_leg`) |
-| Bridge deliveries (inbound to Tenzro) | Each committee member counts only with a valid secp256k1 and ML-DSA-65 signature; a member without an ML-DSA-65 key cannot be seated | `tenzro-bridge/src/route/attestation.rs` (`verify_committee`, `dual_signers`), `tenzro-types/src/bridge_route.rs` |
-| Bridge equivocation evidence | Needs both legs of the member on both deliveries | `tenzro-vm/src/native/bridge_committee.rs` (`report_equivocation`) |
-| Node-to-node RPC authentication (A2A, MCP, MoE) | Both hardware keys (P-256 and ML-DSA-65) sign the TLS exporter on every connection; a peer without a verified ML-DSA-65 binding is refused both ways | `tenzro-iroh/src/pq_endpoint.rs`, `tenzro-iroh/src/resolver.rs` |
+| Validator votes, session certificates, epoch handover | ML-DSA-65 signature | `tenzro-finality/src/key.rs`, `tenzro-consensus/src/validator_key.rs`, `tenzro-consensus/src/core.rs` |
+| Validator and validator-machine registration | ML-DSA-65 and SLH-DSA-SHAKE-192s, both required | `tenzro-finality/src/key.rs`, `tenzro-vm/src/keystore.rs` |
+| Consensus channels between validators | X25519 + ML-KEM-768 into HKDF, handshake signed by ML-DSA-65 session keys | `tenzro-consensus/src/channel.rs` |
+| Account transactions and every other message an account signs (payment authorizations, escrow vouchers, payer signatures, settlement preferences, owner-signed RPC actions, smart-account validators, root approvals of agent terms) | ML-DSA-65; the SLH-DSA leg too once enrolled. A person enrols the keys derived from a passkey with `tenzro_enrollAccountKey`; `AccountKeysOp::RequireSlhDsaLeg` makes the SLH-DSA leg mandatory | `tenzro-crypto/src/account_signature.rs`, `tenzro-vm/src/account_keys.rs`, `tenzro-vm/src/runtime.rs` |
+| Bridge deliveries (inbound to Tenzro) | Each committee member counts only with a valid ML-DSA-65 signature and its SLH-DSA signature; a member without both keys cannot be seated | `tenzro-bridge/src/route/attestation.rs`, `tenzro-types/src/bridge_route.rs` |
+| Node-to-node RPC authentication (A2A, MCP, MoE) | The ML-DSA-65 key signs the TLS exporter on every connection; a peer without a verified ML-DSA-65 binding is refused both ways. The iroh Ed25519 endpoint id names the peer and carries no authority | `tenzro-iroh/src/pq_endpoint.rs`, `tenzro-iroh/src/resolver.rs` |
 | Key wraps (model content keys, provider content key, node credentials, session continuity, brokered agent credentials) | Envelope version 2, hybrid X25519 + ML-KEM-768 | `tenzro-crypto/src/encryption.rs`, `tenzro-model/src/sealed.rs`, `tenzro-tee/src/key_release.rs`, `tenzro-node/src/credentials.rs` |
 | TEE key release | Content key sealed to a hybrid key the attested environment made in memory | `tenzro-crypto/src/hybrid_seal.rs`, `tenzro-tee/src/key_release.rs` |
-| Identity | Registration is refused for hardware with no ML-DSA-65 key, and its proof must carry the ML-DSA-65 leg; DID documents (including the node's own) list an ML-DSA-65 method first; KERI logs take ML-DSA-65 keys by default | `tenzro-identity/src/document.rs`, `tenzro-identity/src/w3c.rs`, `tenzro-identity/src/keri.rs` |
+| Identity | Registration and rotation carry ML-DSA-65 and SLH-DSA-SHAKE-192s signatures; DID documents list an ML-DSA-65 method first; KERI logs take ML-DSA-65 keys | `tenzro-identity/src/document.rs`, `tenzro-identity/src/w3c.rs`, `tenzro-identity/src/keri.rs` |
 | Finality proofs | STARK is the default form | `tenzro-zk/src/finality_proof.rs` |
 
 ## 3. Every key and signature use
 
-PQ status: **hybrid** = classical and ML-DSA/ML-KEM both mandatory;
-**PQ** = post-quantum only or hash-based; **classical (reason)** = the
-verifier is outside Tenzro or the key lives in hardware that has no
-post-quantum operation; **symmetric** = a 256-bit symmetric key.
+PQ status: **PQ** = post-quantum only or hash-based; **hybrid** = a classical
+and a post-quantum exchange both feed the secret; **external format (reason)**
+= the verifier is outside Tenzro and the format fixes the algorithm, with no
+authority on Tenzro; **symmetric** = a 256-bit symmetric key.
 
 | Use | Key or scheme | PQ status |
 |---|---|---|
-| Validator checkpoint votes, certificates | ML-DSA-65 + ECDSA P-256 composite (or ML-DSA-87 + P-384), TPM-held | hybrid |
-| Validator registration, endpoint announcements | same composite | hybrid |
-| Machine records (batch roots, receipts, attestations, announcements) | machine P-256 + ML-DSA-65; the ML-DSA leg is required from `records.pq_leg_required_from_ms` (governed, genesis sets it) | hybrid once the governed time passes; classical before (see section 5) |
-| Session keys (stored records) | Ed25519 + ML-DSA-65, certified by the hardware identity | hybrid from `session.hybrid_records_from_ms` |
-| Account transactions | P-256 (passkey, TPM, Secure Enclave) + ML-DSA-65 | hybrid |
-| EVM-standard transactions (`TransactionType` external) | secp256k1 ECDSA, verified by the EVM standard | classical (external standard); see section 4 |
-| Passkey assertions (WebAuthn) | P-256 | classical (authenticator limit), paired with the ML-DSA-65 leg on accounts |
-| Bridge committee attestations | secp256k1 + ML-DSA-65 per member, Keccak digest | hybrid |
-| Bridge outbound records, committee handovers | secp256k1 only, because the contract on the external chain verifies them | classical (external verifier) |
-| Bridge light clients (Ethereum BLS sync committee, Tendermint Ed25519, Bitcoin, Solana, Stellar, Sui, Aptos, TON) | each chain's own signatures | classical (external chain), capped by `NetworkMintLimits::classical` |
-| Node-to-node transport key exchange | `X25519MLKEM768` | hybrid |
-| Node-to-node authentication (RPC ALPNs) | iroh Ed25519 + P-256 + ML-DSA-65 over the TLS exporter | hybrid |
-| Node-to-node authentication (block sync, state sync, gossip, blobs, inference requests) | iroh Ed25519 under the hybrid key exchange | classical authentication (see section 5) |
-| Consensus channels | X25519 + ML-KEM-768 + composite session signatures + BLAKE3 MACs | hybrid |
+| Validator checkpoint votes, certificates | ML-DSA-65 | PQ |
+| Validator and validator-machine registration, endpoint announcements | ML-DSA-65 + SLH-DSA-SHAKE-192s | PQ |
+| Machine records (batch roots, receipts, attestations, announcements) | ML-DSA-65 | PQ |
+| Session keys (stored records), heartbeat keys | ML-DSA-65, certified by the owning identity | PQ |
+| Account transactions | ML-DSA-65; SLH-DSA-SHAKE-192s too once enrolled | PQ |
+| Device keys | ML-DSA-65; the SLH-DSA machine key is derived for machine registration | PQ |
+| EVM-standard transactions (`TransactionType` external) | secp256k1 ECDSA, verified by the EVM standard | external format (section 4) |
+| Passkey assertions (WebAuthn) | P-256, Ed25519 or RSA as the authenticator provides; login and unlock only. WebAuthn PRF output derives the ML-DSA-65 and SLH-DSA keys in the browser (`@noble/post-quantum`) | external format (authenticator) |
+| Bridge committee attestations | ML-DSA-65 + SLH-DSA-SHAKE-192s per member, Keccak digest | PQ |
+| Bridge outbound records, committee handovers | the destination chain's signature (for example secp256k1), because the contract on the external chain verifies it | external format (external verifier) |
+| Bridge light clients (Ethereum BLS sync committee, Tendermint Ed25519, Bitcoin, Solana, Stellar, Sui, Aptos, TON) | each chain's own signatures | external format (external chain), capped by `NetworkMintLimits::classical` |
+| Node-to-node transport key exchange (endpoints, relays, the app transport) | `X25519MLKEM768` only; a peer offering X25519 alone fails the handshake | hybrid |
+| Node-to-node authentication | ML-DSA-65 over the TLS exporter; the iroh Ed25519 endpoint id is a transport id that names the peer | PQ |
+| Consensus channels | X25519 + ML-KEM-768 + ML-DSA-65 session signatures + BLAKE3 MACs | hybrid |
 | Hybrid seal / key release | X25519 + ML-KEM-768 into HKDF-SHA256, AES-256-GCM | hybrid |
 | Key wraps at rest | envelope v2, X25519 + ML-KEM-768 | hybrid |
 | Wallet keystore | Argon2id + AES-256-GCM | symmetric |
-| Agent HTTP signatures (RFC 9421) | P-256 in the serving machine's TPM | classical (RFC 9421 verifiers outside Tenzro) |
-| Agent actions on chain (`AgentAct`) | serving node's hardware key for the agent; root approval is the controller's passkey or TPM key | hybrid where the keystore enrolled ML-DSA-65 (`RequireAgentPqLeg`) |
-| Identity rotation | `PqRotation` moves the governing key to ML-DSA-65 | PQ |
-| DID documents (including the node's own) | ML-DSA-65 method listed first | hybrid |
-| KERI events | ML-DSA-65 keys by default; Ed25519 only in an interoperating log | PQ (default) |
+| Agent HTTP signatures (RFC 9421) | the algorithm the RFC 9421 verifier accepts | external format |
+| DPoP proofs | the algorithm the resource server accepts | external format |
+| Agent actions on chain (`AgentAct`) | ML-DSA-65 of the agent's account; root approval is the controller's ML-DSA-65 signature | PQ |
+| Identity rotation | `tenzro_rotateIdentityKey`: ML-DSA-65 and SLH-DSA-SHAKE-192s signatures over a statement naming the DID, the old key, the new key and a sequence number. `IdentityKeyChange::Update` carries `version`, `ml_dsa` and `next_commitment` (SHA-256 of `tenzro/identity/next-key/v2`, the key length and the key) | PQ |
+| DID documents (including the node's own) | ML-DSA-65 method listed first | PQ |
+| KERI events | ML-DSA-65 keys | PQ |
 | Finality proofs | STARK | PQ (hash-based) |
-| Finality proof, Groth16 wrap | BN254 pairing | classical (discrete log); optional, for EVM verifiers |
-| Hash commitments, Merkle trees, VRF output mixing | SHA-256, Keccak-256, BLAKE3; Ed25519 VRF mixed with a hash commit-reveal | PQ (hash); the VRF alone is classical, the beacon keeps its hash secret |
+| Finality proof, Groth16 wrap | BN254 pairing | not post-quantum (discrete log); optional, for EVM verifiers; accepted on chain only beside the STARK of the same journal, never alone |
+| Hash commitments, Merkle trees, VRF output mixing | SHA-256, Keccak-256, BLAKE3; curve VRF mixed with a hash commit-reveal | PQ (hash); the VRF alone is not post-quantum, the beacon keeps its hash secret |
 | Channel vouchers on other chains | WOTS+ over SHA-256 under a Merkle root | PQ (hash-based) |
-| Release signing | cosign with a hardware (PKCS#11) key | classical (toolchain) |
-| TPM / Secure Enclave attestation | vendor P-256 / RSA certificate chains | classical (vendor roots) |
+| Update manifest (`tenzro-update/3`: targets, libraries, root) | ML-DSA-65 + SLH-DSA-SHAKE-192s, both required; `timestamp` ML-DSA-65 | PQ |
+| Release notice and artifact signatures | cosign with a hardware (PKCS#11) key | external format (toolchain) |
+| TPM / Secure Enclave attestation | vendor P-256 / RSA certificate chains | external format (vendor roots) |
 
 ## 4. What stays classical, and why
+
+None of these is an authority on Tenzro; each is a format another party
+verifies.
 
 1. **Hardware attestation roots.** A TPM endorsement certificate, a Secure
    Enclave attestation and a TEE quote are signed by the vendor with RSA or
    ECDSA. Tenzro verifies them (`tenzro-tee/src/tpm_attest.rs`) and cannot
-   change the vendor's algorithm. They bind a machine to a key; the key's use
-   on Tenzro is hybrid. A party that forges a vendor chain can claim a machine
-   is genuine hardware. It still cannot sign for that machine's ML-DSA key.
-2. **The P-256 leg of hardware keys.** TPM 2.0 and the Secure Enclave sign
-   P-256 natively. The ML-DSA leg is derived on demand from the same hardware
-   root (`tenzro-device-key/src/derive.rs`). The composite pairing is what
-   makes the pair safe: breaking P-256 yields half a signature.
+   change the vendor's algorithm. A party that forges a vendor chain can claim
+   a machine is genuine hardware. It still cannot sign for that machine's
+   ML-DSA-65 key.
+2. **Passkeys and hardware P-256 keys.** WebAuthn authenticators, TPM 2.0 and
+   the Secure Enclave sign P-256 natively. Their assertions are login, unlock
+   and attestation evidence. They are not account keys: the ML-DSA-65 and
+   SLH-DSA keys are derived from the hardware root or from WebAuthn PRF
+   output (`tenzro-device-key/src/derive.rs`).
 3. **External chains' own signatures.** Tenzro's acceptance of a bridge
    delivery is post-quantum (section 2). The external chain's finality (ECDSA,
    Ed25519, BLS12-381) is not Tenzro's to change. The classical ceiling
    (`NetworkMintLimits::classical`, defaults 500 TNZO per mint and 2,000 per
    epoch) bounds what a forged source chain can mint; each route's residual
    dependency is tabulated in `docs/BRIDGE.md`. Outbound records and handovers
-   are verified by contracts on those chains with secp256k1.
-4. **EVM-standard transactions.** A transaction type defined by an external
-   standard (an Ethereum-style transaction signed with secp256k1) is verified
-   by that standard (`tenzro-node/src/event_loop.rs`,
-   `tx_type.is_external()`). Funds held at an address controlled only by a
-   secp256k1 key are protected by secp256k1. A holder who wants the guarantee
-   uses a native account.
-5. **WebPKI certificates.** RPC and MCP endpoints presented to browsers use
+   are verified by contracts on those chains with their own signatures.
+4. **Foreign-chain transactions.** A transaction type defined by an external
+   standard (an Ethereum-style transaction signed with secp256k1, a Solana
+   transaction signed with Ed25519) is verified by that standard
+   (`tenzro-node/src/event_loop.rs`, `tx_type.is_external()`). Funds held at
+   an address controlled only by such a key are protected by that key. A
+   holder who wants the guarantee uses a native account.
+5. **HTTP and token formats.** RFC 9421 HTTP signatures and DPoP proofs use
+   the algorithms their verifiers accept.
+6. **iroh endpoint ids and VRF.** An iroh endpoint id is an Ed25519 transport
+   identifier that names a peer; authority comes from the ML-DSA-65 binding.
+   The VRF is a curve construction whose output is mixed with a hash secret.
+7. **WebPKI certificates.** RPC and MCP endpoints presented to browsers use
    classical certificates; the key exchange offered first is hybrid.
-6. **Release signing and published checksums.** Signing uses a hardware key
-   through the toolchain (`scripts/supply-chain/release.sh`).
+8. **Release signing and published checksums.** Cosign signing uses a hardware
+   key through the toolchain (`scripts/supply-chain/release.sh`); the update
+   manifests themselves are ML-DSA-65 and SLH-DSA signed.
 
-## 5. What is closed, and what remains
+## 5. What remains
 
-### Closed
-
-- **Account-signed messages beyond transactions.** Payment authorizations,
-  escrow vouchers, payer signatures (`tenzro-payments/src/payer_auth.rs`),
-  settlement preferences and the owner signature that authorizes an RPC
-  action on an address (`require_address_owner`) verify under `PqPolicy::Required`, as do the identity-key and passkey
-  smart-account validators and the root approvals of agent terms, step-ups,
-  revocations and remote grants. An account with no ML-DSA-65 key enrolled
-  signs none of these until it enrols one. The identity-key validator also
-  refuses to bind a key that has no ML-DSA-65 key, since no signature could
-  satisfy it.
-- **Identity registration.** `RegisterIdentity` is refused unless the
-  registration names an ML-DSA-65 key (or the controller has one enrolled)
-  and the proof carries an ML-DSA-65 leg that verifies against it. The
-  registry mirror refuses a replicated record with no ML-DSA-65 key. A
-  machine whose hardware root cannot derive an ML-DSA-65 key does not
-  register.
-- **The node's own DID document** lists the machine's ML-DSA-65 key as
-  `#pq-key-1`, ahead of the classical methods, like every other DID document.
-- **Where an account's ML-DSA-65 key comes from.** A TPM cannot hold ML-DSA
-  unless it implements TPM 2.0 library v1.85, and most do not. Where the
-  hardware implements ML-DSA, the key is created and used inside it. On every
-  other machine (and on a TPM-less machine that delegates to a TPM machine) the
-  key is derived from the machine's hardware-held derivation root for each
-  operation and wiped after it, under the label `<account key label>/ml-dsa-65`:
-  nothing is stored, the same machine always derives the same key, and without
-  the hardware there is no key. This is the way the consensus and machine
-  identity ML-DSA-65 keys are made. A validator's node account therefore has a
-  key to enrol on any machine with a hardware root, and its first transaction
-  is the enrolment.
-- **Where an account's ML-DSA-65 key comes from.** A TPM cannot hold ML-DSA
-  unless it implements TPM 2.0 library v1.85, and most do not. Where the
-  hardware implements ML-DSA, the key is created and used inside it. On every
-  other machine (and on a TPM-less machine that delegates to a TPM machine) the
-  key is derived from the machine's hardware-held derivation root for each
-  operation and wiped after it, under the label `<account key label>/ml-dsa-65`:
-  nothing is stored, the same machine always derives the same key, and without
-  the hardware there is no key. This is how the consensus and machine identity
-  ML-DSA-65 keys are made. A validator's node account therefore has a key to
-  enrol on any machine with a hardware root, and its first transaction is the
-  enrolment.
-- **Enrolment helpers.** The Rust, TypeScript and Python SDKs each have
-  `send_enrolling` / `sendEnrolling`, which enrols the hardware's ML-DSA-65 key
-  when a node answers that none is enrolled and sends the transaction again.
-
-### Remaining
-
-- **`records.pq_leg_required_from_ms`.** The default in
-  `tenzro-vm/src/governance.rs` is never; the launch genesis must set it to
-  zero once every launch machine holds ML-DSA-capable hardware. Machine
-  records still verify under `PqPolicy::WhenPresent` until then: usage
-  records and meter bond consent (`tenzro-vm/src/native/meter_bond.rs`),
-  reserve attestations and sensor readings (`tenzro-vm/src/native/evidence.rs`,
-  `tenzro-node/src/rpc.rs`), batch roots (`tenzro-crypto/src/batch.rs`),
-  session keys (`tenzro-crypto/src/session.rs`), trust policy attestors
-  (`tenzro-trust/src/policy.rs`) and TEE identity evidence
-  (`tenzro-tee/src/identity_evidence.rs`, machine attestation records).
-  Flipping these needs the machine side to sign with the leg first.
 - **Duty handover proofs.** `HandoverDuty` takes a Groth16 seal
   (`tenzro-types/src/duty.rs`); a STARK-verified duty needs a consensus rule
-  and a change to the finality guest, which this change does not touch.
+  and a change to the finality guest.
 - **TEE finality attestation.** `tenzro_attestFinalityProof` binds a Groth16
   wrap (`tenzro-node/src/zk_rpc.rs`); binding a STARK needs the report-data
   layout changed in `tenzro-zk`.
-- **EVM external transactions** (section 4, item 4): a secp256k1 transaction
-  is verified by the EVM standard and carries no ML-DSA-65 leg.
-- **Authentication on the other protocols.** Block sync, state sync, gossip,
-  blobs and inference requests have no versioned ALPN that carries the
-  ML-DSA proof yet; they authenticate with the iroh Ed25519 key under the
-  hybrid key exchange.
-- **Verifiers that check the ML-DSA-65 leg only when the key has one.** These
-  still use `PqPolicy::WhenPresent`: the device-signature check of sensor
-  evidence (`tenzro-vm/src/native/evidence.rs`), usage records of metered
-  bonds (`meter_bond.rs`), reserve attestations (`token.rs`), signed sealed-model
-  manifests (`tenzro-model/src/sealed.rs`), identity envelopes
-  (`tenzro-identity/src/envelope.rs`), session certificates, the operator
-  binding in `tenzro-trust`, the admin audit log, and the read-only
-  `tenzro_verifySignature`. A key that carries no ML-DSA-65 leg is accepted
-  there. Moving each to `Required` needs its signers to hold an enrolled key.
-- **Wrong-handover evidence** (`report_wrong_handover`) checks the secp256k1
-  signature the external contract verifies; it does not require the ML-DSA
-  leg, so a party that forges secp256k1 signatures could frame a committee
-  member by reporting a handover it never signed. Closing it needs a
-  committee handover format that carries both legs.
-- **The node DID document's proof** is a P-256 Data Integrity proof by the
-  machine key; the ML-DSA-65 method is listed in the document the P-256 proof
-  covers, and the document carries no ML-DSA-65 signature of its own.
+- **Outbound bridge handovers.** The destination contract verifies the
+  external chain's signature, so wrong-handover evidence rests on it.
+- **Verifiers that accept an absent SLH-DSA leg.** On ordinary accounts and
+  on keys that sign often (sessions, receipts, agent messages) the SLH-DSA leg
+  is checked when the key has one (`SlhDsaPolicy::WhenPresent`) and required
+  by `SlhDsaPolicy::Required` on root objects. An account that never enrols
+  an SLH-DSA key is protected by ML-DSA-65 alone.
+- **Open items of the migration** are listed in `docs/pq-migration-0.2.4.md`.
 
 ## 6. AI safety
 
@@ -237,8 +188,9 @@ are enforced by chain state and by validators, not by the agent's prompt.
 
 ### 6.1 Agent actions are bounded by delegated capabilities
 
-- An agent acts under **terms** approved by its controller: a human's passkey
-  or an autonomous machine's TPM or Secure Enclave key (`RootKind`,
+- An agent acts under **terms** approved by its controller: a human's ML-DSA-65 key
+  (derived from the passkey's WebAuthn PRF output) or an autonomous machine's
+  hardware-derived ML-DSA-65 key (`RootKind`,
   `tenzro-types/src/agent_terms.rs`). `SetAgentTerms` records them; every
   validator re-verifies the root's signature over the custody challenge for
   exactly those terms (`tenzro-vm/src/native/agent_terms.rs`).
@@ -252,7 +204,7 @@ are enforced by chain state and by validators, not by the agent's prompt.
   state, so every node sees the same spend), terms unexpired, agent neither
   revoked nor quarantined.
 - **Step-up.** An action to a new counterparty, or above a limit, needs the
-  controller's passkey again; an action marked `tainted` (derived from
+  controller's signature again; an action marked `tainted` (derived from
   untrusted input) is held to the terms' `tainted_value_limit`, which is zero
   when unset (`step-up required: untrusted input, amount` and
   `..., new counterparty`, `check_action`). A change to the terms moves only
@@ -266,17 +218,17 @@ are enforced by chain state and by validators, not by the agent's prompt.
 
 ### 6.2 Agents never hold raw keys
 
-- The agent's signing key is a P-256 key held in the TPM of each serving
+- The agent's DPoP proof key (a P-256 key, the format DPoP verifiers accept) is held in the TPM of each serving
   machine, derived from a label over the agent and the machine, certified by
   the TPM, and approved by the controller in the on-chain terms
   (`serving_nodes[].dpop_public_key`). It never leaves the chip and the
   agent's process never sees it (`tenzro-node/src/agent_delegation.rs`,
   `answer_key_request`; docs/AGENT_TRUST.md).
 - Third-party credentials an agent uses are sealed to the serving node's
-  hybrid key and attached by the node's egress guard to requests to the host
+  hybrid X25519 + ML-KEM-768 key and attached by the node's egress guard to requests to the host
   the terms name; the agent holds the capability to use them, not the secret
   (`tenzro-node/src/egress_guard.rs`).
-- The root key is a human passkey or a TPM key; no key exists in software
+- The root key is derived from a human passkey's PRF output or from a machine's hardware root; no key exists in software
   that could be copied into a model's context.
 
 ### 6.3 Tool and MCP outputs are data
@@ -294,14 +246,14 @@ are enforced by chain state and by validators, not by the agent's prompt.
 
 - Consensus processes signed transactions and certified checkpoints; nothing
   in `tenzro-consensus` or `tenzro-vm` consumes model text.
-- An inference result is paid on a **receipt** signed with a hybrid session
+- An inference result is paid on a **receipt** signed with an ML-DSA-65 session
   key the provider's hardware identity certified. Settlement of a disputed
   result is by re-execution on independent providers and validator
   attestation, not by anything the model said
   (`tenzro-vm/src/native/inference_fault.rs`).
 - Evidence a settlement or a release rests on is a signature, a TPM or TEE
   quote, or a STARK (`tenzro-vm/src/native/evidence.rs`); a sensor reading is
-  accepted only with the device's hybrid signature.
+  accepted only with the device's ML-DSA-65 signature.
 
 ### 6.5 Slashing and dispute paths
 
@@ -338,7 +290,7 @@ memory, task runners) live in the harness, outside the node.
 | Memory and context poisoning | Not a node concern: the node keeps no agent memory. Content from outside is labelled as untrusted input (6.3); a harness that keeps memory must treat recalled entries as data. |
 | ASI07 insecure inter-agent communication | A2A mutations carry the caller's signed DID envelope and the Agent Card is a detached JWS by the machine identity key (`tenzro-node/src/a2a/`); MCP-over-iroh and A2A-over-iroh run on authenticated QUIC. |
 | ASI08 cascading failures | Per-agent daily ceilings and bonds bound one agent; bridge routes carry rate limits and circuit breakers (6.5); quarantine and revocation stop an agent on every node at once. |
-| ASI09 human-agent trust exploitation | A step-up is the root's passkey or TPM signature over the digest of exactly the held action, so an approval cannot be reused for another action. What a wallet or app shows the person before they approve is outside the node. |
+| ASI09 human-agent trust exploitation | A step-up is the root's ML-DSA-65 signature over the digest of exactly the held action, so an approval cannot be reused for another action. What a wallet or app shows the person before they approve is outside the node. |
 | ASI10 rogue agents | Controller revocation, kill switch (pause, quarantine, terminate), validator quarantine on audit findings, and the agent bond (6.5); revoking a root revokes every agent it delegated. |
 | MCP01 token mismanagement and secret exposure | Tokens are short-lived and DPoP-bound; third-party credentials are sealed to the serving node and attached by its egress guard, so an agent never holds the secret (6.2). |
 | Privilege escalation by scope creep | Terms changes are bounded by `within_bounds`; admin-class methods admit only the operator DID and the policy's admins (docs/ACCESS.md). |

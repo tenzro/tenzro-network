@@ -14,7 +14,7 @@
 //! matters — docs and UIs must present receipts as attestation-bound claims.
 //!
 //! Mirrors the [`provenance`](crate::provenance) module: pluggable signer
-//! trait, in-process Ed25519 implementation, offline verification helpers.
+//! trait, in-process ML-DSA-65 implementation, offline verification helpers.
 //!
 //! A receipt is signed in one of two forms, both held in `batched`. The
 //! record form is a batch signature by a session key the node's hardware
@@ -27,7 +27,7 @@
 
 use std::sync::Arc;
 use tenzro_crypto::batch::{RecordSignature, RecordSigner};
-use tenzro_crypto::composite::CompositePublicKey;
+use tenzro_crypto::account_signature::AccountPublicKey;
 use tenzro_device_key::batch_signer::{Member, RootSigner};
 use tenzro_device_key::delegation::{IssuerResolver, VerifyParams};
 use tenzro_types::primitives::{Address, Timestamp};
@@ -40,7 +40,7 @@ use crate::provenance::hash_content;
 /// types.
 #[derive(Debug, thiserror::Error)]
 pub enum JurisdictionError {
-    /// The signer's underlying crypto primitive (e.g. Ed25519) failed.
+    /// The signer's underlying crypto primitive (ML-DSA-65) failed.
     #[error("Jurisdiction receipt signature error: {0}")]
     SignatureFailure(String),
     /// The receipt's signature did not verify against the embedded public
@@ -118,17 +118,17 @@ pub trait JurisdictionSigner: Send + Sync {
 /// Convenience type alias for trait objects.
 pub type SharedJurisdictionSigner = Arc<dyn JurisdictionSigner>;
 
-/// Jurisdiction signer that stamps receipts with an Ed25519 session key.
+/// Jurisdiction signer that stamps receipts with the node's record signature.
 ///
-/// Each serving node owns its signer. The node's hardware identity key lands
-/// inside the receipt (`signer_public_key`, `signer_pq_key`) together with
-/// its certificate of the session key, so any third party can verify `signature` against
+/// Each serving node owns its signer. The node's ML-DSA-65 identity key lands
+/// inside the receipt (`signer_public_key`) together with the batched record
+/// signature, so any third party can verify the receipt against
 /// `canonical_preimage()` without consulting the node.
-pub struct Ed25519JurisdictionSigner {
+pub struct RecordJurisdictionSigner {
     inner: Arc<dyn RecordSigner>,
 }
 
-impl Ed25519JurisdictionSigner {
+impl RecordJurisdictionSigner {
     /// Wrap the node's session signer.
     pub fn new(signer: Arc<dyn RecordSigner>) -> Self {
         Self { inner: signer }
@@ -137,7 +137,7 @@ impl Ed25519JurisdictionSigner {
     /// A signer certified by a fresh in-memory identity, for tests.
     #[cfg(test)]
     pub fn generate() -> Result<Self, JurisdictionError> {
-        let identity = tenzro_crypto::testing::TestHybridSigner::random();
+        let identity = tenzro_crypto::testing::TestAccountSigner::random();
         let signer = tenzro_crypto::batch::ImmediateRecordSigner::new(Arc::new(identity));
         Ok(Self::new(Arc::new(signer)))
     }
@@ -153,7 +153,7 @@ impl Ed25519JurisdictionSigner {
 /// the canonical preimage from it and sign that, so the signed bytes can
 /// never drift from what verifiers re-compute.
 fn unsigned(
-    hardware: &CompositePublicKey,
+    hardware: &AccountPublicKey,
     request_input: &[u8],
     output: &[u8],
     model_id: &str,
@@ -167,13 +167,12 @@ fn unsigned(
         provider,
         jurisdiction: claim.clone(),
         signed_at: Timestamp::now(),
-        signer_public_key: hardware.p256.clone(),
-        signer_pq_key: hardware.pq.clone(),
+        signer_public_key: hardware.ml_dsa.clone(),
         batched: None,
     }
 }
 
-impl JurisdictionSigner for Ed25519JurisdictionSigner {
+impl JurisdictionSigner for RecordJurisdictionSigner {
     fn sign(
         &self,
         request_input: &[u8],
@@ -211,12 +210,12 @@ impl JurisdictionSigner for Ed25519JurisdictionSigner {
 /// is the identity the root signature is made for.
 pub struct IdentityKeyJurisdictionSigner {
     root: Arc<dyn RootSigner>,
-    hardware: CompositePublicKey,
+    hardware: AccountPublicKey,
 }
 
 impl IdentityKeyJurisdictionSigner {
     /// `root` signs as the machine whose hardware identity key is `hardware`.
-    pub fn new(root: Arc<dyn RootSigner>, hardware: CompositePublicKey) -> Self {
+    pub fn new(root: Arc<dyn RootSigner>, hardware: AccountPublicKey) -> Self {
         Self { root, hardware }
     }
 }
@@ -248,7 +247,7 @@ impl JurisdictionSigner for IdentityKeyJurisdictionSigner {
         .map_err(|e| JurisdictionError::SignatureFailure(e.to_string()))?;
         if member.signature.signed_at_ms != signed_at_ms
             || member.signature.identity
-                != tenzro_types::did_derivation::machine_did(&self.hardware.p256)
+                != tenzro_types::did_derivation::machine_did(&self.hardware.ml_dsa)
         {
             return Err(JurisdictionError::SignatureFailure(
                 "the identity key signed for another machine or time".into(),
@@ -295,15 +294,15 @@ pub fn verify_receipt(
             )
             .map_err(|e| JurisdictionError::IdentityKey(e.to_string()));
     }
-    let identity = CompositePublicKey::new(
+    let identity = AccountPublicKey::new(
         receipt.signer_public_key.clone(),
-        receipt.signer_pq_key.clone(),
+        None,
     )
     .map_err(|_| JurisdictionError::VerificationFailed)?;
     let sig: tenzro_crypto::batch::BatchedSignature =
         serde_json::from_slice(raw).map_err(|_| JurisdictionError::VerificationFailed)?;
     RecordSignature::batched(sig)
-        .verify_record_at(&identity, &receipt.canonical_preimage(), signed_at_ms)
+        .verify(&identity, &receipt.canonical_preimage(), signed_at_ms)
         .map_err(|_| JurisdictionError::VerificationFailed)
 }
 
@@ -319,7 +318,7 @@ pub fn verify_response_receipt(
     request_input: &[u8],
     output: &[u8],
     model_id: &str,
-    registered: Option<&CompositePublicKey>,
+    registered: Option<&AccountPublicKey>,
     chain: Option<IdentityKeyCheck<'_>>,
 ) -> Result<(), JurisdictionError> {
     if receipt.request_hash != hash_content(request_input) {
@@ -335,7 +334,7 @@ pub fn verify_response_receipt(
         });
     }
     let registered = registered.ok_or(JurisdictionError::KeyMismatch)?;
-    if receipt.signer_public_key != registered.p256 || receipt.signer_pq_key != registered.pq {
+    if receipt.signer_public_key != registered.ml_dsa {
         return Err(JurisdictionError::KeyMismatch);
     }
     verify_receipt(receipt, chain)
@@ -373,17 +372,17 @@ mod tests {
 
     /// The identity key the receipt names: what the registry holds for an
     /// honest provider.
-    fn own_key(receipt: &JurisdictionReceipt) -> tenzro_crypto::composite::CompositePublicKey {
-        tenzro_crypto::composite::CompositePublicKey::new(
+    fn own_key(receipt: &JurisdictionReceipt) -> tenzro_crypto::account_signature::AccountPublicKey {
+        tenzro_crypto::account_signature::AccountPublicKey::new(
             receipt.signer_public_key.clone(),
-            receipt.signer_pq_key.clone(),
+            None,
         )
         .unwrap()
     }
 
     #[test]
     fn sign_and_verify_round_trip() {
-        let signer = Ed25519JurisdictionSigner::generate().unwrap();
+        let signer = RecordJurisdictionSigner::generate().unwrap();
         let provider = Address::new([0x42; 32]);
         let receipt = signer
             .sign(
@@ -413,7 +412,7 @@ mod tests {
 
     #[test]
     fn tampered_claim_fails_verify() {
-        let signer = Ed25519JurisdictionSigner::generate().unwrap();
+        let signer = RecordJurisdictionSigner::generate().unwrap();
         let mut receipt = signer
             .sign(b"in", b"out", "m", Address::default(), &claim())
             .unwrap();
@@ -426,7 +425,7 @@ mod tests {
 
     #[test]
     fn wrong_output_fails_response_check() {
-        let signer = Ed25519JurisdictionSigner::generate().unwrap();
+        let signer = RecordJurisdictionSigner::generate().unwrap();
         let receipt = signer
             .sign(b"in", b"out", "m", Address::default(), &claim())
             .unwrap();
@@ -446,7 +445,7 @@ mod tests {
 
     #[test]
     fn wrong_model_fails_response_check() {
-        let signer = Ed25519JurisdictionSigner::generate().unwrap();
+        let signer = RecordJurisdictionSigner::generate().unwrap();
         let receipt = signer
             .sign(b"in", b"out", "m", Address::default(), &claim())
             .unwrap();
@@ -466,28 +465,30 @@ mod tests {
 
     #[test]
     fn registered_key_mismatch_rejected() {
-        let signer = Ed25519JurisdictionSigner::generate().unwrap();
+        let signer = RecordJurisdictionSigner::generate().unwrap();
         let receipt = signer
             .sign(b"in", b"out", "m", Address::default(), &claim())
             .unwrap();
-        // Another identity, no identity, and the registered key with a leg
-        // that differs are all refused.
-        let other = tenzro_crypto::testing::TestHybridSigner::random();
-        let other_key = tenzro_crypto::composite::HybridSigner::public_key(&other).clone();
-        let mut with_pq = own_key(&receipt);
-        with_pq.pq = Some(vec![7u8; 1952]);
-        for registered in [Some(&other_key), None, Some(&with_pq)] {
+        // Another identity and no identity are refused.
+        let other = tenzro_crypto::testing::TestAccountSigner::random();
+        let other_key = tenzro_crypto::account_signature::AccountSigner::public_key(&other).clone();
+        let mut with_slh_dsa = own_key(&receipt);
+        with_slh_dsa.slh_dsa = Some(vec![7u8; 48]);
+        for registered in [Some(&other_key), None] {
             assert!(matches!(
                 verify_response_receipt(&receipt, b"in", b"out", "m", registered, None)
                     .unwrap_err(),
                 JurisdictionError::KeyMismatch
             ));
         }
+        // The ML-DSA-65 key is the identity: the same key registered with an
+        // SLH-DSA key beside it is the same signer.
+        verify_response_receipt(&receipt, b"in", b"out", "m", Some(&with_slh_dsa), None).unwrap();
     }
 
     #[test]
     fn pin_matching_is_case_insensitive_over_country_and_blocs() {
-        let signer = Ed25519JurisdictionSigner::generate().unwrap();
+        let signer = RecordJurisdictionSigner::generate().unwrap();
         let receipt = signer
             .sign(b"in", b"out", "m", Address::default(), &claim())
             .unwrap();
@@ -502,8 +503,7 @@ mod tests {
 
     mod identity_key {
         use super::*;
-        use ed25519_dalek::Signer as _;
-        use tenzro_crypto::composite::HybridSigner as _;
+        use tenzro_crypto::account_signature::AccountSigner as _;
         use tenzro_crypto::pq::{MlDsaSigningKey, context};
         use tenzro_device_key::batch_signer::RootSignature;
         use tenzro_device_key::delegation::{DelegationResult, IssuerRecord};
@@ -511,15 +511,13 @@ mod tests {
         /// The machine's identity key at version 1, standing in for its TPM.
         pub(super) struct Key {
             pub(super) identity: String,
-            ed: ed25519_dalek::SigningKey,
             ml: MlDsaSigningKey,
         }
 
         impl Key {
-            pub(super) fn of(hardware: &CompositePublicKey, seed: u8) -> Self {
+            pub(super) fn of(hardware: &AccountPublicKey) -> Self {
                 Self {
-                    identity: tenzro_types::did_derivation::machine_did(&hardware.p256),
-                    ed: ed25519_dalek::SigningKey::from_bytes(&[seed; 32]),
+                    identity: tenzro_types::did_derivation::machine_did(&hardware.ml_dsa),
                     ml: MlDsaSigningKey::generate(),
                 }
             }
@@ -527,7 +525,6 @@ mod tests {
             pub(super) fn record(&self) -> IssuerRecord {
                 IssuerRecord {
                     version: 1,
-                    ed25519: self.ed.verifying_key().to_bytes(),
                     ml_dsa: self.ml.verifying_key_bytes().to_vec(),
                 }
             }
@@ -544,16 +541,13 @@ mod tests {
                 let mut sig = RootSignature {
                     identity: self.identity.clone(),
                     issuer_version: rec.version,
-                    issuer_ed25519: rec.ed25519,
                     issuer_ml_dsa: rec.ml_dsa,
                     signed_at_ms: now_ms,
                     count,
                     root: *root,
-                    ed_signature: [0; 64],
                     ml_dsa_signature: Vec::new(),
                 };
                 let statement = sig.statement();
-                sig.ed_signature = self.ed.sign(&statement).to_bytes();
                 sig.ml_dsa_signature = self.ml.sign(context::BATCH_ROOT, &statement);
                 Ok(sig)
             }
@@ -574,8 +568,8 @@ mod tests {
             }
         }
 
-        pub(super) fn hardware() -> CompositePublicKey {
-            tenzro_crypto::composite::testing::TestHybridSigner::hybrid(41)
+        pub(super) fn hardware() -> AccountPublicKey {
+            tenzro_crypto::account_signature::testing::TestAccountSigner::new(41)
                 .public_key()
                 .clone()
         }
@@ -588,9 +582,9 @@ mod tests {
     #[test]
     fn an_identity_key_receipt_verifies_against_the_chains_record_only() {
         use identity_key::{Key, Recorded, hardware};
-        use tenzro_crypto::composite::HybridSigner as _;
+        use tenzro_crypto::account_signature::AccountSigner as _;
         let hw = hardware();
-        let key = Arc::new(Key::of(&hw, 7));
+        let key = Arc::new(Key::of(&hw));
         let signer = IdentityKeyJurisdictionSigner::new(key.clone(), hw.clone());
         let r = signer
             .sign(b"in", b"out", "m", Address::default(), &claim())
@@ -626,7 +620,7 @@ mod tests {
         ));
 
         let other = Recorded {
-            rec: Key::of(&hw, 8).record(),
+            rec: Key::of(&hw).record(),
             revoked: None,
         };
         assert!(matches!(
@@ -650,9 +644,9 @@ mod tests {
         // Naming another hardware key points the signature at a machine it
         // was not made for.
         let mut renamed = r.clone();
-        renamed.signer_public_key = tenzro_crypto::composite::testing::TestHybridSigner::hybrid(42)
+        renamed.signer_public_key = tenzro_crypto::account_signature::testing::TestAccountSigner::new(42)
             .public_key()
-            .p256
+            .ml_dsa
             .clone();
         assert!(matches!(
             verify_receipt(&renamed, Some(check(&chain, now_ms))).unwrap_err(),
@@ -665,12 +659,12 @@ mod tests {
     #[test]
     fn a_record_form_receipt_verifies_with_or_without_a_chain_view() {
         use identity_key::{Recorded, hardware};
-        let r = Ed25519JurisdictionSigner::generate()
+        let r = RecordJurisdictionSigner::generate()
             .unwrap()
             .sign(b"in", b"out", "m", Address::default(), &claim())
             .unwrap();
         let chain = Recorded {
-            rec: identity_key::Key::of(&hardware(), 7).record(),
+            rec: identity_key::Key::of(&hardware()).record(),
             revoked: None,
         };
         let check = IdentityKeyCheck {
@@ -685,8 +679,8 @@ mod tests {
     #[test]
     fn a_receipt_signed_in_a_hardware_batch_verifies() {
         use tenzro_crypto::batch::{BatchParams, BatchRecordSigner, BatchService};
-        let id: Arc<dyn tenzro_crypto::composite::HybridSigner> = Arc::new(
-            tenzro_crypto::composite::testing::TestHybridSigner::hybrid(31),
+        let id: Arc<dyn tenzro_crypto::account_signature::AccountSigner> = Arc::new(
+            tenzro_crypto::account_signature::testing::TestAccountSigner::new(31),
         );
         let service = Arc::new(
             BatchService::new(
@@ -699,7 +693,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let signer = Ed25519JurisdictionSigner::new(Arc::new(BatchRecordSigner::new(
+        let signer = RecordJurisdictionSigner::new(Arc::new(BatchRecordSigner::new(
             service,
             std::time::Duration::from_millis(200),
         )));

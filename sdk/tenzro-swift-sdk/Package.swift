@@ -3,15 +3,14 @@ import PackageDescription
 
 let package = Package(
     name: "TenzroSDK",
-    // Minimums are a judgment call (modern async/await + Observation), not
-    // verified against any compatibility requirement.
-    platforms: [.iOS(.v17), .macOS(.v14), .visionOS(.v1)],
+    // ML-DSA-65 is in CryptoKit from the 26 releases of the Apple platforms.
+    platforms: [.iOS("26.0"), .macOS("26.0"), .visionOS("26.0")],
     products: [
         .library(name: "TenzroSDK", targets: ["TenzroSDK"]),
     ],
     dependencies: [
-        // CryptoKit's API on every platform; on Apple platforms it is CryptoKit.
-        .package(url: "https://github.com/apple/swift-crypto.git", "3.0.0"..<"6.0.0"),
+        // CryptoKit's API on every platform (ML-DSA-65 included); on Apple platforms it is CryptoKit.
+        .package(url: "https://github.com/apple/swift-crypto.git", exact: "4.4.0"),
     ],
     targets: [
         .target(name: "TenzroSDK", dependencies: [.product(name: "Crypto", package: "swift-crypto")]),

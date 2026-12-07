@@ -1,5 +1,7 @@
 //! The tools a Tenzro node's MCP server lists, checked against the node's
-//! signature.
+//! signature. The signature is a JWS (ES256) by the machine's P-256 device
+//! key, the external format MCP clients read; it attests which machine listed
+//! the tools and grants no account authority.
 //!
 //! A Tenzro node signs every `tools/list` answer with its machine identity
 //! key: an ES256 JWS in the answer's `_meta` under [`SIGNATURE_META_KEY`],

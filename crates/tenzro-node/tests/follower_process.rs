@@ -14,105 +14,33 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use tenzro_crypto::signatures::Ed25519SignerImpl;
+mod genesis_validator;
 
 /// The consensus key of a genesis validator that never runs: it signs only
 /// its own registration, so the follower has a committee to verify against.
-struct CommitteeKey {
-    ml_dsa: tenzro_crypto::pq::MlDsaSigningKey,
-    p256: p256::ecdsa::SigningKey,
-    public: tenzro_consensus::ValidatorPublicKey,
-}
+struct CommitteeKey(tenzro_consensus::validator_key::test_signer::SoftwareTestSigner);
 
 impl CommitteeKey {
-    fn new(scalar: u8) -> Self {
-        let ml_dsa = tenzro_crypto::pq::MlDsaSigningKey::generate();
-        let p256 = p256::ecdsa::SigningKey::from_slice(&[scalar; 32]).expect("P-256 scalar");
-        let public = tenzro_consensus::ValidatorPublicKey::new(
-            ml_dsa.verifying_key_bytes().to_vec(),
-            p256.verifying_key()
-                .to_sec1_point(false)
-                .as_bytes()
-                .to_vec(),
-        )
-        .expect("validator key");
-        Self {
-            ml_dsa,
-            p256,
-            public,
-        }
+    fn new(seed: u8) -> Self {
+        Self(tenzro_consensus::validator_key::test_signer::SoftwareTestSigner::from_seed(seed.into()))
     }
 
     fn entry(&self) -> tenzro_node::config::GenesisValidator {
-        use tenzro_crypto::signatures::Signer as _;
-        let address = [0x5a; 32];
-        let node = Ed25519SignerImpl::generate().expect("node key");
-        let node_key: [u8; 32] = node
-            .public_key()
-            .as_bytes()
-            .try_into()
-            .expect("Ed25519 key");
-        let proof = tenzro_consensus::validator_key::prove_registration(self, &address, &node_key)
-            .expect("registration proof");
-        let node_key_proof = node
-            .sign(
-                &tenzro_consensus::validator_key::node_key_registration_message(
-                    &address,
-                    &self.public,
-                    &node_key,
-                ),
-            )
-            .expect("node key proof");
-        let vrf = tenzro_crypto::vrf::VrfSecretKey([0x6b; 32]);
-        let vrf_key = tenzro_crypto::vrf::VrfProver::public_key(&vrf).0;
-        let vrf_key_proof = tenzro_crypto::vrf::VrfProver::prove(
-            &vrf,
-            &tenzro_consensus::validator_key::vrf_key_registration_alpha(
-                &address,
-                &self.public,
-                &node_key,
-                &vrf_key,
-            ),
-        )
-        .expect("VRF key proof");
-        tenzro_node::config::GenesisValidator {
-            address: hex::encode(address),
-            ml_dsa_public_key: hex::encode(&self.public.ml_dsa),
-            p256_public_key: hex::encode(&self.public.p256),
-            node_key: hex::encode(node_key),
-            proof_of_possession: hex::encode(proof),
-            node_key_proof: hex::encode(node_key_proof.as_bytes()),
-            vrf_key: hex::encode(vrf_key),
-            vrf_key_proof: hex::encode(vrf_key_proof.as_bytes()),
-            stake: 1_000_000,
-            relay: None,
-        }
+        genesis_validator::entry(&self.0, [0x5a; 32], 0x6b, 1_000_000)
     }
 }
 
 impl tenzro_consensus::ValidatorSigner for CommitteeKey {
     fn public_key(&self) -> &tenzro_consensus::ValidatorPublicKey {
-        &self.public
+        self.0.public_key()
     }
 
     fn sign(
         &self,
         domain: &[u8],
         message: &[u8],
-    ) -> tenzro_consensus::Result<tenzro_consensus::CompositeSignature> {
-        use p256::ecdsa::signature::hazmat::PrehashSigner;
-        use sha2::Digest;
-        let rep = tenzro_consensus::validator_key::message_representative(domain, message)
-            .expect("short domain");
-        let ml_dsa = self
-            .ml_dsa
-            .sign(tenzro_consensus::validator_key::ml_dsa_context(), &rep);
-        let digest: [u8; 32] = sha2::Sha256::digest(&rep).into();
-        let ec: p256::ecdsa::Signature = self.p256.sign_prehash(&digest).expect("P-256 signature");
-        Ok(tenzro_consensus::CompositeSignature {
-            ml_dsa,
-            p256: ec.to_bytes().to_vec(),
-        })
+    ) -> tenzro_consensus::Result<tenzro_consensus::ValidatorSignature> {
+        self.0.sign(domain, message)
     }
 }
 

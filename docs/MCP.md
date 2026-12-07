@@ -77,7 +77,7 @@ Add a machine-access grant: let the node's jobs, or one agent or tool, reach a n
 | `expires_at_ms` | `i64` | yes | When the grant ends, in milliseconds since the Unix epoch |
 | `max_uses_per_minute` | `Option<u32>` | no |  |
 | `max_bytes` | `Option<u64>` | no | Most bytes moved through the grant |
-| `authorization` | `Option<CustodyAuthorizationWire>` | no | The owner's approval of the challenge from machine_access_challenge: challenge_id, credential_id_hex, assertion over its webauthn_challenge, and ml_dsa_signature_hex when the owner has a hardware ML-DSA-65 key enrolled |
+| `authorization` | `Option<CustodyAuthorizationWire>` | no | The owner's approval of the challenge from machine_access_challenge: challenge_id, credential_id_hex and the owner's ML-DSA-65 signature over challenge_hex (with the SLH-DSA leg when the account has an SLH-DSA key) |
 
 **Calls.** `tenzro_addMachineAccess` (see [RPC.md](RPC.md)).
 
@@ -127,7 +127,7 @@ An agent's account on every other chain the network configures: CAIP-10 and ERC-
 
 ### `agent_delegation_challenge`
 
-Issue the challenge an agent's root signs to delegate an agent, change its terms or revoke it: a human root's passkey signs webauthn_challenge, a machine root's TPM or Secure Enclave signs challenge_hex under the account-owner context. The account is the human's smart account or the account the machine's hardware key names. For delegate_agent and update_agent_terms the node collects each serving node's key and returns the completed terms as `delegation`; pass them back unchanged. For revoke_identity the target is revocation_target(agent_did, reason), and the account is the controller's.
+Issue the challenge an agent's root signs to delegate an agent, change its terms or revoke it: the root's ML-DSA-65 key (with its SLH-DSA key) signs challenge_hex under the account-owner context. The account is the human's smart account or the account the machine's hardware key names. For delegate_agent and update_agent_terms the node collects each serving node's key and returns the completed terms as `delegation`; pass them back unchanged. For revoke_identity the target is revocation_target(agent_did, reason), and the account is the controller's.
 
 **Input.**
 
@@ -302,7 +302,7 @@ Close a payment channel, signed by its payer. The highest voucher is claimed on-
 |---|---|---|---|
 | `channel_id` | `String` | yes | Channel (escrow) id to close |
 | `public_key` | `String` | yes | Payer's hardware P-256 key, x \|\| y (64 bytes hex) |
-| `signature` | `PayCompositeSignature` | yes | Payer's composite signature over the close request: {classical: {form, ...}, pq?} |
+| `signature` | `PayAccountSignature` | yes | Payer's account signature over the close request: {ml_dsa, slh_dsa?} |
 | `timestamp_ms` | `i64` | yes | Unix-millisecond timestamp the signature covers |
 
 **Calls.** `tenzro_closePaymentChannel` (see [RPC.md](RPC.md)).
@@ -324,7 +324,7 @@ Commit a committee vote on an inference challenge. Open to drawn committee seats
 | `challenge_id` | `String` | yes | Challenge id (UUID) being voted on. |
 | `voter` | `String` | yes | Committee-member identity (validator address, hex). Must be a drawn committee seat. |
 | `commit_hash` | `String` | yes | Vote commitment hash (hex) = compute_vote_commit(verdict, salt, challenge_id, voter). |
-| `signature` | `String` | yes | Hex Ed25519 signature by the seat's consensus key over the commit, from tenzro_signChallengeVote on the voter's own node. |
+| `signature` | `String` | yes | Hex of the seat's ML-DSA-65 key followed by its signature over the commit, from tenzro_signChallengeVote on the voter's own node. |
 
 **Calls.** `tenzro_commitChallengeVote` (see [RPC.md](RPC.md)).
 
@@ -384,7 +384,7 @@ Ask the node for the challenge a passkey of the account's keystore must sign to 
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `account_address` | `String` | yes | Smart account being changed (0x-prefixed 20-byte address) |
-| `operation` | `String` | yes | One of: enroll_passkey, grant_session_key, revoke_session_key, set_spending_limit, add_hardware_signer |
+| `operation` | `String` | yes | One of: enroll_key, grant_session_key, revoke_session_key, set_spending_limit, add_hardware_signer |
 | `target_hex` | `Option<String>` | no | The operation's subject, hex — the credential being revoked, the session key being withdrawn |
 
 **Calls.** `tenzro_createCustodyChallenge` (see [RPC.md](RPC.md)).
@@ -594,7 +594,7 @@ Create a delegated agent from the completed terms and its root's approval (a hum
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `delegation` | `PayAgentTerms` | yes | The completed terms the challenge returned, unchanged |
-| `authorization` | `PayRootApproval` | yes | The root's approval of the challenge: a passkey assertion ({challenge_id, credential_id_hex, assertion, ml_dsa_signature_hex}) for a human root, or {challenge_id, signature} with the composite hardware signature over challenge_hex under the account-owner context for a machine root |
+| `authorization` | `PayRootApproval` | yes | The root's approval of the challenge: {challenge_id, credential_id_hex, signature} with the ML-DSA-65 signature of the linked key for a human root, or {challenge_id, signature} with the machine key's ML-DSA-65 signature, each over challenge_hex under the account-owner context |
 
 **Calls.** `tenzro_onboardDelegatedAgent` (see [RPC.md](RPC.md)).
 
@@ -678,28 +678,30 @@ Discover AI models on the Tenzro Network. Filter by free-text query, modality, o
 {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "discover_models", "arguments": {}}}
 ```
 
-### `enroll_passkey`
+### `enroll_account_key`
 
-Enroll a passkey-bound smart account. Consumes a WebAuthn registration credential (P-256 public key + opaque credential ID) with proof of possession (an assertion over the webauthn_challenge of an enroll_passkey custody challenge), registers the human identity it derives, and returns the account it derives with that account's keystore and, before the account's first change, the anchor its first KeystoreUpdate carries. Nothing about the account is stored by the node; the signing key never leaves the user's device.
+Enroll an account key: the ML-DSA-65 and SLH-DSA keys a person derives from their passkey's PRF output, with proof of possession (both keys sign the challenge of an enroll_key custody challenge). Registers the human identity the key derives, and returns the account it derives with that account's keystore and, before the account's first change, the anchor its first KeystoreUpdate carries. Nothing about the account is stored by the node; the signing key never leaves the user's device.
 
 **Input.**
 
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `display_name` | `Option<String>` | no |  |
-| `passkey_public_key_hex` | `String` | yes |  |
+| `account_public_key_hex` | `String` | yes | The ML-DSA-65 verifying key being enrolled, hex (1952 bytes) |
+| `slh_dsa_public_key_hex` | `String` | yes | The SLH-DSA-SHAKE-192s verifying key of the identity, hex (48 bytes) |
 | `credential_id_hex` | `String` | yes |  |
-| `authorization` | `Option<CustodyAuthorizationWire>` | no | For a further wallet (salt above 0): proof the caller holds the passkey, challenge_id, credential_id_hex and the assertion over the webauthn_challenge of an enroll_passkey custody challenge |
+| `authorization` | `Option<CustodyAuthorizationWire>` | no | Proof the caller holds both keys: challenge_id, credential_id_hex and the signature of both keys over the challenge of an enroll_key custody challenge |
 | `registration_authenticator_data_hex` | `Option<String>` | no | The registration's authenticatorData, hex, as navigator.credentials.create() returned it; required for a first wallet |
+| `registration_proof` | `Option<AccountSignatureWire>` | no | The identity registration's signature by both keys over registration_statement_hex, from an earlier enrolment of the same identity |
 | `rp_id` | `Option<String>` | no | The relying party the passkey is registered on: the wallet provider's domain |
 | `salt` | `u64` | no |  |
 
-**Calls.** `tenzro_enrollPasskey` (see [RPC.md](RPC.md)).
+**Calls.** `tenzro_enrollAccountKey` (see [RPC.md](RPC.md)).
 
 **Example.**
 
 ```json
-{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "enroll_passkey", "arguments": {"passkey_public_key_hex": "…", "credential_id_hex": "…"}}}
+{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "enroll_account_key", "arguments": {"account_public_key_hex": "…", "slh_dsa_public_key_hex": "…", "credential_id_hex": "…"}}}
 ```
 
 ### `exchange_token`
@@ -768,7 +770,7 @@ Finalize an inference challenge by tallying revealed committee votes weighted by
 
 ### `forecast`
 
-Run a univariate timeseries forecast on a registered model. Pass `history` (most-recent-last context series), `horizon` (steps ahead), and optional `quantiles` (e.g. [0.1, 0.5, 0.9]) and `frequency_seconds`. Returns point forecasts and (when supported) quantile bands.
+Run a timeseries forecast on a registered model. Pass `history` (most-recent-last context series), `horizon` (steps ahead), and optional `quantiles` (e.g. [0.1, 0.5, 0.9]), `frequency_seconds` and `covariates` (other series read beside the target, each with its past and, where known, its values over the forecast steps; a model that does not read covariates refuses them). Returns point forecasts and (when supported) quantile bands.
 
 **Input.**
 
@@ -779,6 +781,7 @@ Run a univariate timeseries forecast on a registered model. Pass `history` (most
 | `horizon` | `u32` | yes | Forecast horizon (steps ahead). Must be > 0. |
 | `quantiles` | `Option<Vec<f32>>` | no | Optional output quantile levels in (0,1) (e.g. [0.1, 0.5, 0.9]). Defaults to model-native quantiles. |
 | `frequency_seconds` | `Option<u64>` | no | Optional sampling frequency in seconds (used by frequency-aware models) |
+| `covariates` | `Option<Vec<ForecastCovariate>>` | no | Optional covariates read beside the target, 16 at most: each has its past and, where known, its values over the forecast steps. A model that does not read covariates refuses the call. |
 | `verification` | `Option<String>` | no | Verification level: none, receipt, optimistic or tee |
 | `provider` | `Option<String>` | no | Serve on this provider's offer (payee address, hex). Without it, a model this node does not serve goes to a provider offering it |
 
@@ -3275,7 +3278,7 @@ Reveal a previously committed committee vote. `(verdict, salt)` must reproduce t
 | `voter` | `String` | yes | Committee-member identity (validator address, hex). Must match the earlier commit. |
 | `verdict` | `bool` | yes | Revealed verdict: true = commitment did not verify (upholds), false = dismisses. |
 | `salt` | `String` | yes | Reveal salt (hex) — must reproduce the earlier commit hash. |
-| `signature` | `String` | yes | Hex Ed25519 signature by the seat's consensus key over the reveal, from tenzro_signChallengeVote on the voter's own node. |
+| `signature` | `String` | yes | Hex of the seat's ML-DSA-65 key followed by its signature over the reveal, from tenzro_signChallengeVote on the voter's own node. |
 
 **Calls.** `tenzro_revealChallengeVote` (see [RPC.md](RPC.md)).
 
@@ -4331,7 +4334,7 @@ Replace a delegated agent's terms (limits, scope, capabilities, expiry, serving 
 | `agent_did` | `String` | yes |  |
 | `delegation` | `PayAgentTerms` | yes | The completed terms the challenge returned, unchanged |
 | `rotate_tokens` | `bool` | no | Must match the challenge |
-| `authorization` | `PayRootApproval` | yes | The root's approval of the challenge: a passkey assertion ({challenge_id, credential_id_hex, assertion, ml_dsa_signature_hex}) for a human root, or {challenge_id, signature} with the composite hardware signature over challenge_hex under the account-owner context for a machine root |
+| `authorization` | `PayRootApproval` | yes | The root's approval of the challenge: {challenge_id, credential_id_hex, signature} with the ML-DSA-65 signature of the linked key for a human root, or {challenge_id, signature} with the machine key's ML-DSA-65 signature, each over challenge_hex under the account-owner context |
 
 **Calls.** `tenzro_updateAgentTerms` (see [RPC.md](RPC.md)).
 
@@ -4468,7 +4471,7 @@ Verify a payment credential against a previously created challenge, without sett
 | `amount` | `u128` | yes | Payment amount in smallest unit |
 | `asset` | `String` | yes | Payment asset: 'USDC', 'USDT', or 'TNZO' |
 | `public_key` | `String` | yes | Hex-encoded P-256 public key (x \|\| y, 64 bytes) of the hardware key that signed the payment. The payer is the account this key controls; payer_address must be that account or empty. |
-| `signature` | `PayCompositeSignature` | yes | Composite signature over the canonical payment authorization (chain id, challenge id, payer, payee, amount, asset): {"classical": {"form": "raw", "signature": hex} or {"form": "webauthn", "authenticator_data", "client_data_json", "signature"}, "pq": hex ML-DSA-65 signature, required when the payer's account enrolled an ML-DSA-65 key} |
+| `signature` | `PayAccountSignature` | yes | The payer's account signature over the canonical payment authorization (chain id, challenge id, payer, payee, amount, asset): {"ml_dsa": hex ML-DSA-65 signature, "slh_dsa": hex SLH-DSA signature, required when the payer's account enrolled an SLH-DSA key} |
 
 **Calls.** `tenzro_verifyPayment` (see [RPC.md](RPC.md)).
 
@@ -6248,7 +6251,7 @@ Revoke a model's key-release policy: a KeyRelease transaction signed by the acco
 
 Rotate an identity to a post-quantum composite key; needs the identity's signed rotation proof. Permissionless write.
 
-**Access.** Open write: permissionless by design. **Calls.** [`tenzro_rotateIdentityToPq`](RPC.md#tenzro_rotateidentitytopq).
+**Access.** Open write: permissionless by design. **Calls.** [`tenzro_rotateIdentityKey`](RPC.md#tenzro_rotateidentitykey).
 
 ```json
 {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "rotate_identity_to_pq", "arguments": {"params": {}}}}

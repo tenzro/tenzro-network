@@ -98,7 +98,9 @@ impl StarkProof {
 
 /// The Groth16 wrap of a finality proof over BN254: the journal the program
 /// committed and the 256-byte seal proving it. A compact form for chains
-/// that need one; not quantum-safe.
+/// that need one. Not post-quantum ([`ProofForm::quantum_safe`] is false for
+/// its form): a quantum computer forges it, so the chain accepts it only
+/// beside the STARK of the same journal, never as the sole attestation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrappedProof {
     /// The journal ([`tenzro_finality::step::FinalityJournal::encode`]).

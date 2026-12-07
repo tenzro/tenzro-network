@@ -11,7 +11,7 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
   </ItemGroup>
   <ItemGroup>
-    <None Include="../../../fixtures/hwsign/vectors.json" Link="vectors/hwsign.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../../fixtures/signing/composite.txt" Link="vectors/signing.txt" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Tenzro.Sdk/Tenzro.Sdk.csproj" />

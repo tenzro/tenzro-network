@@ -6,10 +6,9 @@
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use std::sync::atomic::Ordering;
 use tenzro_crypto::batch::{BatchParams, BatchService};
-use tenzro_crypto::composite::HybridSigner;
-use tracing::{error, info, warn};
+use tenzro_crypto::account_signature::AccountSigner;
+use tracing::{info, warn};
 
 /// What bounds batch signing. Governed by node configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,11 +22,6 @@ pub struct BatchSigningParams {
     /// How long a caller waits, beyond the flush interval, for the hardware
     /// to answer. A hardware TPM takes seconds per signature.
     pub hardware_budget_ms: u64,
-    /// The governed moment (`records.pq_leg_required_from_ms`, ms since the
-    /// Unix epoch) from which the identity key must carry a native ML-DSA-65
-    /// leg. The node reads it from chain state, or from the genesis before
-    /// there is any. The highest value means never.
-    pub pq_required_from_ms: u64,
 }
 
 impl Default for BatchSigningParams {
@@ -37,7 +31,6 @@ impl Default for BatchSigningParams {
             flush_interval_ms: 2_000,
             immediate_min_interval_ms: 1_000,
             hardware_budget_ms: 15_000,
-            pq_required_from_ms: u64::MAX,
         }
     }
 }
@@ -54,7 +47,7 @@ impl BatchSigningParams {
 
 /// Opens a machine identity key: `label` in hardware, as the platform or the
 /// key holder (and through it the providers' TPMs) hands it out.
-pub type IdentityOpener = Box<dyn FnOnce(&str) -> Result<Arc<dyn HybridSigner>, String> + Send>;
+pub type IdentityOpener = Box<dyn FnOnce(&str) -> Result<Arc<dyn AccountSigner>, String> + Send>;
 
 /// Why batch signing cannot start. A node that gets one refuses to start; it
 /// does not run with unsigned records.
@@ -63,14 +56,6 @@ pub fn refusal_no_identity() -> String {
      TPM-less machine reaches its key in a provider's TPM through the key holder \
      (`tenzro-node tpm key-holder`, then `--tpm-key-holder`); a machine with a TPM 2.0 or \
      Secure Enclave opens its own. There is no keyless mode: records are never left unsigned."
-        .to_string()
-}
-
-pub fn refusal_no_post_quantum_leg() -> String {
-    "the machine identity key has no ML-DSA-65 leg. Tenzro signs every record with both a \
-     classical and a post-quantum signature, so that a break of either leaves the signature \
-     standing; a key with only P-256 cannot do that. Provision the hardware ML-DSA-65 key \
-     (`tenzro-node tpm provision`) or use a provider whose TPM derives one."
         .to_string()
 }
 
@@ -109,20 +94,6 @@ pub fn build_batch_service(
             }
         ));
     };
-    // The native ML-DSA-65 leg is required from the governed moment on. Before
-    // it a node signs with the classical leg its hardware holds, and with the
-    // ML-DSA leg when the hardware provides one; a software key never stands
-    // in for it.
-    if identity.public_key().pq.is_none() {
-        if tenzro_crypto::session::now_ms() >= params.pq_required_from_ms {
-            return Err(refusal_no_post_quantum_leg());
-        }
-        warn!(
-            "the machine identity key has no ML-DSA-65 leg; records carry the classical \
-             signature alone until records.pq_leg_required_from_ms"
-        );
-    }
-    tenzro_crypto::batch::set_pq_leg_required_from_ms(params.pq_required_from_ms);
     let service = BatchService::new(
         identity,
         BatchParams {
@@ -161,9 +132,9 @@ pub fn open_batch_service(
             false,
             vec![Box::new(|_| {
                 Ok(
-                    Arc::new(tenzro_crypto::composite::testing::TestHybridSigner::hybrid(
+                    Arc::new(tenzro_crypto::account_signature::testing::TestAccountSigner::new(
                         7,
-                    )) as Arc<dyn HybridSigner>,
+                    )) as Arc<dyn AccountSigner>,
                 )
             })],
         )
@@ -175,19 +146,11 @@ pub fn open_batch_service(
         tenzro_device_key::signer::platform_backend().is_some(),
         crate::identity_bootstrap::remote_tpm_configured(),
         vec![Box::new(|label| {
-            tenzro_device_key::HardwareHybridSigner::open_or_create(label)
-                .map(|s| Arc::new(s) as Arc<dyn HybridSigner>)
+            tenzro_device_key::HardwareAccountSigner::open_or_create(label)
+                .map(|s| Arc::new(s) as Arc<dyn AccountSigner>)
                 .map_err(|e| e.to_string())
         })],
     )
-}
-
-static SIGNING_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether this node's identity key is refused for signing because it lacks
-/// the ML-DSA leg the network requires (a health flag for the node).
-pub fn signing_refused() -> bool {
-    SIGNING_REFUSED.load(Ordering::Relaxed)
 }
 
 /// Paces the batch ticker while the hardware does not sign: each failure
@@ -243,7 +206,6 @@ fn spawn_ticker(service: Weak<BatchService>, params: BatchSigningParams) {
             // ten seconds for each TPM command of a flush, and a flush needs
             // several). Between tries the ticker pauses while the chip does
             // not sign.
-            let mut reported = false;
             let mut pace = RetryPace::new(every);
             loop {
                 std::thread::sleep(every);
@@ -252,22 +214,7 @@ fn spawn_ticker(service: Weak<BatchService>, params: BatchSigningParams) {
                 }
                 let Some(svc) = service.upgrade() else { return };
                 match svc.tick(tenzro_crypto::session::now_ms()) {
-                    Ok(_) => {
-                        if reported || SIGNING_REFUSED.swap(false, Ordering::Relaxed) {
-                            info!("batch signing: signing again");
-                        }
-                        reported = false;
-                        pace.ok();
-                    }
-                    Err(e) if svc.refused() => {
-                        // Reported once; retrying would not help, the key
-                        // lacks the leg the network requires.
-                        SIGNING_REFUSED.store(true, Ordering::Relaxed);
-                        if !reported {
-                            error!(error = %e, "batch signing refused: this node signs nothing");
-                            reported = true;
-                        }
-                    }
+                    Ok(_) => pace.ok(),
                     Err(e) => {
                         if let Some(failures) = pace.failed() {
                             warn!(
@@ -286,16 +233,12 @@ fn spawn_ticker(service: Weak<BatchService>, params: BatchSigningParams) {
 mod tests {
     use super::*;
     use tenzro_crypto::batch::RecordSigner as _;
-    use tenzro_crypto::composite::CompositePublicKey;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::account_signature::AccountPublicKey;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
 
-    fn ok(seed: u8, hybrid: bool) -> IdentityOpener {
+    fn ok(seed: u8) -> IdentityOpener {
         Box::new(move |_| {
-            let s: Arc<dyn HybridSigner> = Arc::new(if hybrid {
-                TestHybridSigner::hybrid(seed)
-            } else {
-                TestHybridSigner::p256_only(seed)
-            });
+            let s: Arc<dyn AccountSigner> = Arc::new(TestAccountSigner::new(seed));
             Ok(s)
         })
     }
@@ -307,38 +250,36 @@ mod tests {
         flush_interval_ms: 1_000,
         immediate_min_interval_ms: 0,
         hardware_budget_ms: 1_000,
-        pq_required_from_ms: u64::MAX,
-    };
-    const REQUIRED: BatchSigningParams = BatchSigningParams {
-        pq_required_from_ms: 0,
-        ..P
     };
 
     /// A hardware that takes `delay` per signature.
-    struct SlowHardware(TestHybridSigner, Duration);
-    impl HybridSigner for SlowHardware {
+    struct SlowHardware(TestAccountSigner, Duration);
+    impl AccountSigner for SlowHardware {
         fn sign(
             &self,
             c: tenzro_crypto::SignatureContext,
             m: &[u8],
-        ) -> tenzro_crypto::Result<tenzro_crypto::CompositeSignature> {
+        ) -> tenzro_crypto::Result<tenzro_crypto::AccountSignature> {
             std::thread::sleep(self.1);
             self.0.sign(c, m)
         }
-        fn public_key(&self) -> &CompositePublicKey {
+        fn public_key(&self) -> &AccountPublicKey {
             self.0.public_key()
         }
         fn sign_external(&self, d: &[u8]) -> tenzro_crypto::Result<Vec<u8>> {
             self.0.sign_external(d)
+        }
+        fn external_public_key(&self) -> &[u8] {
+            self.0.external_public_key()
         }
     }
 
     fn slow_service(delay_ms: u64, params: BatchSigningParams) -> Arc<BatchService> {
         let opener: IdentityOpener = Box::new(move |_| {
             Ok(Arc::new(SlowHardware(
-                TestHybridSigner::hybrid(63),
+                TestAccountSigner::new(63),
                 Duration::from_millis(delay_ms),
-            )) as Arc<dyn HybridSigner>)
+            )) as Arc<dyn AccountSigner>)
         });
         build_batch_service("l", params, true, false, vec![opener]).unwrap()
     }
@@ -371,28 +312,31 @@ mod tests {
             .collect();
         for w in workers {
             let (msg, sig) = w.join().unwrap();
-            sig.verify_record_at(svc.identity(), &msg, 0).unwrap();
+            sig.verify_now(svc.identity(), &msg).unwrap();
         }
         assert!(started.elapsed() < params.receipt_wait());
     }
 
     /// A hardware that answers no signature.
-    struct DeadHardware(TestHybridSigner);
-    impl HybridSigner for DeadHardware {
+    struct DeadHardware(TestAccountSigner);
+    impl AccountSigner for DeadHardware {
         fn sign(
             &self,
             _: tenzro_crypto::SignatureContext,
             _: &[u8],
-        ) -> tenzro_crypto::Result<tenzro_crypto::CompositeSignature> {
+        ) -> tenzro_crypto::Result<tenzro_crypto::AccountSignature> {
             Err(tenzro_crypto::CryptoError::InvalidSignature(
                 "the hardware does not answer".into(),
             ))
         }
-        fn public_key(&self) -> &CompositePublicKey {
+        fn public_key(&self) -> &AccountPublicKey {
             self.0.public_key()
         }
         fn sign_external(&self, d: &[u8]) -> tenzro_crypto::Result<Vec<u8>> {
             self.0.sign_external(d)
+        }
+        fn external_public_key(&self) -> &[u8] {
+            self.0.external_public_key()
         }
     }
 
@@ -403,7 +347,7 @@ mod tests {
             ..P
         };
         let opener: IdentityOpener = Box::new(|_| {
-            Ok(Arc::new(DeadHardware(TestHybridSigner::hybrid(64))) as Arc<dyn HybridSigner>)
+            Ok(Arc::new(DeadHardware(TestAccountSigner::new(64))) as Arc<dyn AccountSigner>)
         });
         let svc = build_batch_service("l", params, true, false, vec![opener]).unwrap();
         let signer = tenzro_crypto::batch::BatchRecordSigner::new(svc, Duration::from_millis(300));
@@ -423,12 +367,12 @@ mod tests {
         let signer =
             tenzro_crypto::batch::BatchRecordSigner::new(svc.clone(), Duration::from_millis(300));
         let sig = signer.sign_record(b"x").expect("signed late");
-        sig.verify_record_at(svc.identity(), b"x", 0).unwrap();
+        sig.verify_now(svc.identity(), b"x").unwrap();
     }
 
     #[test]
     fn a_local_hardware_key_signs_batches() {
-        let svc = build_batch_service("l", P, true, false, vec![ok(61, true)]).unwrap();
+        let svc = build_batch_service("l", P, true, false, vec![ok(61)]).unwrap();
         let now = tenzro_crypto::session::now_ms();
         let a = svc.submit(b"a".to_vec(), now).unwrap();
         let b = svc.submit(b"b".to_vec(), now).unwrap();
@@ -447,7 +391,7 @@ mod tests {
             P,
             false,
             true,
-            vec![down("provider 1: did not answer"), ok(62, true)],
+            vec![down("provider 1: did not answer"), ok(62)],
         )
         .unwrap();
         let now = tenzro_crypto::session::now_ms();
@@ -471,7 +415,7 @@ mod tests {
 
     #[test]
     fn no_key_and_no_provider_is_refused_at_start_up() {
-        let err = build_batch_service("l", P, false, false, vec![ok(63, true)])
+        let err = build_batch_service("l", P, false, false, vec![ok(63)])
             .err()
             .unwrap();
         assert!(
@@ -481,78 +425,34 @@ mod tests {
     }
 
     #[test]
-    fn a_key_without_the_ml_dsa_leg_is_refused_once_the_governed_moment_has_come() {
-        let err = build_batch_service("l", REQUIRED, true, false, vec![ok(64, false)])
-            .err()
-            .unwrap();
-        assert!(
-            err.contains("ML-DSA-65") && err.contains("post-quantum"),
-            "{err}"
-        );
-        // A moment still ahead does not refuse.
-        let later = BatchSigningParams {
-            pq_required_from_ms: tenzro_crypto::session::now_ms() + 3_600_000,
-            ..P
-        };
-        build_batch_service("l", later, true, false, vec![ok(64, false)])
-            .expect("not yet required");
-    }
-
-    #[test]
-    fn a_key_without_the_ml_dsa_leg_starts_and_signs_while_the_leg_is_not_required() {
-        let svc = build_batch_service("l", P, true, false, vec![ok(65, false)]).unwrap();
-        let now = tenzro_crypto::session::now_ms();
-        let sig = svc.sign_now(b"x".to_vec(), now).unwrap();
-        // The classical-only root verifies before the activation and not from it.
-        sig.verify_under(svc.identity(), b"x", now, 0, u64::MAX)
-            .unwrap();
-        assert!(sig.verify_under(svc.identity(), b"x", now, 0, now).is_err());
-        assert!(sig.verify_under(svc.identity(), b"x", now, 0, 0).is_err());
-    }
-
-    #[test]
-    fn a_hybrid_root_verifies_before_and_after_the_activation_and_a_stripped_leg_never_does() {
-        let svc = build_batch_service("l", P, true, false, vec![ok(66, true)]).unwrap();
+    fn a_root_verifies_only_for_its_own_message_and_key_and_a_stripped_signature_never_does() {
+        let svc = build_batch_service("l", P, true, false, vec![ok(66)]).unwrap();
         let now = tenzro_crypto::session::now_ms();
         let sig = svc.sign_now(b"y".to_vec(), now).unwrap();
-        for from in [0, now, u64::MAX] {
-            sig.verify_under(svc.identity(), b"y", now, 0, from)
-                .unwrap();
-        }
-        // Dropping the ML-DSA leg of a root signed by a key that has one fails whatever the moment.
+        sig.verify(svc.identity(), b"y", now, 0).unwrap();
+        // Another message, or another identity's key, is refused.
+        assert!(sig.verify(svc.identity(), b"other", now, 0).is_err());
+        let other = TestAccountSigner::new(68);
+        assert!(sig.verify(other.public_key(), b"y", now, 0).is_err());
+        // A root with its ML-DSA-65 signature stripped, or one that is only a
+        // P-256 signature, verifies under no key.
         let mut stripped = sig.clone();
-        stripped.root.signature.pq = None;
-        for from in [0, now, u64::MAX] {
-            assert!(
-                stripped
-                    .verify_under(svc.identity(), b"y", now, 0, from)
-                    .is_err()
-            );
-        }
-        // A root is judged by its own date: signed before the moment, it stands after it.
-        assert!(sig.root.signed_at_ms < now + 1);
-        sig.verify_under(svc.identity(), b"y", now, 0, now + 1)
-            .unwrap();
+        stripped.root.signature.ml_dsa = Vec::new();
+        assert!(stripped.verify(svc.identity(), b"y", now, 0).is_err());
+        let mut p256 = sig.clone();
+        p256.root.signature.ml_dsa = other.sign_external(b"y").unwrap();
+        assert!(p256.verify(svc.identity(), b"y", now, 0).is_err());
     }
 
     #[test]
-    fn a_replayed_classical_root_cannot_be_moved_across_the_activation() {
-        let svc = build_batch_service("l", P, true, false, vec![ok(67, false)]).unwrap();
+    fn a_replayed_root_cannot_be_moved_in_time() {
+        let svc = build_batch_service("l", P, true, false, vec![ok(67)]).unwrap();
         let now = tenzro_crypto::session::now_ms();
         let sig = svc.sign_now(b"z".to_vec(), now).unwrap();
-        // Changing the signing date to dodge the requirement breaks the signature.
+        // Changing the signing date breaks the signature.
         let mut moved = sig.clone();
         moved.root.signed_at_ms = now.saturating_sub(10_000);
-        assert!(
-            moved
-                .verify_under(svc.identity(), b"z", now, 60_000, u64::MAX)
-                .is_err()
-        );
-        // Presenting it under another message fails.
-        assert!(
-            sig.verify_under(svc.identity(), b"other", now, 0, u64::MAX)
-                .is_err()
-        );
+        assert!(moved.verify(svc.identity(), b"z", now, 60_000).is_err());
     }
 }
 
@@ -567,13 +467,13 @@ impl RuntimeSigner {
     }
 
     /// The identity key the signatures verify under.
-    pub fn identity(&self) -> &tenzro_crypto::composite::CompositePublicKey {
+    pub fn identity(&self) -> &tenzro_crypto::account_signature::AccountPublicKey {
         self.0.identity()
     }
 }
 
 impl tenzro_crypto::batch::RecordSigner for RuntimeSigner {
-    fn identity(&self) -> &tenzro_crypto::composite::CompositePublicKey {
+    fn identity(&self) -> &tenzro_crypto::account_signature::AccountPublicKey {
         self.0.identity()
     }
     fn sign_record(
@@ -594,8 +494,8 @@ impl tenzro_crypto::batch::RecordSigner for RuntimeSigner {
 pub(crate) mod test_support {
     use std::sync::Arc;
     use tenzro_crypto::batch::{BatchParams, BatchService, RecordSignature, RecordSigner};
-    use tenzro_crypto::composite::CompositePublicKey;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::account_signature::AccountPublicKey;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
 
     pub struct Immediate(pub Arc<BatchService>);
 
@@ -603,7 +503,7 @@ pub(crate) mod test_support {
         pub fn new(seed: u8) -> Self {
             Self(Arc::new(
                 BatchService::new(
-                    Arc::new(TestHybridSigner::hybrid(seed)),
+                    Arc::new(TestAccountSigner::new(seed)),
                     BatchParams {
                         max_batch: 8,
                         flush_interval_ms: 1_000,
@@ -616,7 +516,7 @@ pub(crate) mod test_support {
     }
 
     impl RecordSigner for Immediate {
-        fn identity(&self) -> &CompositePublicKey {
+        fn identity(&self) -> &AccountPublicKey {
             self.0.identity()
         }
         fn sign_record(&self, m: &[u8]) -> tenzro_crypto::Result<RecordSignature> {

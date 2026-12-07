@@ -17,8 +17,11 @@
 #   4. The `tenzro update` channel of the release (scripts/release/update-channel.py):
 #      both binaries of every archive under its platform, the targets
 #      document and, when an archive keeps libraries beside its binaries,
-#      the libraries document, both signed by the same key, in
-#      <dist-dir>/update-channel. The
+#      the libraries document, in <dist-dir>/update-channel, each signed
+#      with ML-DSA-65 and with SLH-DSA-SHAKE-192s, both always: the key
+#      files RELEASE_ML_DSA_KEY (`tenzro release ml-dsa keygen`) and
+#      RELEASE_SLH_DSA_KEY (`tenzro release slh-dsa keygen`), with
+#      TENZRO_BIN a tenzro CLI of this release (default: tenzro). The
 #      release is named by UPDATE_RELEASE (major.minor.patch), the targets
 #      document numbered by UPDATE_MANIFEST_VERSION, classed by UPDATE_CLASS
 #      (C0, C1 or C2) and described by UPDATE_DESCRIPTION (one line). The
@@ -57,6 +60,15 @@ case "${RELEASE_SIGNING_KEY:-}" in
     pkcs11:*) ;;
     *) echo "REFUSING: RELEASE_SIGNING_KEY must be a pkcs11: URI for a hardware-held key"; exit 1 ;;
 esac
+# The update channel's documents are signed with these two key files, both mandatory.
+for var in RELEASE_ML_DSA_KEY RELEASE_SLH_DSA_KEY; do
+    if [ -z "${!var:-}" ] || [ ! -f "${!var}" ]; then
+        echo "REFUSING: $var must name the release holder's key file (tenzro release ml-dsa keygen / slh-dsa keygen)"
+        exit 1
+    fi
+done
+tenzro_bin="${TENZRO_BIN:-tenzro}"
+command -v "$tenzro_bin" >/dev/null || { echo "REFUSING: $tenzro_bin (TENZRO_BIN) is not a tenzro CLI on this machine"; exit 1; }
 for v in UPDATE_RELEASE UPDATE_MANIFEST_VERSION UPDATE_CLASS UPDATE_DESCRIPTION; do
     [ -n "${!v:-}" ] || { echo "REFUSING: $v is not set (the update channel of the release needs it)"; exit 1; }
 done
@@ -91,22 +103,17 @@ channel="$DIST/update-channel"
 python3 -I scripts/release/update-channel.py targets --dist "$DIST" --channel "$channel" \
     --release "$UPDATE_RELEASE" --version "$UPDATE_MANIFEST_VERSION" --class "$UPDATE_CLASS" \
     --description "$UPDATE_DESCRIPTION"
-cosign sign-blob "${sign_flags[@]}" \
-    --output-signature "$channel/targets.sig" "$channel/targets.tosign"
-cosign public-key --key "$RELEASE_SIGNING_KEY" > "$channel/targets.pub"
-python3 -I scripts/release/update-channel.py seal --channel "$channel" --doc targets \
-    --public-key "$channel/targets.pub" --signature "$channel/targets.sig"
-if [ -f "$channel/libraries.tosign" ]; then
-    cosign sign-blob "${sign_flags[@]}" \
-        --output-signature "$channel/libraries.sig" "$channel/libraries.tosign"
-    python3 -I scripts/release/update-channel.py seal --channel "$channel" --doc libraries \
-        --public-key "$channel/targets.pub" --signature "$channel/libraries.sig"
-fi
-rm -f "$channel/targets.sig" "$channel/libraries.sig" "$channel/targets.pub"
-echo "next: sign the timestamp with the timestamp key:"
+# A release document is authorised by ML-DSA-65 and SLH-DSA-SHAKE-192s
+# signatures, both required (format tenzro-update/3). cosign signs no update
+# document: its signatures below are the download checks of docs/VERIFY-DOWNLOAD.md.
+for doc in targets libraries; do
+    [ -f "$channel/$doc.json" ] || continue
+    "$tenzro_bin" release ml-dsa sign --key "$RELEASE_ML_DSA_KEY" --doc "$doc" "$channel/$doc.json"
+    "$tenzro_bin" release slh-dsa sign --key "$RELEASE_SLH_DSA_KEY" --doc "$doc" "$channel/$doc.json"
+done
+echo "next: make the timestamp and sign it with the timestamp key (ML-DSA-65):"
 echo "  python3 scripts/release/update-channel.py timestamp --channel $channel --version <n>"
-echo "  cosign sign-blob ... --key <timestamp key> --output-signature ts.sig $channel/timestamp.tosign"
-echo "  python3 scripts/release/update-channel.py seal --channel $channel --doc timestamp --public-key <timestamp.pub> --signature ts.sig"
+echo "  $tenzro_bin release ml-dsa sign --key <timestamp ML-DSA-65 key> --doc timestamp $channel/timestamp.json"
 
 echo "=== SBOM ==="
 src=$(mktemp -d)

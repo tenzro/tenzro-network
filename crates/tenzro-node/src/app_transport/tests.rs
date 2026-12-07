@@ -72,12 +72,8 @@ impl SignIn for TokenIsItsClaims {
     }
 
     fn vouch(&self, digest: &[u8; 32]) -> Result<Vouch, String> {
-        let signature: p256::ecdsa::Signature = node_p256()
-            .sign_prehash(digest)
-            .map_err(|e| e.to_string())?;
         Ok(Vouch {
-            signature: URL_SAFE_NO_PAD.encode(signature.to_bytes()),
-            pq_signature: URL_SAFE_NO_PAD.encode(node_ml_dsa().sign(WELCOME_PQ_CONTEXT, digest)),
+            signature: URL_SAFE_NO_PAD.encode(node_ml_dsa().sign(WELCOME_PQ_CONTEXT, digest)),
         })
     }
 }
@@ -93,7 +89,7 @@ fn node_ml_dsa() -> &'static MlDsaSigningKey {
     KEY.get_or_init(|| MlDsaSigningKey::from_seed(&[9u8; 32]).unwrap())
 }
 
-/// Whether `welcome` carries both of the node's signatures over `nonce` and
+/// Whether `welcome` carries the node's ML-DSA-65 signature over `nonce` and
 /// what it says.
 fn vouched(welcome: &Frame, nonce: &str) -> bool {
     let Frame::Welcome {
@@ -101,23 +97,12 @@ fn vouched(welcome: &Frame, nonce: &str) -> bool {
         device,
         expires_at,
         signature,
-        pq_signature,
     } = welcome
     else {
         return false;
     };
     let digest = welcome_digest(nonce, did, device, *expires_at);
-    let classical = URL_SAFE_NO_PAD
-        .decode(signature)
-        .ok()
-        .and_then(|bytes| p256::ecdsa::Signature::from_slice(&bytes).ok())
-        .is_some_and(|sig| {
-            node_p256()
-                .verifying_key()
-                .verify_prehash(&digest, &sig)
-                .is_ok()
-        });
-    let pq = URL_SAFE_NO_PAD.decode(pq_signature).is_ok_and(|sig| {
+    URL_SAFE_NO_PAD.decode(signature).is_ok_and(|sig| {
         ml_dsa_verify(
             node_ml_dsa().verifying_key_bytes(),
             WELCOME_PQ_CONTEXT,
@@ -125,8 +110,7 @@ fn vouched(welcome: &Frame, nonce: &str) -> bool {
             &sig,
         )
         .is_ok()
-    });
-    classical && pq
+    })
 }
 
 fn config() -> AppTransportConfig {
@@ -1183,8 +1167,11 @@ async fn measure_throughput_and_latency() {
     }
 }
 
-/// Carries everything `from` has to send into `to`.
-fn carry<F, T>(from: &mut rustls::ConnectionCommon<F>, to: &mut rustls::ConnectionCommon<T>) {
+/// Carries everything `from` has to send into `to`. False when `to` refused it.
+fn carry<F, T>(
+    from: &mut rustls::ConnectionCommon<F>,
+    to: &mut rustls::ConnectionCommon<T>,
+) -> bool {
     let mut wire = Vec::new();
     while from.wants_write() {
         from.write_tls(&mut wire).unwrap();
@@ -1192,8 +1179,11 @@ fn carry<F, T>(from: &mut rustls::ConnectionCommon<F>, to: &mut rustls::Connecti
     let mut rest = wire.as_slice();
     while !rest.is_empty() {
         to.read_tls(&mut rest).unwrap();
-        to.process_new_packets().unwrap();
+        if to.process_new_packets().is_err() {
+            return false;
+        }
     }
+    true
 }
 
 /// The key exchange group a handshake with the listener's TLS settles on,
@@ -1271,8 +1261,9 @@ fn negotiated(
     .unwrap();
     let mut server = rustls::ServerConnection::new(Arc::new(server)).unwrap();
     while client.is_handshaking() || server.is_handshaking() {
-        carry(&mut client, &mut server);
-        carry(&mut server, &mut client);
+        if !carry(&mut client, &mut server) || !carry(&mut server, &mut client) {
+            return None;
+        }
     }
     server
         .negotiated_key_exchange_group()
@@ -1280,18 +1271,18 @@ fn negotiated(
 }
 
 #[test]
-fn a_client_that_offers_the_hybrid_group_first_gets_it() {
+fn the_listener_takes_the_hybrid_group_and_nothing_classical() {
     use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, X25519, X25519MLKEM768};
     // Browsers that support it send the hybrid key share first.
     assert_eq!(
         negotiated(vec![X25519MLKEM768, X25519]),
         Some(rustls::NamedGroup::X25519MLKEM768)
     );
-    // A client that sends a classical key share is answered on it rather than
-    // made to retry, and one without the hybrid group still connects.
     assert_eq!(
         negotiated(vec![X25519, SECP256R1, X25519MLKEM768]),
-        Some(rustls::NamedGroup::X25519)
+        Some(rustls::NamedGroup::X25519MLKEM768)
     );
-    assert_eq!(negotiated(vec![X25519]), Some(rustls::NamedGroup::X25519));
+    // A client with no hybrid group has nothing in common with the listener.
+    assert_eq!(negotiated(vec![X25519]), None);
+    assert_eq!(negotiated(vec![X25519, SECP256R1]), None);
 }

@@ -487,7 +487,7 @@ pub trait SignedAnnouncement: Clone + Serialize {
     /// messages and on a signature certified by any other key.
     fn verify(
         &self,
-        identity: &tenzro_crypto::composite::CompositePublicKey,
+        identity: &tenzro_crypto::account_signature::AccountPublicKey,
     ) -> Result<(), String> {
         if self.machine_did().is_empty() {
             return Err("announcement names no machine identity".to_string());
@@ -497,7 +497,7 @@ pub trait SignedAnnouncement: Clone + Serialize {
             .ok_or_else(|| "unsigned announcement".to_string())?;
         let preimage = self.signing_preimage()?;
         signature
-            .verify_record_at(identity, &preimage, self.made_at_ms())
+            .verify(identity, &preimage, self.made_at_ms())
             .map_err(|e| e.to_string())
     }
 }
@@ -1193,13 +1193,19 @@ mod tests {
         );
     }
 
+    /// The current time, the date a record signed now carries: a batch is
+    /// refused when it was signed later than its record's date allows.
+    fn now_ms() -> i64 {
+        tenzro_crypto::session::now_ms() as i64
+    }
+
     fn sample_model_announcement() -> ModelRegistrationMessage {
         ModelRegistrationMessage {
             model_id: "qwen3-0.6b".to_string(),
             name: "Qwen 3 0.6B".to_string(),
             provider: "0xabc".to_string(),
             iroh_endpoint_id: "provider-endpoint".to_string(),
-            timestamp: 1_700_000_000_000,
+            timestamp: now_ms(),
             ttl_secs: 120,
             ..Default::default()
         }
@@ -1214,7 +1220,7 @@ mod tests {
             capabilities: vec!["inference".to_string()],
             iroh_endpoint_id: String::new(),
             status: "active".to_string(),
-            timestamp: 1_700_000_000_000,
+            timestamp: now_ms(),
             ttl_secs: 120,
             runtime_support: RuntimeSupport::default(),
             network_profile: NodeNetworkProfile::default(),
@@ -1232,7 +1238,7 @@ mod tests {
     }
 
     use tenzro_crypto::batch::ImmediateRecordSigner;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
 
     const DID: &str = "did:tenzro:machine:test";
 
@@ -1248,12 +1254,12 @@ mod tests {
         hybrid: bool,
     ) -> (
         ImmediateRecordSigner,
-        tenzro_crypto::composite::CompositePublicKey,
+        tenzro_crypto::account_signature::AccountPublicKey,
     ) {
         let hw = if hybrid {
-            TestHybridSigner::hybrid(seed)
+            TestAccountSigner::with_slh_dsa(seed)
         } else {
-            TestHybridSigner::p256_only(seed)
+            TestAccountSigner::new(seed)
         };
         let signer = ImmediateRecordSigner::new(std::sync::Arc::new(hw));
         let key = signer.identity().clone();
@@ -1276,7 +1282,7 @@ mod tests {
 
             let mut hb = ProviderHeartbeatMessage {
                 provider_address: "0xabc".into(),
-                timestamp: 1,
+                timestamp: now_ms(),
                 ..Default::default()
             };
             hb.sign(DID, &signer).unwrap();
@@ -1285,7 +1291,7 @@ mod tests {
             let mut blob = BlobAnnouncementMessage {
                 endpoint_id: "e".into(),
                 blob_hashes: vec!["h".into()],
-                timestamp: 1,
+                timestamp: now_ms(),
                 ttl_secs: 180,
                 machine_did: String::new(),
                 signature: None,
@@ -1298,7 +1304,7 @@ mod tests {
                 origin_endpoint_id: "e".into(),
                 shards: Vec::new(),
                 replicas: 2,
-                timestamp: 1,
+                timestamp: now_ms(),
                 ttl_secs: 180,
                 machine_did: String::new(),
                 signature: None,
@@ -1319,7 +1325,7 @@ mod tests {
                     commitment: "c".into(),
                 }],
                 replicas: 2,
-                timestamp: 1,
+                timestamp: now_ms(),
                 ttl_secs: 180,
                 machine_did: String::new(),
                 signature: None,
@@ -1404,6 +1410,17 @@ mod tests {
         );
     }
 
+    /// A record dated earlier than its batch was signed, beyond the clock
+    /// skew, is refused.
+    #[test]
+    fn a_record_dated_before_its_batch_was_signed_is_refused() {
+        let (signer, key) = identity(1, false);
+        let mut msg = sample_model_announcement();
+        msg.timestamp = 1_700_000_000_000;
+        msg.sign(DID, &signer).unwrap();
+        assert!(msg.verify(&key).is_err());
+    }
+
     /// A signature certified by any identity other than the one registered
     /// for the machine DID is refused, even though it is self-consistent.
     #[test]
@@ -1414,12 +1431,12 @@ mod tests {
         msg.sign(DID, &signer).unwrap();
         assert!(msg.verify(&other).is_err());
 
-        // The registered key with its ML-DSA leg dropped is another key too.
+        // The registered key with its SLH-DSA key dropped is another key too.
         let (signer, key) = identity(3, true);
         let mut msg = sample_model_announcement();
         msg.sign(DID, &signer).unwrap();
         let stripped =
-            tenzro_crypto::composite::CompositePublicKey::new(key.p256.clone(), None).unwrap();
+            tenzro_crypto::account_signature::AccountPublicKey::new(key.ml_dsa.clone(), None).unwrap();
         assert!(msg.verify(&stripped).is_err());
     }
 

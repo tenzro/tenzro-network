@@ -24,21 +24,11 @@ def test_the_digest_names_the_chain_the_change_is_for():
 
 
 def test_a_change_is_approved_over_its_chains_digest():
-    class Signer:
-        def __init__(self) -> None:
-            self.signed: list[bytes] = []
-
-        def p256_public_key(self) -> bytes:
-            return bytes([9]) * 64
-
-        def sign_composite(self, m: bytes):
-            self.signed.append(m)
-            return bytes([1]) * 64, None
-
     from tenzro.keystore import ACCOUNT_OWNER_SIGNATURE_CONTEXT
-    from tenzro.wallet import composite_message_representative
+    from conftest import FakeAccountSigner
+    from tenzro.wallet import message_representative
 
-    signer = Signer()
+    signer = FakeAccountSigner(bytes([9]) * 1952)
     update = {
         "chain_id": VECTOR["chain_id"],
         "account": VECTOR["account"],
@@ -50,8 +40,10 @@ def test_a_change_is_approved_over_its_chains_digest():
     }
     approved = KeystoreClient.approve(update, signer)
     assert len(approved["approvals"]) == 1
+    assert approved["approvals"][0]["public_key"] == (bytes([9]) * 1952).hex()
+    assert approved["approvals"][0]["signature"] == {"ml_dsa": "01" * 3309}
     digest = bytes.fromhex(VECTOR["cases"][2]["digest"])
-    assert signer.signed[0] == composite_message_representative(ACCOUNT_OWNER_SIGNATURE_CONTEXT, digest)
+    assert signer.signed[0] == message_representative(ACCOUNT_OWNER_SIGNATURE_CONTEXT, digest)
 
 
 def test_the_recovery_code_helpers_agree_with_the_networks():

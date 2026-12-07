@@ -13,6 +13,9 @@ use super::*;
 /// The gate of [`tenzro_types::token::PolicyUpdate::NrasJwksSet`].
 pub const NRAS_JWKS_GATE: &str = "feature.nras_jwks.activation_epoch";
 
+/// The gate of the minimum platform levels a block holds a TEE report to.
+pub const TEE_MINIMUMS_GATE: &str = "feature.tee_minimums.activation_epoch";
+
 /// The gate of [`tenzro_types::token::PolicyUpdate::BootNodesSet`].
 pub const BOOT_NODES_GATE: &str = "feature.boot_nodes.activation_epoch";
 
@@ -25,7 +28,7 @@ pub const NRAS_JWKS_KEY: &str = "nras_jwks";
 /// Where the governed boot node identities are kept.
 pub const BOOT_NODES_KEY: &str = "boot_nodes";
 
-/// Where the governed update notice keys (hex SEC1 P-256) are kept.
+/// Where the governed update notice keys (hex ML-DSA-65) are kept.
 pub const UPDATE_NOTICE_KEYS_KEY: &str = "update_notice_keys";
 
 /// Largest key set document a proposal may carry, in bytes.
@@ -116,7 +119,8 @@ pub fn check_boot_nodes(identities: &[String]) -> std::result::Result<(), String
     Ok(())
 }
 
-/// Why an update notice key list is not acceptable.
+/// Why an update notice key list is not acceptable. A release key is an
+/// ML-DSA-65 public key in hex, the form a trusted keys file lists.
 pub fn check_update_notice_keys(keys_hex: &[String]) -> std::result::Result<(), String> {
     if keys_hex.is_empty() || keys_hex.len() > MAX_UPDATE_NOTICE_KEYS {
         return Err(format!(
@@ -125,8 +129,9 @@ pub fn check_update_notice_keys(keys_hex: &[String]) -> std::result::Result<(), 
     }
     for key in keys_hex {
         let bytes = hex::decode(key).map_err(|e| format!("a release key is not hex: {e}"))?;
-        p256::ecdsa::VerifyingKey::from_sec1_bytes(&bytes)
-            .map_err(|_| "a release key is not a SEC1 P-256 point".to_string())?;
+        if bytes.len() != tenzro_crypto::pq::ML_DSA_65_VK_LEN {
+            return Err("a release key is not an ML-DSA-65 public key".to_string());
+        }
     }
     Ok(())
 }
@@ -144,12 +149,28 @@ pub fn nras_jwks_for_block(state: &dyn VmState) -> Option<Option<String>> {
     crate::feature_gate::is_live_now(state, NRAS_JWKS_GATE).then(|| nras_jwks(state))
 }
 
+/// The minimum platform levels a block holds a TEE report to: the release's
+/// table from the epoch of `feature.tee_minimums.activation_epoch`, none
+/// before it, so blocks keep the behaviour they had.
+pub fn tee_minimums_for_block(state: &dyn VmState) -> tenzro_tee::verify::minimums::Minimums {
+    tee_minimums(crate::feature_gate::is_live_now(state, TEE_MINIMUMS_GATE))
+}
+
+/// The table when the gate is `live`, none otherwise.
+pub(crate) fn tee_minimums(live: bool) -> tenzro_tee::verify::minimums::Minimums {
+    if live {
+        tenzro_tee::verify::minimums::MINIMUMS
+    } else {
+        tenzro_tee::verify::minimums::NOT_IN_FORCE
+    }
+}
+
 /// The boot node identities governance put in force. Empty when none were.
 pub fn boot_nodes(state: &dyn VmState) -> Vec<String> {
     read_json(state, BOOT_NODES_KEY).unwrap_or_default()
 }
 
-/// The update notice keys (hex SEC1 P-256) governance put in force. Empty
+/// The update notice keys (hex ML-DSA-65) governance put in force. Empty
 /// when none were.
 pub fn update_notice_keys(state: &dyn VmState) -> Vec<String> {
     read_json(state, UPDATE_NOTICE_KEYS_KEY).unwrap_or_default()
@@ -186,6 +207,24 @@ pub(super) fn set_update_notice_keys(
 mod tests {
     use super::*;
     use crate::StateAdapter;
+
+    #[test]
+    fn a_block_applies_the_minimum_levels_only_from_the_gates_epoch() {
+        assert!(tee_minimums(false).is_empty());
+        assert_eq!(tee_minimums(true), tenzro_tee::verify::minimums::MINIMUMS);
+        // The gate is registered dormant and dated to this release, so no
+        // vote can schedule it while a 0.2.2 validator remains.
+        let p = crate::governance::governed_param(TEE_MINIMUMS_GATE).unwrap();
+        assert_eq!(p.genesis, crate::feature_gate::NEVER);
+        assert_eq!(
+            crate::governance::key_since(TEE_MINIMUMS_GATE),
+            crate::governance::RELEASE_0_2_3
+        );
+        assert!(
+            crate::governance::change_released(TEE_MINIMUMS_GATE, crate::governance::RELEASE_0_2_2)
+                .is_err()
+        );
+    }
 
     /// A policy update travels as its variant's index in bincode, so the
     /// order of `PolicyUpdate`'s variants is part of the wire format: these
@@ -253,13 +292,18 @@ mod tests {
     }
 
     #[test]
-    fn an_update_key_is_a_p256_point_and_the_list_is_never_empty() {
-        let key = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
-        let sec1 = hex::encode(key.verifying_key().to_sec1_point(false).as_bytes());
-        assert!(check_update_notice_keys(&[sec1]).is_ok());
+    fn an_update_key_is_an_ml_dsa_65_key_and_the_list_is_never_empty() {
+        let key = tenzro_crypto::pq::MlDsaSigningKey::generate();
+        let ml_dsa = hex::encode(key.verifying_key_bytes());
+        assert!(check_update_notice_keys(std::slice::from_ref(&ml_dsa)).is_ok());
+        assert!(check_update_notice_keys(&vec![ml_dsa.clone(); MAX_UPDATE_NOTICE_KEYS]).is_ok());
+        assert!(check_update_notice_keys(&vec![ml_dsa; MAX_UPDATE_NOTICE_KEYS + 1]).is_err());
         assert!(check_update_notice_keys(&[]).is_err());
         assert!(check_update_notice_keys(&["zz".to_string()]).is_err());
-        assert!(check_update_notice_keys(&["04".repeat(65)]).is_err());
+        // A P-256 release key, as a SEC1 point, is refused.
+        let p256 = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+        let sec1 = hex::encode(p256.verifying_key().to_sec1_point(false).as_bytes());
+        assert!(check_update_notice_keys(&[sec1]).is_err());
     }
 
     #[test]

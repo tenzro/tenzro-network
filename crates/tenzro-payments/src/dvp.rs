@@ -20,7 +20,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tenzro_crypto::batch::{RecordSignature, RecordSigner};
-use tenzro_crypto::composite::{CompositePublicKey, SignatureContext, message_representative};
+use tenzro_crypto::account_signature::{AccountPublicKey, SignatureContext, message_representative};
 use tenzro_crypto::encryption::SymmetricKey;
 
 use crate::error::{PaymentError, Result};
@@ -53,7 +53,7 @@ pub struct SealedDelivery {
     /// The network treasury, that escrow's payee (hex).
     pub network_payee: String,
     /// The seller's hardware identity key.
-    pub seller_key: CompositePublicKey,
+    pub seller_key: AccountPublicKey,
     /// Signature over [`SealedDelivery::statement`] (in the `DvpDelivery`
     /// context) by a session key that `seller_key` certified.
     pub signature: RecordSignature,
@@ -91,8 +91,8 @@ impl SealedDelivery {
             self.payee.as_bytes(),
             &self.network_share.to_le_bytes(),
             self.network_payee.as_bytes(),
-            &self.seller_key.p256,
-            self.seller_key.pq.as_deref().unwrap_or_default(),
+            &self.seller_key.ml_dsa,
+            self.seller_key.slh_dsa.as_deref().unwrap_or_default(),
         ])
     }
 
@@ -126,8 +126,8 @@ impl SealedDelivery {
             payee.as_bytes(),
             &network_share.to_le_bytes(),
             network_payee.as_bytes(),
-            &seller_key.p256,
-            seller_key.pq.as_deref().unwrap_or_default(),
+            &seller_key.ml_dsa,
+            seller_key.slh_dsa.as_deref().unwrap_or_default(),
         ]);
         let signature = signer
             .sign_record(&representative(&statement))
@@ -243,7 +243,7 @@ mod tests {
 
     fn signer() -> tenzro_crypto::batch::ImmediateRecordSigner {
         tenzro_crypto::batch::ImmediateRecordSigner::new(std::sync::Arc::new(
-            tenzro_crypto::composite::testing::TestHybridSigner::random(),
+            tenzro_crypto::account_signature::testing::TestAccountSigner::random(),
         ))
     }
 
@@ -294,8 +294,8 @@ mod tests {
     #[test]
     fn a_delivery_signed_in_a_hardware_batch_verifies_and_an_old_reader_refuses_it() {
         use tenzro_crypto::batch::{BatchParams, BatchRecordSigner, BatchService};
-        let id: std::sync::Arc<dyn tenzro_crypto::composite::HybridSigner> = std::sync::Arc::new(
-            tenzro_crypto::composite::testing::TestHybridSigner::hybrid(21),
+        let id: std::sync::Arc<dyn tenzro_crypto::account_signature::AccountSigner> = std::sync::Arc::new(
+            tenzro_crypto::account_signature::testing::TestAccountSigner::new(21),
         );
         let service = std::sync::Arc::new(
             BatchService::new(

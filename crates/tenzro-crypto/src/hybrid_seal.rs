@@ -36,7 +36,7 @@ pub struct HybridSealed {
     pub ciphertext: Vec<u8>,
 }
 
-fn derive(
+pub(crate) fn derive(
     recipient: &HybridPublicKey,
     sealed_share: &[u8; 32],
     ml_kem_ciphertext: &[u8],

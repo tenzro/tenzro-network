@@ -29,7 +29,7 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::{OpenMlsRustCrypto, RustCrypto};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tenzro_crypto::{CompositeSignature, HybridSigner, PqPolicy, SignatureContext};
+use tenzro_crypto::{AccountSignature, AccountSigner, SlhDsaPolicy, SignatureContext};
 
 use crate::error::MailboxError;
 use crate::service::{Ledger, verify};
@@ -64,13 +64,13 @@ pub struct MemberPackage {
     /// The TLS-encoded MLS key package, base64 in JSON.
     #[serde(with = "base64_bytes")]
     pub key_package: Vec<u8>,
-    /// The P-256 key (`x || y`) that signed, hex in JSON: the key the DID
+    /// The ML-DSA-65 key that signed, hex in JSON: the key the DID
     /// resolves to, or one its account's keystore links.
     #[serde(with = "hex_bytes")]
     pub public_key: Vec<u8>,
     /// Signature over [`member_package_preimage`] under
     /// [`SignatureContext::Mailbox`].
-    pub signature: CompositeSignature,
+    pub signature: AccountSignature,
 }
 
 /// A key package whose DID signature and MLS signature both held.
@@ -99,7 +99,7 @@ impl MemberPackage {
     }
 
     /// Checks the package against `ledger`: the key that signed must act
-    /// for the DID (and sign with its ML-DSA key when the DID has one), and
+    /// for the DID (with its SLH-DSA signature when the key carries one), and
     /// the MLS key package must be well signed, of [`GROUP_CIPHERSUITE`],
     /// and name the same DID.
     pub async fn verify(&self, ledger: &dyn Ledger) -> Result<VerifiedPackage, MailboxError> {
@@ -108,12 +108,11 @@ impl MemberPackage {
             .await?
             .is_some_and(|k| {
                 verify(
-                    &k.key,
-                    k.rp_id.as_deref(),
+                    &k,
                     SignatureContext::Mailbox,
                     &member_package_preimage(&self.did, &self.key_package),
                     &self.signature,
-                    PqPolicy::WhenPresent,
+                    SlhDsaPolicy::WhenPresent,
                 )
             });
         if !signed {
@@ -215,7 +214,7 @@ impl GroupMember {
 
     /// A fresh key package, signed by `identity`, a key of the member's DID.
     /// Each one adds the member to one group.
-    pub fn package(&self, identity: &dyn HybridSigner) -> Result<MemberPackage, MailboxError> {
+    pub fn package(&self, identity: &dyn AccountSigner) -> Result<MemberPackage, MailboxError> {
         let bundle = KeyPackage::builder()
             .build(
                 GROUP_CIPHERSUITE,
@@ -237,7 +236,7 @@ impl GroupMember {
         Ok(MemberPackage {
             did: self.did.clone(),
             key_package,
-            public_key: identity.public_key().p256.clone(),
+            public_key: identity.public_key().ml_dsa.clone(),
             signature,
         })
     }

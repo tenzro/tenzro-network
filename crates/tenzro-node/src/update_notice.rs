@@ -162,8 +162,8 @@ impl NoticeHub {
     /// file), the channel from the environment, and this binary's version.
     pub fn for_node(data_dir: &Path) -> Self {
         let keys = notice::trusted_keys(data_dir).unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "trusted keys file unreadable; release notices use the embedded release key");
-            vec![notice::release_key_sec1()]
+            tracing::warn!(error = %e, "trusted keys file unreadable; no release notice is trusted");
+            Vec::new()
         });
         let channel =
             std::env::var("TENZRO_RELEASE_CHANNEL").unwrap_or_else(|_| DEFAULT_CHANNEL.to_string());
@@ -457,12 +457,12 @@ fn start_install(
 
 static HUB: OnceLock<Arc<NoticeHub>> = OnceLock::new();
 
-/// The release keys governance put on chain (SEC1 P-256), empty when it put
+/// The release keys governance put on chain (ML-DSA-65), empty when it put
 /// none. A node applies them at start and as each change enacts.
 static GOVERNED_KEYS: parking_lot::RwLock<Vec<Vec<u8>>> = parking_lot::RwLock::new(Vec::new());
 
 /// The keys notices verify under: the governed set when there is one, else
-/// the node's own (the embedded release key or its trusted keys file).
+/// the node's own (its trusted keys file).
 fn effective_keys(own: &[Vec<u8>], governed: &[Vec<u8>]) -> Vec<Vec<u8>> {
     if governed.is_empty() {
         own.to_vec()
@@ -471,12 +471,12 @@ fn effective_keys(own: &[Vec<u8>], governed: &[Vec<u8>]) -> Vec<Vec<u8>> {
     }
 }
 
-/// Replace the governed release keys with `keys_hex` (hex SEC1 P-256). An
-/// entry that does not decode is skipped: the chain refused it at proposal.
+/// Replace the governed release keys with `keys_hex` (hex ML-DSA-65 keys).
+/// An entry that is not an ML-DSA-65 key is skipped.
 pub fn set_governed_keys(keys_hex: &[String]) {
     *GOVERNED_KEYS.write() = keys_hex
         .iter()
-        .filter_map(|k| hex::decode(k).ok())
+        .filter_map(|k| notice::public_key_from_hex(k).ok())
         .collect();
 }
 
@@ -593,7 +593,7 @@ mod tests {
             d,
             "stable",
             "0.2.1".parse().unwrap(),
-            vec![key(1).public_sec1()],
+            vec![key(1).public_key()],
         )
     }
 
@@ -621,7 +621,7 @@ mod tests {
         // The notice is served so the caller can verify it, byte for byte.
         let env = serde_json::to_vec(&got["notice"]).unwrap();
         let p = Policy {
-            keys: &[key(1).public_sec1()],
+            keys: &[key(1).public_key()],
             channel: "stable",
             running: "0.2.1".parse().unwrap(),
             now_ms: NOW,
@@ -648,7 +648,7 @@ mod tests {
             d.path(),
             "stable",
             "0.2.2".parse().unwrap(),
-            vec![key(1).public_sec1()],
+            vec![key(1).public_key()],
         );
         assert!(running_it.newer(NOW).is_none());
     }

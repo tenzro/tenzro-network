@@ -8,32 +8,67 @@ use crate::did::TenzroDid;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
+use tenzro_crypto::account_signature::{
+    AccountPublicKey, AccountSignature, SignatureContext, SlhDsaPolicy, VerifiedLegs,
+    verify_ml_dsa_component, verify_slh_dsa_component,
+};
 use tenzro_types::primitives::Address;
 
 /// FIPS-204 ML-DSA-65 verifying key length (bytes).
 pub const ML_DSA_65_VERIFYING_KEY_LEN: usize = 1952;
 
-/// Deserialize and length-validate an ML-DSA-65 verifying key.
-///
-/// Under the hybrid migration, every identity carries a mandatory PQ verifying
-/// key. Reject any payload whose length doesn't match exactly so attackers
-/// can't sneak in a truncated/expanded key.
-fn validate_pq_verifying_key<'de, D>(deserializer: D) -> std::result::Result<Vec<u8>, D::Error>
+/// FIPS-205 SLH-DSA-SHAKE-192s verifying key length (bytes).
+pub const SLH_DSA_VERIFYING_KEY_LEN: usize = 48;
+
+/// Key type of an ML-DSA-65 key in a [`PublicKeyInfo`].
+pub const KEY_TYPE_ML_DSA_65: &str = "ML-DSA-65";
+
+/// Deserializes a key that is absent (empty) or exactly `LEN` bytes, so a
+/// stored or received identity cannot carry a truncated or padded key.
+fn key_of_len<'de, D, const LEN: usize>(deserializer: D) -> std::result::Result<Vec<u8>, D::Error>
 where
     D: Deserializer<'de>,
 {
     let bytes: Vec<u8> = Vec::deserialize(deserializer)?;
-    // Absent is legal; wrong-length is not. An identity holds an ML-DSA-65 key
-    // only once its holder adds one from hardware that can keep it; nothing
-    // here mints one on its behalf.
-    if !bytes.is_empty() && bytes.len() != ML_DSA_65_VERIFYING_KEY_LEN {
+    if !bytes.is_empty() && bytes.len() != LEN {
         return Err(serde::de::Error::custom(format!(
-            "ML-DSA-65 verifying key must be exactly {} bytes when present, got {}",
-            ML_DSA_65_VERIFYING_KEY_LEN,
+            "an identity key of this kind is {LEN} bytes when present, got {}",
             bytes.len()
         )));
     }
     Ok(bytes)
+}
+
+fn ml_dsa_key<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<u8>, D::Error> {
+    key_of_len::<D, ML_DSA_65_VERIFYING_KEY_LEN>(d)
+}
+
+fn slh_dsa_key<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<u8>, D::Error> {
+    key_of_len::<D, SLH_DSA_VERIFYING_KEY_LEN>(d)
+}
+
+/// Verifies what an identity signs day to day (credentials, envelopes,
+/// revocation approvals, session delegations, receipts): the ML-DSA-65
+/// signature against `key`, and the SLH-DSA leg when the signature carries
+/// one. Only an identity root's registration and key rotation demand both
+/// legs; those verify under `SlhDsaPolicy::Required`.
+pub fn verify_identity_signature(
+    key: &AccountPublicKey,
+    context: SignatureContext,
+    message: &[u8],
+    signature: &AccountSignature,
+) -> tenzro_crypto::error::Result<VerifiedLegs> {
+    verify_ml_dsa_component(&key.ml_dsa, context, message, &signature.ml_dsa)?;
+    match signature.slh_dsa.as_deref() {
+        None => Ok(VerifiedLegs { slh_dsa: false }),
+        leg => verify_slh_dsa_component(
+            key.slh_dsa.as_deref(),
+            context,
+            message,
+            leg,
+            SlhDsaPolicy::WhenPresent,
+        ),
+    }
 }
 
 /// Status of an identity in the registry
@@ -57,12 +92,15 @@ impl std::fmt::Display for IdentityStatus {
     }
 }
 
-/// Information about a public key associated with an identity
+/// A further public key an identity publishes beside its own key (which is
+/// [`TenzroIdentity::ml_dsa_key`]): a key-agreement key, or a key in the
+/// format of another chain or protocol. None of them signs for the identity
+/// on Tenzro.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublicKeyInfo {
     /// Key identifier (e.g., "key-1")
     pub key_id: String,
-    /// Key type (e.g., "Ed25519", "Secp256k1")
+    /// Key type (e.g., "ML-KEM-768", or "Secp256k1" for an EVM account key)
     pub key_type: String,
     /// The public key bytes
     pub public_key: Vec<u8>,
@@ -369,7 +407,7 @@ pub enum IdentityData {
 pub struct TenzroIdentity {
     /// The DID for this identity
     pub did: TenzroDid,
-    /// Public keys associated with this identity
+    /// Further public keys the identity publishes; see [`PublicKeyInfo`]
     pub public_keys: Vec<PublicKeyInfo>,
     /// Identity-specific data (Human or Machine)
     pub identity_data: IdentityData,
@@ -379,13 +417,20 @@ pub struct TenzroIdentity {
     pub wallet_address: Address,
     /// Wallet ID for signing operations
     pub wallet_id: String,
-    /// ML-DSA-65 verifying key (FIPS 204) of the holder, or empty when the
-    /// holder has none. The signing key is the holder's, never this node's.
-    ///
-    /// Length-validated on deserialization: empty or exactly 1952 bytes, so
-    /// stored / network-received identities cannot carry a malformed PQ key.
-    #[serde(deserialize_with = "validate_pq_verifying_key")]
-    pub pq_verifying_key: Vec<u8>,
+    /// The identity's key: the ML-DSA-65 verifying key (1952 bytes) every
+    /// signature the identity makes verifies against. Empty for a delegated
+    /// agent, which signs nothing itself. The signing key is the holder's,
+    /// never this node's.
+    #[serde(deserialize_with = "ml_dsa_key")]
+    pub ml_dsa_key: Vec<u8>,
+    /// The SLH-DSA-SHAKE-192s verifying key (48 bytes) beside it. An identity
+    /// root (a human, an autonomous machine) has one, and its registration
+    /// and key rotations are signed by both keys; empty otherwise.
+    #[serde(deserialize_with = "slh_dsa_key")]
+    pub slh_dsa_key: Vec<u8>,
+    /// What the identity's key rotations recorded; `None` while the key in
+    /// force is the one it was registered with.
+    pub key_rotation: Option<crate::key_rotation::KeyRotationRecord>,
     /// Creation timestamp
     pub created_at: DateTime<Utc>,
     /// Last update timestamp
@@ -504,9 +549,23 @@ impl TenzroIdentity {
         self.updated_at = Utc::now();
     }
 
-    /// Returns the bytes of the bound ML-DSA-65 verifying key.
-    pub fn pq_verifying_key_bytes(&self) -> &[u8] {
-        &self.pq_verifying_key
+    /// The identity's key as verifiers take it: the ML-DSA-65 key and, for
+    /// an identity root, its SLH-DSA key. `None` for an identity with no key.
+    pub fn account_key(&self) -> Option<AccountPublicKey> {
+        AccountPublicKey::new(
+            self.ml_dsa_key.clone(),
+            (!self.slh_dsa_key.is_empty()).then(|| self.slh_dsa_key.clone()),
+        )
+        .ok()
+    }
+
+    /// The ML-DSA-65 key the DID derives from: the key the identity was
+    /// registered with, which a rotation records when it replaces it.
+    pub fn inception_key(&self) -> &[u8] {
+        match &self.key_rotation {
+            Some(record) => &record.inception_key,
+            None => &self.ml_dsa_key,
+        }
     }
 }
 
@@ -723,9 +782,9 @@ mod tests {
             did: TenzroDid::new_human(),
             public_keys: vec![PublicKeyInfo {
                 key_id: "key-1".to_string(),
-                key_type: "Ed25519".to_string(),
+                key_type: "X25519MLKEM768".to_string(),
                 public_key: vec![1; 32],
-                purposes: vec![KeyPurpose::Authentication, KeyPurpose::AssertionMethod],
+                purposes: vec![KeyPurpose::KeyAgreement],
             }],
             identity_data: IdentityData::Human {
                 display_name: "Alice".to_string(),
@@ -734,7 +793,9 @@ mod tests {
             status: IdentityStatus::Active,
             wallet_address: Address::new([0u8; 32]),
             wallet_id: "wallet-1".to_string(),
-            pq_verifying_key: test_pq_vk(),
+            ml_dsa_key: test_pq_vk(),
+            slh_dsa_key: Vec::new(),
+            key_rotation: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             metadata: HashMap::new(),
@@ -746,9 +807,9 @@ mod tests {
             did: TenzroDid::delegated_machine("ctrl-id", &[2; 32]).unwrap(),
             public_keys: vec![PublicKeyInfo {
                 key_id: "key-1".to_string(),
-                key_type: "Ed25519".to_string(),
+                key_type: "X25519MLKEM768".to_string(),
                 public_key: vec![2; 32],
-                purposes: vec![KeyPurpose::Authentication],
+                purposes: vec![KeyPurpose::KeyAgreement],
             }],
             identity_data: IdentityData::Machine {
                 capabilities: vec!["inference".to_string()],
@@ -760,7 +821,9 @@ mod tests {
             status: IdentityStatus::Active,
             wallet_address: Address::new([1u8; 32]),
             wallet_id: "wallet-2".to_string(),
-            pq_verifying_key: test_pq_vk(),
+            ml_dsa_key: test_pq_vk(),
+            slh_dsa_key: Vec::new(),
+            key_rotation: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             metadata: HashMap::new(),

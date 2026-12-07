@@ -272,5 +272,42 @@
         "size_bytes": 269070420
       }
     }
+  },
+  {
+    "capabilities": [],
+    "capability_priors": {},
+    "components": [
+      {
+        "path": "t0-gamma-grouped-fp16.onnx",
+        "repo": "theforecastingcompany/t0-gamma-onnx-fp16",
+        "revision": "04cbc65a254d062e3e6a34c39953e2024a360c13",
+        "sha256": "0c23931d6ddd4a37b528c2aa1893be0c539816ea70e0d5a4c42200289fb111d7",
+        "size": 511907000
+      }
+    ],
+    "gated": false,
+    "licence": {
+      "name": "Apache 2.0",
+      "tier": "permissive"
+    },
+    "model": {
+      "engine": "onnx-forecast",
+      "spec": {
+        "batch_size": 1,
+        "context_length": 8192,
+        "description": "t0-gamma (The Forecasting Company, Apache-2.0, 2026-10-12): grouped multivariate patch decoder with known-future covariates and 21 native quantiles. The vendor's own ONNX export, weights stored in float16 and computed in float32; the vendor's parity report against PyTorch stays under 0.4% of the forecast spread at every tested context and horizon.",
+        "family": "t0",
+        "hf_filename": "t0-gamma-grouped-fp16.onnx",
+        "hf_repo": "theforecastingcompany/t0-gamma-onnx-fp16",
+        "id": "t0-gamma",
+        "max_horizon": 1024,
+        "min_ram_gb": 2,
+        "n_quantiles": 21,
+        "name": "t0 gamma",
+        "output_name": "quantiles",
+        "parameters": "256M",
+        "size_bytes": 511907000
+      }
+    }
   }
 ]

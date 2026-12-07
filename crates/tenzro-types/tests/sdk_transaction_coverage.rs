@@ -95,16 +95,16 @@ fn every_sdk_builds_every_transaction_type() {
     );
 }
 
-/// The SDKs prove possession of an enrolled ML-DSA-65 key under the context
+/// The SDKs prove possession of an enrolled SLH-DSA key under the context
 /// the node verifies it with.
 #[test]
 fn sdks_enroll_pq_keys_under_the_node_context() {
-    let node = read("crates/tenzro-crypto/src/composite.rs");
+    let node = read("crates/tenzro-crypto/src/account_signature.rs");
     let ctx = node
         .lines()
-        .find_map(|l| l.trim().strip_prefix("Self::PqKeyEnrollment => b\""))
+        .find_map(|l| l.trim().strip_prefix("Self::SlhDsaKeyEnrollment => b\""))
         .and_then(|l| l.split('"').next())
-        .expect("the node's PqKeyEnrollment context");
+        .expect("the node's SlhDsaKeyEnrollment context");
     let rust = read("sdk/tenzro-sdk/src/account_keys.rs");
     assert!(
         rust.contains(&format!(

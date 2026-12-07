@@ -4,7 +4,7 @@
 
 use crate::error::SdkResult;
 use crate::rpc::RpcClient;
-use crate::wallet::HybridSigner;
+use crate::wallet::AccountSigner;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -47,7 +47,7 @@ impl AgentClient {
         method: &str,
         mut params: serde_json::Value,
         sender_did: &str,
-        signer: &dyn HybridSigner,
+        signer: &dyn AccountSigner,
         agent_did: &str,
     ) -> SdkResult<T> {
         crate::a2a_envelope::sign(agent_did, method, &mut params, sender_did, signer).await?;
@@ -68,7 +68,7 @@ impl AgentClient {
     pub async fn delegate_task(
         &self,
         sender_did: &str,
-        signer: &dyn HybridSigner,
+        signer: &dyn AccountSigner,
         agent_did: &str,
         task_description: &str,
     ) -> SdkResult<A2aSendMessageResponse> {
@@ -88,7 +88,7 @@ impl AgentClient {
     pub async fn get_a2a_task(
         &self,
         sender_did: &str,
-        signer: &dyn HybridSigner,
+        signer: &dyn AccountSigner,
         agent_did: &str,
         task_id: &str,
     ) -> SdkResult<A2aTask> {
@@ -107,7 +107,7 @@ impl AgentClient {
     pub async fn list_a2a_tasks(
         &self,
         sender_did: &str,
-        signer: &dyn HybridSigner,
+        signer: &dyn AccountSigner,
         agent_did: &str,
         filter: &A2aTaskFilter,
     ) -> SdkResult<A2aTaskList> {
@@ -122,7 +122,7 @@ impl AgentClient {
     pub async fn cancel_a2a_task(
         &self,
         sender_did: &str,
-        signer: &dyn HybridSigner,
+        signer: &dyn AccountSigner,
         agent_did: &str,
         task_id: &str,
     ) -> SdkResult<A2aTask> {

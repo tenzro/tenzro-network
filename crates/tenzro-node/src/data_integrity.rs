@@ -1,12 +1,12 @@
-//! W3C Data Integrity proofs (`ecdsa-jcs-2019`) made by a hardware key.
+//! W3C Data Integrity proofs (`mldsa65-jcs-2024`) made by a hardware-held
+//! ML-DSA-65 key.
 //!
 //! A document the node publishes (its DID Document, a credential it issues)
-//! is signed by a P-256 key held in this machine's TPM or Secure Enclave
-//! through [`tenzro_device_key::signer`]. The proof follows the
-//! `ecdsa-jcs-2019` cryptosuite: the document without its `proof` and the
-//! proof options are each canonicalised with JSON Canonicalization (RFC 8785)
-//! and hashed with SHA-256, and the key signs `hash(options) || hash(doc)`.
-//! The signature is raw `r || s`, multibase base58btc (`z...`).
+//! is signed by the ML-DSA-65 key held in or sealed to this machine's TPM or
+//! Secure Enclave. The document without its `proof` and the proof options
+//! are each canonicalised with JSON Canonicalization (RFC 8785) and hashed
+//! with SHA-256, and the key signs the digest of both under the credential
+//! context. The signature is multibase base58btc (`z...`).
 //!
 //! A relay or cache that edits one byte of the document, or moves the proof
 //! onto another document, breaks the signature.
@@ -17,21 +17,21 @@
 //! the caller supplies.
 
 use serde_json::{Map, Value};
-use tenzro_device_key::HardwareSigner;
+use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
 
 use tenzro_trust::proof::{CRYPTOSUITE, PROOF_TYPE};
 
-pub use tenzro_trust::proof::{p256_from_jwk, p256_jwk};
+pub use tenzro_trust::proof::{ml_dsa_from_jwk, ml_dsa_jwk};
 
 /// Attach a proof by `signer` to `document`, naming `verification_method`
 /// as the key that made it.
 pub fn sign(
     mut document: Value,
-    signer: &dyn HardwareSigner,
+    signer: &dyn AccountSigner,
     verification_method: &str,
     proof_purpose: &str,
     created: &str,
-) -> tenzro_device_key::Result<Value> {
+) -> tenzro_crypto::Result<Value> {
     if let Value::Object(map) = &mut document {
         map.remove("proof");
     }
@@ -43,7 +43,7 @@ pub fn sign(
         "created": created,
     });
     let digest = tenzro_trust::proof::signing_digest(&document, &options);
-    let signature = signer.sign_prehash(&digest)?;
+    let signature = signer.sign(SignatureContext::Credential, &digest)?.ml_dsa;
     let mut proof = options;
     proof["proofValue"] = Value::String(format!("z{}", bs58::encode(signature).into_string()));
     if let Value::Object(map) = &mut document {
@@ -69,9 +69,9 @@ pub enum ProofError {
     NotTheSubjectsKey,
 }
 
-/// Verify `document`'s proof under `public_key_sec1`, returning the proof's
-/// `verificationMethod`.
-pub fn verify(document: &Value, public_key_sec1: &[u8]) -> Result<String, ProofError> {
+/// Verify `document`'s proof under the ML-DSA-65 key `public_key`, returning
+/// the proof's `verificationMethod`.
+pub fn verify(document: &Value, public_key: &[u8]) -> Result<String, ProofError> {
     let mut body = document.clone();
     let proof = match &mut body {
         Value::Object(map) => map.remove("proof").ok_or(ProofError::Missing)?,
@@ -97,9 +97,13 @@ pub fn verify(document: &Value, public_key_sec1: &[u8]) -> Result<String, ProofE
     let mut options: Map<String, Value> = proof.clone();
     options.remove("proofValue");
     let digest = tenzro_trust::proof::signing_digest(&body, &Value::Object(options));
-    if !tenzro_device_key::signer::verify_p256_prehash(public_key_sec1, &digest, &value) {
-        return Err(ProofError::BadSignature);
-    }
+    tenzro_crypto::account_signature::verify_ml_dsa_component(
+        public_key,
+        SignatureContext::Credential,
+        &digest,
+        &value,
+    )
+    .map_err(|_| ProofError::BadSignature)?;
     Ok(method)
 }
 
@@ -108,9 +112,10 @@ pub(crate) mod tests {
     use super::*;
     use p256::ecdsa::SigningKey;
     use p256::ecdsa::signature::hazmat::PrehashSigner;
-    use tenzro_device_key::{DeviceSignature, HardwareBackend};
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
+    use tenzro_device_key::{DeviceSignature, HardwareBackend, HardwareSigner};
 
-    /// Test-only stand-in for a TPM key.
+    /// Test-only stand-in for a TPM key that tags this machine's own rows.
     pub(crate) struct TestSigner(pub SigningKey);
 
     impl HardwareSigner for TestSigner {
@@ -135,10 +140,16 @@ pub(crate) mod tests {
         TestSigner(SigningKey::from_slice(&[seed; 32]).unwrap())
     }
 
+    /// A signer holding the ML-DSA-65 key of `seed`.
+    pub(crate) fn account_signer(seed: u8) -> TestAccountSigner {
+        TestAccountSigner::new(seed)
+    }
+
     #[test]
     fn a_signed_document_verifies_and_any_edit_breaks_it() {
-        let s = test_signer(3);
-        let pk = s.public_key_sec1().unwrap();
+        use tenzro_crypto::account_signature::AccountSigner as _;
+        let s = account_signer(3);
+        let pk = s.public_key().ml_dsa.clone();
         let doc =
             serde_json::json!({"id": "did:tenzro:machine:x", "service": [{"url": "https://a"}]});
         let signed = sign(
@@ -159,7 +170,7 @@ pub(crate) mod tests {
         moved["proof"]["proofPurpose"] = "authentication".into();
         assert_eq!(verify(&moved, &pk), Err(ProofError::BadSignature));
 
-        let other = test_signer(4).public_key_sec1().unwrap();
+        let other = account_signer(4).public_key().ml_dsa.clone();
         assert_eq!(verify(&signed, &other), Err(ProofError::BadSignature));
     }
 }

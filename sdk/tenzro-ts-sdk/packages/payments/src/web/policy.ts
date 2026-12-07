@@ -46,7 +46,7 @@ export interface PublisherPolicy {
 }
 
 /** The default scheme order: a voucher on a channel, then a signed one-off payment. */
-export const DEFAULT_SCHEMES = ["batch-settlement", "tenzro-hybrid"];
+export const DEFAULT_SCHEMES = ["batch-settlement", "tenzro-mldsa65"];
 
 /** The route `pathname` falls under: an exact path wins, then the longest prefix. */
 export function matchRoute(routes: PaidRoute[], pathname: string): PaidRoute | undefined {

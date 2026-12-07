@@ -15,7 +15,10 @@ fn main() {
         return;
     }
 
-    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("swift/TenzroSE.swift");
+    // Read when the script runs, not when it was compiled: a release build stages the source in a new
+    // directory each time, and a build script kept from an earlier run would look in the old one.
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+    let src = PathBuf::from(manifest_dir).join("swift/TenzroSE.swift");
     println!("cargo:rerun-if-changed={}", src.display());
     println!("cargo:rerun-if-env-changed=TENZRO_SWIFTC");
 

@@ -21,7 +21,7 @@ Once 0.9.x publishes, switch to `cargo add tenzro-sdk` / `tenzro-sdk = "0.9"`.
 
 The core is always built: `RpcClient` and `TenzroClient` with discovery and
 by-name calls, configuration, errors (`SdkError`, `ApiError`) and types,
-access and sign-in, the `HybridSigner` interface and the passkey client,
+access and sign-in, the `AccountSigner` interface and the passkey client,
 wallets and the typed transaction builders. Each capability is a cargo feature
 that adds its modules, its `TenzroClient` accessors and only the dependencies
 they need. `full`, the default, enables them all.
@@ -48,7 +48,7 @@ capability) and the Python SDK (`tenzro` and one subpackage per capability).
 
 ```rust,no_run
 use std::sync::Arc;
-use tenzro_sdk::{Address, TenzroClient, wallet::HybridSigner};
+use tenzro_sdk::{Address, TenzroClient, wallet::AccountSigner};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -70,7 +70,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 // Send TNZO, signed by a key held in the TPM or Secure Enclave.
 async fn send(
     client: &TenzroClient,
-    signer: Arc<dyn HybridSigner>,
+    signer: Arc<dyn AccountSigner>,
     to: Address,
 ) -> tenzro_sdk::SdkResult<String> {
     client.wallet().send_self_custody(&signer, to, 1_000_000_000_000_000_000).await
@@ -100,7 +100,7 @@ either cannot be read the SDK fails rather than sign with a default.
 
 ## Signing
 
-Every signature comes from hardware. A `HybridSigner` holds a P-256 key in the TPM 2.0 or the Secure Enclave (or answers with a passkey assertion), and adds the ML-DSA-65 leg the hardware derives; the node checks both as one composite signature and requires both. An account signs nothing until it has enrolled an ML-DSA-65 key; `client.account_keys().send_enrolling(..)` sends a transaction and, when the node answers that no key is enrolled, enrols the hardware's key and sends it again. The SDK never holds a private key and refuses to sign without one. Implement `HybridSigner` over the machine's key with the `tenzro-device-key` crate, which reaches the TPM and the Secure Enclave.
+The ML-DSA-65 key of an account is its only authority: it names the account (`account_address`) and its signature is the only one a Tenzro verifier accepts. An `AccountSigner` holds that key in hardware or derives its seed from, or seals it to, hardware (a TPM, the Secure Enclave, a passkey's PRF output). An identity root, a validator's registration and other long-lived objects also carry an SLH-DSA-SHAKE-192s leg, which a signer with an SLH-DSA key makes on every message. An account needs no enrolment before its first transaction; `client.account_keys().enroll_slh_dsa_key(..)` adds the optional second leg. A signer also holds a P-256 device key for external protocols and attestation publications (`sign_external`), never as authority. The SDK never holds a private key and refuses to sign without one. Implement `AccountSigner` over the machine's key with the `tenzro-device-key` crate, which reaches the TPM and the Secure Enclave.
 
 `client.transactions()` builds and signs every consensus transaction type (`TxKind`): the node only encodes the signing payload (`tenzro_getSigningPayload`), and the SDK checks that the encoding is the transaction it built before the signer signs. `client.wallet().send_self_custody(..)` is the shorthand for a TNZO transfer. `client.transactions().prepare(from, &tx)` is a dry run: the node encodes the signing payload, the SDK checks it, and nothing is signed or submitted.
 
@@ -179,7 +179,7 @@ and the renter stops the rental with `RefundEscrow`.
 ```rust,no_run
 # async fn run(
 #     client: tenzro_sdk::TenzroClient,
-#     signer: &dyn tenzro_sdk::wallet::HybridSigner,
+#     signer: &dyn tenzro_sdk::wallet::AccountSigner,
 # ) -> tenzro_sdk::SdkResult<()> {
 use tenzro_sdk::RentRequest;
 

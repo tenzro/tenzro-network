@@ -129,7 +129,7 @@ impl SettlementClient {
     /// claims the highest voucher on chain and reports what is due.
     pub async fn close_payment_channel(
         &self,
-        signer: &dyn crate::wallet::HybridSigner,
+        signer: &dyn crate::wallet::AccountSigner,
         channel_id: &str,
     ) -> SdkResult<ChannelClose> {
         let timestamp_ms = std::time::SystemTime::now()
@@ -164,14 +164,12 @@ pub fn owner_request_message(method: &str, canonical: &[u8], timestamp_ms: i64) 
 /// `{channel_id, timestamp_ms, public_key, signature}`: the channel's payer
 /// signs the 32-byte channel id under the account-owner context.
 async fn signed_owner_request(
-    signer: &dyn crate::wallet::HybridSigner,
+    signer: &dyn crate::wallet::AccountSigner,
     method: &str,
     channel_id: &str,
     timestamp_ms: i64,
 ) -> SdkResult<serde_json::Value> {
-    use crate::wallet::{
-        ACCOUNT_OWNER_SIGNATURE_CONTEXT, composite_message_representative, composite_signature_json,
-    };
+    use crate::wallet::{ACCOUNT_OWNER_SIGNATURE_CONTEXT, checked_ml_dsa_key, sign_account};
     let id: [u8; 32] = hex::decode(channel_id.trim_start_matches("0x"))
         .ok()
         .and_then(|b| b.try_into().ok())
@@ -181,13 +179,12 @@ async fn signed_owner_request(
             )
         })?;
     let message = owner_request_message(method, &id, timestamp_ms);
-    let m_prime = composite_message_representative(ACCOUNT_OWNER_SIGNATURE_CONTEXT, &message);
-    let (p256, pq) = signer.sign_composite(&m_prime).await?;
+    let signature = sign_account(signer, ACCOUNT_OWNER_SIGNATURE_CONTEXT, &message).await?;
     Ok(serde_json::json!({
         "channel_id": channel_id,
         "timestamp_ms": timestamp_ms,
-        "public_key": hex::encode(signer.p256_public_key()),
-        "signature": composite_signature_json(&p256, pq.as_deref()),
+        "public_key": hex::encode(checked_ml_dsa_key(signer)?),
+        "signature": signature,
     }))
 }
 

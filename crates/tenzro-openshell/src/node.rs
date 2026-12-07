@@ -165,7 +165,7 @@ mod tests {
     use std::sync::Arc;
 
     use crate::authority::{Authority, Proposed, StateAuthority};
-    use tenzro_crypto::composite::CompositePublicKey;
+    use tenzro_crypto::account_signature::AccountPublicKey;
 
     const AGENT: &str = "did:tenzro:machine:a:b";
 
@@ -214,9 +214,9 @@ mod tests {
         let d = Arc::new(NodeDelegations::new(url).unwrap());
         let a = StateAuthority::over(
             crate::credential_driver::tests::MACHINE,
-            CompositePublicKey {
-                p256: vec![],
-                pq: None,
+            AccountPublicKey {
+                ml_dsa: vec![],
+                slh_dsa: None,
             },
             1337,
             d,
@@ -250,9 +250,9 @@ mod tests {
         let d = Arc::new(NodeDelegations::new(url).unwrap());
         let a = StateAuthority::over(
             crate::credential_driver::tests::MACHINE,
-            CompositePublicKey {
-                p256: vec![],
-                pq: None,
+            AccountPublicKey {
+                ml_dsa: vec![],
+                slh_dsa: None,
             },
             1337,
             d,
@@ -270,9 +270,9 @@ mod tests {
         let d = Arc::new(NodeDelegations::new("http://127.0.0.1:9/").unwrap());
         let a = StateAuthority::over(
             crate::credential_driver::tests::MACHINE,
-            CompositePublicKey {
-                p256: vec![],
-                pq: None,
+            AccountPublicKey {
+                ml_dsa: vec![],
+                slh_dsa: None,
             },
             1337,
             d,

@@ -685,8 +685,8 @@ mod tests {
             "signer repeated to inflate the count"
         );
         let mut m = cert.clone();
-        m.signatures[1].p256 = vec![];
-        assert!(m.verify(&ctx).is_err(), "P-256 leg stripped");
+        m.signatures[1].ml_dsa = vec![];
+        assert!(m.verify(&ctx).is_err(), "signature stripped");
         let mut m = cert.clone();
         m.signatures.swap(0, 1);
         assert!(
@@ -889,8 +889,8 @@ mod tests {
     /// (default one million) across all cores. A forgery is a mutation that
     /// verifies while attesting a different checkpoint or signer set, or
     /// that verifies at all after its session certificates were altered; a
-    /// mutation that verifies with only a signature encoding changed (the
-    /// P-256 `s` negated) is counted separately. Session certificates reach
+    /// mutation that verifies with only a signature encoding changed is
+    /// counted separately. Session certificates reach
     /// a verifier only through its book, so every altered or foreign one is
     /// offered to a copy of the book first, the way a bundle from the
     /// network would be. Prints one `GATE {json}` line. Run with
@@ -946,11 +946,9 @@ mod tests {
             "cross_epoch_replay",
             "index_replay",
             "field_rewrite",
-            "stripped_p256",
             "stripped_ml_dsa",
             "signature_swap",
             "session_swap",
-            "p256_s_negated",
             "session_rewrite",
             "rogue_session_key",
             "cross_epoch_session",
@@ -1047,11 +1045,6 @@ mod tests {
                                     4 => m.checkpoint.anchor_round ^= 1,
                                     _ => m.checkpoint.timestamp_ms += 1,
                                 },
-                                "stripped_p256" => {
-                                    let at = rng.gen_range(0..m.signatures.len());
-                                    let keep = rng.gen_range(0..m.signatures[at].p256.len());
-                                    m.signatures[at].p256.truncate(keep);
-                                }
                                 "stripped_ml_dsa" => {
                                     let at = rng.gen_range(0..m.signatures.len());
                                     let keep = rng.gen_range(0..m.signatures[at].ml_dsa.len());
@@ -1068,20 +1061,6 @@ mod tests {
                                     let b =
                                         (a + rng.gen_range(1..m.sessions.len())) % m.sessions.len();
                                     m.sessions.swap(a, b);
-                                }
-                                "p256_s_negated" => {
-                                    let at = rng.gen_range(0..m.signatures.len());
-                                    let sig =
-                                        p256::ecdsa::Signature::from_slice(&m.signatures[at].p256)
-                                            .unwrap();
-                                    let (r, s_scalar) = sig.split_scalars();
-                                    let high_s = -*s_scalar;
-                                    let neg = p256::ecdsa::Signature::from_scalars(
-                                        r.to_bytes(),
-                                        high_s.to_bytes(),
-                                    )
-                                    .unwrap();
-                                    m.signatures[at].p256 = neg.to_bytes().to_vec();
                                 }
                                 "session_rewrite" => {
                                     let at = rng.gen_range(0..m.sessions.len());

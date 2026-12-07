@@ -19,8 +19,8 @@
 //!
 //! `cargo test -p tenzro-node --test identity_revocation_consensus`
 
-use tenzro_crypto::composite::testing::TestHybridSigner;
-use tenzro_crypto::composite::{CompositeSignature, HybridSigner, SignatureContext};
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
+use tenzro_crypto::account_signature::{AccountSignature, AccountSigner, SignatureContext};
 use tenzro_identity::{IdentityRegistry, IdentityStatus};
 use tenzro_types::agent_terms::{
     AgentTerms, AgentTermsApproval, OP_DELEGATE_AGENT, ServingNode, TermsScope,
@@ -151,16 +151,16 @@ fn call(selector: [u8; 4], body: &impl serde::Serialize) -> Vec<u8> {
 
 /// A person: its passkey and the human DID that derives from it.
 struct Person {
-    passkey: TestHybridSigner,
+    passkey: TestAccountSigner,
     did: String,
 }
 
 impl Person {
     fn new(seed: u8) -> Self {
-        let passkey = TestHybridSigner::hybrid(seed);
+        let passkey = TestAccountSigner::with_slh_dsa(seed);
         let did = format!(
             "did:tenzro:human:{}",
-            tenzro_types::did_derivation::human_id(&passkey.public_key().p256)
+            tenzro_types::did_derivation::human_id(&passkey.public_key().ml_dsa)
         );
         Self { passkey, did }
     }
@@ -170,38 +170,28 @@ impl Person {
             did: self.did.clone(),
             identity_type: "human".into(),
             display_name: "person".into(),
-            controller_pubkey: self.passkey.public_key().p256.clone(),
-            key_type: "P-256".into(),
+            controller_pubkey: self.passkey.public_key().ml_dsa.clone(),
+            key_type: "ML-DSA-65".into(),
             wallet_id: format!("wallet-{wallet}"),
             wallet_address: Address::new([wallet; 32]),
-            pq_verifying_key: self.passkey.public_key().pq.clone().expect("hybrid"),
+            slh_dsa_verifying_key: self.passkey.public_key().slh_dsa.clone().expect("an SLH-DSA key"),
             metadata: Default::default(),
             proof: RegistrationProof::Hardware {
-                signature: tenzro_types::account_signature::CompositeSignature::classical(
-                    tenzro_types::account_signature::ClassicalProof::Raw {
-                        signature: Vec::new(),
-                    },
-                ),
+                signature: AccountSignature::new(Vec::new()),
             },
         };
         let statement = registration_statement(&payload);
-        let classical =
-            self.passkey
-                .sign_passkey(0x05, SignatureContext::IdentityRegistration, &statement);
-        let pq = self
-            .passkey
-            .sign(SignatureContext::IdentityRegistration, &statement)
-            .unwrap()
-            .pq
-            .expect("hybrid");
         payload.proof = RegistrationProof::Hardware {
-            signature: CompositeSignature::hybrid(classical, pq),
+            signature: self
+                .passkey
+                .sign(SignatureContext::IdentityRegistration, &statement)
+                .unwrap(),
         };
         call(SELECTOR_IDENTITY_REGISTER, &payload)
     }
 
-    /// This person's passkey assertion over the custody challenge for `op`
-    /// over `target`.
+    /// This person's approval of the custody challenge for `op` over
+    /// `target`: both legs of its keys over the challenge digest.
     fn approve(&self, op: &[u8], target: &[u8]) -> AgentTermsApproval {
         let account = vec![0x0a; 32];
         let nonce = [7u8; 16];
@@ -209,12 +199,11 @@ impl Person {
         AgentTermsApproval {
             account,
             nonce,
-            root_public_key: self.passkey.public_key().p256.clone(),
-            signature: self.passkey.sign_passkey_composite(
-                0x05,
-                SignatureContext::AccountOwner,
-                &digest,
-            ),
+            root_public_key: self.passkey.public_key().ml_dsa.clone(),
+            signature: self
+                .passkey
+                .sign(SignatureContext::AccountOwner, &digest)
+                .unwrap(),
         }
     }
 
@@ -240,8 +229,8 @@ impl Person {
             serving_nodes: vec![ServingNode {
                 machine_did: "did:tenzro:machine:serving".into(),
                 operator_did: "did:tenzro:human:op".into(),
-                dpop_public_key: hex::encode(
-                    TestHybridSigner::p256_only(99).public_key().p256.clone(),
+                node_public_key: hex::encode(
+                    TestAccountSigner::new(99).public_key().ml_dsa.clone(),
                 ),
                 ..Default::default()
             }],

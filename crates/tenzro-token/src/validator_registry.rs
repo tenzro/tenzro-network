@@ -295,14 +295,11 @@ impl ValidatorRegistryStatus {
 pub struct ValidatorRegistryEntry {
     /// Operator / consensus address (also the staking address — unified).
     pub address: Address,
-    /// ML-DSA-65 verifying key of the hardware-held consensus key (1952
-    /// bytes, FIPS 204).
+    /// ML-DSA-65 verifying key of the consensus key (1952 bytes, FIPS 204).
     pub ml_dsa_pubkey: Vec<u8>,
-    /// Uncompressed SEC1 P-256 key of the same composite key (65 bytes).
-    pub p256_pubkey: Vec<u8>,
-    /// The node's Ed25519 key, derived from its hardware; `address` is its
-    /// address. Not a network address: the validator announces where to
-    /// reach it on every boot.
+    /// The node's transport identity key (Ed25519, the peer-to-peer
+    /// transport's own format; not authority). Not a network address: the
+    /// validator announces where to reach it on every boot.
     pub node_key: [u8; 32],
     /// Address that receives staking rewards and withdrawn principal.
     /// May differ from `address` to allow cold-storage payouts.
@@ -355,7 +352,6 @@ impl ValidatorRegistryEntry {
     pub fn new_candidate(
         address: Address,
         ml_dsa_pubkey: Vec<u8>,
-        p256_pubkey: Vec<u8>,
         node_key: [u8; 32],
         withdrawal_address: Address,
         self_stake: u128,
@@ -370,11 +366,6 @@ impl ValidatorRegistryEntry {
                 ml_dsa_pubkey.len()
             )));
         }
-        if p256_pubkey.len() != 65 || p256_pubkey[0] != 0x04 {
-            return Err(TokenError::InvalidParameter(
-                "P-256 key must be a 65-byte uncompressed SEC1 point".to_string(),
-            ));
-        }
         if metadata_uri.len() > 256 {
             return Err(TokenError::InvalidParameter(format!(
                 "metadata_uri exceeds 256 bytes (got {})",
@@ -385,7 +376,6 @@ impl ValidatorRegistryEntry {
         Ok(Self {
             address,
             ml_dsa_pubkey,
-            p256_pubkey,
             node_key,
             withdrawal_address,
             self_stake,
@@ -499,11 +489,9 @@ pub struct EpochTransitionPlan {
 pub struct RecoveryMember {
     /// Validator address.
     pub address: Address,
-    /// ML-DSA half of the consensus key.
+    /// ML-DSA-65 consensus key.
     pub ml_dsa_pubkey: Vec<u8>,
-    /// ECDSA half of the consensus key.
-    pub p256_pubkey: Vec<u8>,
-    /// The node's Ed25519 key.
+    /// The node's transport identity key.
     pub node_key: [u8; 32],
     /// Self-bonded stake in base units.
     pub self_stake: u128,
@@ -516,7 +504,7 @@ pub struct RegistrySide {
     /// The registry configuration.
     pub config: ValidatorRegistryConfig,
     /// Key rotations waiting for the next epoch boundary.
-    pub pending_keys: Vec<(Address, (Vec<u8>, Vec<u8>))>,
+    pub pending_keys: Vec<(Address, Vec<u8>)>,
     /// First epoch at which a seated key's scheme was not admitted.
     pub unadmitted_since: Vec<(Address, u64)>,
 }
@@ -569,9 +557,8 @@ pub struct ValidatorRegistry {
     hold_unsafe_exits: std::sync::atomic::AtomicBool,
     /// Optional persistent storage backend.
     storage: Option<Arc<dyn tenzro_storage::KvStore>>,
-    /// Consensus keys waiting for the next epoch boundary: (ML-DSA leg,
-    /// ECDSA leg).
-    pending_keys: DashMap<Address, (Vec<u8>, Vec<u8>)>,
+    /// ML-DSA-65 consensus keys waiting for the next epoch boundary.
+    pending_keys: DashMap<Address, Vec<u8>>,
     /// First epoch at which a seated key's scheme was not admitted.
     unadmitted_since: DashMap<Address, u64>,
     /// The first write to the store that failed since it was last taken. The
@@ -718,7 +705,7 @@ impl ValidatorRegistry {
         {
             if let (Some(addr), Ok(key)) = (
                 address_after(&k, PENDING_KEY_PREFIX),
-                bincode::deserialize::<(Vec<u8>, Vec<u8>)>(&v),
+                bincode::deserialize::<Vec<u8>>(&v),
             ) {
                 self.pending_keys.insert(addr, key);
             }
@@ -754,14 +741,13 @@ impl ValidatorRegistry {
         true
     }
 
-    /// Replaces `address`'s consensus key with (`ml_dsa_pubkey`,
-    /// `p256_pubkey`) at the next epoch boundary, without an exit. The VM
+    /// Replaces `address`'s consensus key with `ml_dsa_pubkey` at the next
+    /// epoch boundary, without an exit. The VM
     /// has already checked the new key's proof of possession and scheme.
     pub fn request_key_rotation(
         &self,
         address: &Address,
         ml_dsa_pubkey: Vec<u8>,
-        p256_pubkey: Vec<u8>,
     ) -> Result<()> {
         let entry = self
             .entries
@@ -773,12 +759,12 @@ impl ValidatorRegistry {
             )));
         }
         drop(entry);
-        if self.key_in_use(&ml_dsa_pubkey, &p256_pubkey, address) {
+        if self.key_in_use(&ml_dsa_pubkey, address) {
             return Err(TokenError::InvalidParameter(format!(
                 "the new consensus key of {address} is already registered to another validator"
             )));
         }
-        let key = (ml_dsa_pubkey, p256_pubkey);
+        let key = ml_dsa_pubkey;
         self.put_side(
             format!("{PENDING_KEY_PREFIX}{}", hex::encode(address.as_bytes())),
             bincode::serialize(&key).ok(),
@@ -793,7 +779,7 @@ impl ValidatorRegistry {
     /// Sorted by address, so every node holding the same registry produces
     /// the same value.
     pub fn side_state(&self) -> RegistrySide {
-        let mut pending_keys: Vec<(Address, (Vec<u8>, Vec<u8>))> = self
+        let mut pending_keys: Vec<(Address, Vec<u8>)> = self
             .pending_keys
             .iter()
             .map(|e| (*e.key(), e.value().clone()))
@@ -1185,7 +1171,7 @@ impl ValidatorRegistry {
 
     /// The key rotation `address` has requested and the next epoch
     /// boundary applies, if any.
-    pub fn pending_key(&self, address: &Address) -> Option<(Vec<u8>, Vec<u8>)> {
+    pub fn pending_key(&self, address: &Address) -> Option<Vec<u8>> {
         self.pending_keys.get(address).map(|e| e.value().clone())
     }
 
@@ -1280,20 +1266,20 @@ impl ValidatorRegistry {
     }
 
     /// Whether another validator than `except` already holds this consensus
-    /// key (both legs).
-    pub fn key_in_use(&self, ml_dsa: &[u8], p256: &[u8], except: &Address) -> bool {
-        self.entries.iter().any(|e| {
-            e.key() != except && e.value().ml_dsa_pubkey == ml_dsa && e.value().p256_pubkey == p256
-        })
+    /// key.
+    pub fn key_in_use(&self, ml_dsa: &[u8], except: &Address) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.key() != except && e.value().ml_dsa_pubkey == ml_dsa)
     }
 
     /// The validator holding this consensus key. Looked up in address order,
     /// so the answer does not depend on how the registry's map iterates, even
     /// for a registry that still holds the same key twice.
-    pub fn find_by_key(&self, ml_dsa: &[u8], p256: &[u8]) -> Option<ValidatorRegistryEntry> {
+    pub fn find_by_key(&self, ml_dsa: &[u8]) -> Option<ValidatorRegistryEntry> {
         self.entries
             .iter()
-            .filter(|e| e.value().ml_dsa_pubkey == ml_dsa && e.value().p256_pubkey == p256)
+            .filter(|e| e.value().ml_dsa_pubkey == ml_dsa)
             .map(|e| e.value().clone())
             .min_by(|a, b| a.address.as_bytes().cmp(b.address.as_bytes()))
     }
@@ -1346,7 +1332,6 @@ impl ValidatorRegistry {
         &self,
         address: Address,
         ml_dsa_pubkey: Vec<u8>,
-        p256_pubkey: Vec<u8>,
         node_key: [u8; 32],
         withdrawal_address: Address,
         self_stake: u128,
@@ -1357,7 +1342,7 @@ impl ValidatorRegistry {
 
         // A consensus key belongs to one validator: a second registration of
         // the same key is refused, so a key always names one address.
-        if self.key_in_use(&ml_dsa_pubkey, &p256_pubkey, &address) {
+        if self.key_in_use(&ml_dsa_pubkey, &address) {
             return Err(TokenError::InvalidParameter(format!(
                 "the consensus key of {address} is already registered to another validator"
             )));
@@ -1399,7 +1384,6 @@ impl ValidatorRegistry {
         let entry = ValidatorRegistryEntry::new_candidate(
             address,
             ml_dsa_pubkey,
-            p256_pubkey,
             node_key,
             withdrawal_address,
             self_stake,
@@ -1436,7 +1420,6 @@ impl ValidatorRegistry {
         &self,
         address: Address,
         ml_dsa_pubkey: Vec<u8>,
-        p256_pubkey: Vec<u8>,
         node_key: [u8; 32],
         withdrawal_address: Address,
         self_stake: u128,
@@ -1468,7 +1451,6 @@ impl ValidatorRegistry {
         let mut entry = ValidatorRegistryEntry::new_candidate(
             address,
             ml_dsa_pubkey,
-            p256_pubkey,
             node_key,
             withdrawal_address,
             self_stake,
@@ -1507,7 +1489,6 @@ impl ValidatorRegistry {
             let entry = match self.entries.get(&member.address).map(|e| e.value().clone()) {
                 Some(mut e) => {
                     e.ml_dsa_pubkey = member.ml_dsa_pubkey.clone();
-                    e.p256_pubkey = member.p256_pubkey.clone();
                     e.node_key = member.node_key;
                     e.self_stake = member.self_stake;
                     e.tier = ValidatorTier::from_stake(e.self_stake, &cfg);
@@ -1521,7 +1502,6 @@ impl ValidatorRegistry {
                     let mut e = ValidatorRegistryEntry::new_candidate(
                         member.address,
                         member.ml_dsa_pubkey.clone(),
-                        member.p256_pubkey.clone(),
                         member.node_key,
                         member.address,
                         member.self_stake,
@@ -1960,7 +1940,7 @@ impl ValidatorRegistry {
         let mut rotating: Vec<Address> = self.pending_keys.iter().map(|e| *e.key()).collect();
         rotating.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         for addr in rotating {
-            let Some((_, (ml_dsa, p256))) = self.pending_keys.remove(&addr) else {
+            let Some((_, ml_dsa)) = self.pending_keys.remove(&addr) else {
                 continue;
             };
             self.put_side(
@@ -1969,7 +1949,6 @@ impl ValidatorRegistry {
             );
             if let Some(mut entry) = self.entries.get_mut(&addr) {
                 entry.ml_dsa_pubkey = ml_dsa;
-                entry.p256_pubkey = p256;
                 entry.updated_at = Timestamp::now();
                 plan.key_rotations.push(addr);
                 let snapshot = entry.clone();
@@ -2202,22 +2181,16 @@ mod tests {
         Address::new(bytes)
     }
 
-    fn p256_key() -> Vec<u8> {
-        let mut k = vec![0u8; 65];
-        k[0] = 0x04;
-        k
-    }
-
-    /// ML-DSA-65 key, P-256 key, node key.
+    /// ML-DSA-65 key, node key.
     ///
     /// Each call gives a different ML-DSA-65 key: the registry holds one
     /// validator per consensus key.
-    fn make_keys() -> (Vec<u8>, Vec<u8>, [u8; 32]) {
+    fn make_keys() -> (Vec<u8>, [u8; 32]) {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut key = vec![0u8; ML_DSA_65_VK_LEN];
         key[..8].copy_from_slice(&n.to_be_bytes());
-        (key, p256_key(), [9u8; 32])
+        (key, [9u8; 32])
     }
 
     /// A live validator can add to its stake.
@@ -2235,7 +2208,6 @@ mod tests {
         reg.seed_genesis_active(
             addr,
             vec![2u8; 1952],
-            p256_key(),
             [3u8; 32],
             addr,
             base,
@@ -2257,7 +2229,6 @@ mod tests {
         reg.seed_genesis_active(
             addr,
             vec![2u8; 1952],
-            p256_key(),
             [3u8; 32],
             addr,
             tenzro_types::constants::MIN_VALIDATOR_STAKE,
@@ -2282,7 +2253,7 @@ mod tests {
     #[test]
     fn seed_genesis_active_idempotent() {
         let reg = ValidatorRegistry::new();
-        let (ck, pk, nk) = make_keys();
+        let (ck, nk) = make_keys();
         let a = make_address(7);
 
         // First seed: inserted
@@ -2290,7 +2261,6 @@ mod tests {
             .seed_genesis_active(
                 a,
                 ck.clone(),
-                pk.clone(),
                 nk,
                 a,
                 DEFAULT_MIN_VALIDATOR_SELF_STAKE,
@@ -2309,7 +2279,6 @@ mod tests {
             .seed_genesis_active(
                 a,
                 ck.clone(),
-                pk.clone(),
                 nk,
                 a,
                 DEFAULT_MIN_VALIDATOR_SELF_STAKE * 2,
@@ -2335,37 +2304,6 @@ mod tests {
             .seed_genesis_active(
                 a,
                 vec![0u8; 100],
-                p256_key(),
-                [0u8; 32],
-                a,
-                DEFAULT_MIN_VALIDATOR_SELF_STAKE,
-                String::new(),
-            )
-            .unwrap_err();
-        assert!(matches!(err, TokenError::InvalidParameter(_)));
-
-        // Wrong P-256 key length
-        let err = reg
-            .seed_genesis_active(
-                a,
-                vec![0u8; ML_DSA_65_VK_LEN],
-                vec![4u8; 64],
-                [0u8; 32],
-                a,
-                DEFAULT_MIN_VALIDATOR_SELF_STAKE,
-                String::new(),
-            )
-            .unwrap_err();
-        assert!(matches!(err, TokenError::InvalidParameter(_)));
-
-        // A compressed P-256 point is refused
-        let mut compressed = p256_key();
-        compressed[0] = 0x02;
-        let err = reg
-            .seed_genesis_active(
-                a,
-                vec![0u8; ML_DSA_65_VK_LEN],
-                compressed,
                 [0u8; 32],
                 a,
                 DEFAULT_MIN_VALIDATOR_SELF_STAKE,
@@ -2383,11 +2321,11 @@ mod tests {
         // (resource-only) validators. Stake-floor enforcement is
         // gone; tier is derived from stake instead.
         let reg = ValidatorRegistry::new();
-        let (ck, pk, nk) = make_keys();
+        let (ck, nk) = make_keys();
         let a = make_address(1);
 
         // Zero stake → Tier 1 admission succeeds.
-        reg.register_candidate(a, ck.clone(), pk.clone(), nk, a, 0, 0, String::new())
+        reg.register_candidate(a, ck.clone(), nk, a, 0, 0, String::new())
             .unwrap();
         let entry = reg.get(&a).unwrap();
         assert_eq!(entry.tier, ValidatorTier::ResourceOnly);
@@ -2398,12 +2336,11 @@ mod tests {
     #[test]
     fn register_at_tier_2_threshold_sets_staked() {
         let reg = ValidatorRegistry::new();
-        let (ck, pk, nk) = make_keys();
+        let (ck, nk) = make_keys();
         let a = make_address(2);
         reg.register_candidate(
             a,
             ck,
-            pk,
             nk,
             a,
             DEFAULT_MIN_VALIDATOR_SELF_STAKE,
@@ -2417,12 +2354,11 @@ mod tests {
     #[test]
     fn register_at_tier_3_threshold_sets_rpc_provider() {
         let reg = ValidatorRegistry::new();
-        let (ck, pk, nk) = make_keys();
+        let (ck, nk) = make_keys();
         let a = make_address(3);
         reg.register_candidate(
             a,
             ck,
-            pk,
             nk,
             a,
             DEFAULT_MIN_RPC_PROVIDER_STAKE,
@@ -2434,12 +2370,11 @@ mod tests {
     }
 
     fn active(reg: &ValidatorRegistry, byte: u8) -> Address {
-        let (ck, pk, nk) = make_keys();
+        let (ck, nk) = make_keys();
         let a = make_address(byte);
         reg.register_candidate(
             a,
             ck,
-            pk,
             nk,
             a,
             DEFAULT_MIN_VALIDATOR_SELF_STAKE,
@@ -2461,12 +2396,11 @@ mod tests {
         for b in 1..=3 {
             active(&reg, b);
         }
-        let (ck, pk, nk) = make_keys();
+        let (ck, nk) = make_keys();
         let small = make_address(20);
         reg.register_candidate(
             small,
             ck,
-            pk,
             nk,
             small,
             DEFAULT_MIN_VALIDATOR_SELF_STAKE,
@@ -2474,12 +2408,11 @@ mod tests {
             String::new(),
         )
         .unwrap();
-        let (ck, pk, nk) = make_keys();
+        let (ck, nk) = make_keys();
         let large = make_address(21);
         reg.register_candidate(
             large,
             ck,
-            pk,
             nk,
             large,
             DEFAULT_MIN_VALIDATOR_SELF_STAKE * 2,
@@ -2517,8 +2450,8 @@ mod tests {
     fn a_seated_validator_rotates_its_key_at_the_next_boundary_without_exiting() {
         let reg = ValidatorRegistry::new();
         let a = active(&reg, 7);
-        let (ml, p) = (vec![0x11u8; 2594], vec![0x04u8; 97]);
-        reg.request_key_rotation(&a, ml.clone(), p.clone()).unwrap();
+        let ml = vec![0x11u8; 2594];
+        reg.request_key_rotation(&a, ml.clone()).unwrap();
         assert_ne!(
             reg.get(&a).unwrap().ml_dsa_pubkey,
             ml,
@@ -2527,7 +2460,7 @@ mod tests {
         let plan = reg.compute_epoch_transition(3);
         assert_eq!(plan.key_rotations, vec![a]);
         let e = reg.get(&a).unwrap();
-        assert_eq!((e.ml_dsa_pubkey, e.p256_pubkey), (ml, p));
+        assert_eq!(e.ml_dsa_pubkey, ml);
         assert_eq!(e.status, ValidatorRegistryStatus::Active);
         assert!(plan.effective_exits.is_empty() && plan.unseated.is_empty());
     }
@@ -2555,8 +2488,7 @@ mod tests {
             !plan.activations.contains(&a),
             "a retired key is not activated"
         );
-        reg.request_key_rotation(&a, vec![0x22u8; 2594], vec![0x04u8; 97])
-            .unwrap();
+        reg.request_key_rotation(&a, vec![0x22u8; 2594]).unwrap();
         let plan = reg.compute_epoch_transition_with(6, &admitted, None);
         assert_eq!(plan.key_rotations, vec![a]);
         assert_eq!(plan.activations, vec![a]);
@@ -2567,12 +2499,11 @@ mod tests {
     #[test]
     fn register_then_activate_then_exit_full_lifecycle() {
         let reg = ValidatorRegistry::new();
-        let (ck, pk, nk) = make_keys();
+        let (ck, nk) = make_keys();
         let a = make_address(1);
         reg.register_candidate(
             a,
             ck.clone(),
-            pk.clone(),
             nk,
             a,
             DEFAULT_MIN_VALIDATOR_SELF_STAKE,
@@ -2615,7 +2546,7 @@ mod tests {
     #[test]
     fn epoch_gate_rejects_below_min_self_stake() {
         let reg = ValidatorRegistry::new();
-        let (ck, pk, nk) = make_keys();
+        let (ck, nk) = make_keys();
         let low = make_address(1);
         let ok = make_address(2);
 
@@ -2624,7 +2555,6 @@ mod tests {
         reg.register_candidate(
             low,
             ck.clone(),
-            pk.clone(),
             nk,
             low,
             DEFAULT_MIN_VALIDATOR_SELF_STAKE - 1,
@@ -2633,11 +2563,10 @@ mod tests {
         )
         .unwrap();
         // At the floor: admissible.
-        let (ck, pk, _) = make_keys();
+        let (ck, _) = make_keys();
         reg.register_candidate(
             ok,
             ck,
-            pk,
             nk,
             ok,
             DEFAULT_MIN_VALIDATOR_SELF_STAKE,
@@ -2669,12 +2598,11 @@ mod tests {
     #[test]
     fn reentry_blocked_during_cooldown() {
         let reg = ValidatorRegistry::new();
-        let (ck, pk, nk) = make_keys();
+        let (ck, nk) = make_keys();
         let a = make_address(1);
         reg.register_candidate(
             a,
             ck.clone(),
-            pk.clone(),
             nk,
             a,
             DEFAULT_MIN_VALIDATOR_SELF_STAKE,
@@ -2693,7 +2621,6 @@ mod tests {
             .register_candidate(
                 a,
                 ck.clone(),
-                pk.clone(),
                 nk,
                 a,
                 DEFAULT_MIN_VALIDATOR_SELF_STAKE,
@@ -2707,7 +2634,6 @@ mod tests {
         reg.register_candidate(
             a,
             ck,
-            pk,
             nk,
             a,
             DEFAULT_MIN_VALIDATOR_SELF_STAKE,
@@ -2725,12 +2651,11 @@ mod tests {
         let reg = ValidatorRegistry::new();
         let mut addrs = Vec::new();
         for i in 1..=n {
-            let (ck, pk, nk) = make_keys();
+            let (ck, nk) = make_keys();
             let a = make_address(i);
             reg.register_candidate(
                 a,
                 ck,
-                pk,
                 nk,
                 a,
                 DEFAULT_MIN_VALIDATOR_SELF_STAKE,
@@ -2802,9 +2727,9 @@ mod tests {
         let reg = ValidatorRegistry::new();
         let mut addrs = Vec::new();
         for (i, stake) in stakes.iter().enumerate() {
-            let (ck, pk, nk) = make_keys();
+            let (ck, nk) = make_keys();
             let a = make_address(i as u8 + 1);
-            reg.register_candidate(a, ck, pk, nk, a, *stake, 0, String::new())
+            reg.register_candidate(a, ck, nk, a, *stake, 0, String::new())
                 .unwrap();
             addrs.push(a);
         }
@@ -2840,12 +2765,11 @@ mod tests {
         assert!(reg.request_exit(&a[0]).is_err());
         assert!(reg.settle_pending_jails(11, &Default::default()).is_empty());
 
-        let (ck, pk, nk) = make_keys();
+        let (ck, nk) = make_keys();
         let replacement = make_address(9);
         reg.register_candidate(
             replacement,
             ck,
-            pk,
             nk,
             replacement,
             DEFAULT_MIN_VALIDATOR_SELF_STAKE,
@@ -3192,12 +3116,11 @@ mod tests {
     #[test]
     fn jail_forces_exit() {
         let reg = ValidatorRegistry::new();
-        let (ck, pk, nk) = make_keys();
+        let (ck, nk) = make_keys();
         let a = make_address(1);
         reg.register_candidate(
             a,
             ck,
-            pk,
             nk,
             a,
             DEFAULT_MIN_VALIDATOR_SELF_STAKE,
@@ -3222,12 +3145,11 @@ mod tests {
         let mut cfg = reg.config();
         cfg.jail_term_epochs = term;
         reg.set_config(cfg);
-        let (ck, pk, nk) = make_keys();
+        let (ck, nk) = make_keys();
         let a = make_address(1);
         reg.register_candidate(
             a,
             ck,
-            pk,
             nk,
             a,
             DEFAULT_MIN_VALIDATOR_SELF_STAKE,
@@ -3313,12 +3235,11 @@ mod tests {
         // Set up 5 active validators by hand so the cap (4% of 5 = 0, floored
         // to MIN_CHURN_PER_EPOCH = 1) admits exactly one new candidate.
         for i in 1..=5u8 {
-            let (ck, pk, nk) = make_keys();
+            let (ck, nk) = make_keys();
             let a = make_address(i);
             reg.register_candidate(
                 a,
                 ck,
-                pk,
                 nk,
                 a,
                 DEFAULT_MIN_VALIDATOR_SELF_STAKE,
@@ -3341,12 +3262,11 @@ mod tests {
 
         // Add 3 fresh candidates and run a transition.
         for i in 6..=8u8 {
-            let (ck, pk, nk) = make_keys();
+            let (ck, nk) = make_keys();
             let a = make_address(i);
             reg.register_candidate(
                 a,
                 ck,
-                pk,
                 nk,
                 a,
                 DEFAULT_MIN_VALIDATOR_SELF_STAKE,
@@ -3364,9 +3284,9 @@ mod tests {
     fn active_set(stakes: &[(u8, u128)]) -> ValidatorRegistry {
         let reg = ValidatorRegistry::new();
         for (i, stake) in stakes {
-            let (ck, pk, nk) = make_keys();
+            let (ck, nk) = make_keys();
             let a = make_address(*i);
-            reg.register_candidate(a, ck, pk, nk, a, *stake, 0, String::new())
+            reg.register_candidate(a, ck, nk, a, *stake, 0, String::new())
                 .unwrap();
             reg.entries.get_mut(&a).unwrap().status = ValidatorRegistryStatus::Active;
         }
@@ -3452,12 +3372,11 @@ mod tests {
     #[test]
     fn a_recovery_replaces_the_active_set_and_is_idempotent() {
         let reg = ValidatorRegistry::new();
-        let (ml, p, nk) = make_keys();
+        let (ml, nk) = make_keys();
         for seed in 1..=4u8 {
             reg.seed_genesis_active(
                 make_address(seed),
                 ml.clone(),
-                p.clone(),
                 nk,
                 make_address(seed),
                 100,
@@ -3471,7 +3390,6 @@ mod tests {
             .map(|s| RecoveryMember {
                 address: make_address(*s),
                 ml_dsa_pubkey: ml.clone(),
-                p256_pubkey: p.clone(),
                 node_key: [*s; 32],
                 self_stake: 700,
             })
@@ -3505,12 +3423,9 @@ mod tests {
     fn a_registry_restored_from_its_checkpoint_is_as_it_was() {
         let reg = ValidatorRegistry::new();
         let a = Address::new([7u8; 32]);
-        let mut p256 = vec![0u8; 65];
-        p256[0] = 0x04;
         reg.register_candidate(
             a,
             vec![0u8; 1952],
-            p256.clone(),
             [0u8; 32],
             a,
             0,
@@ -3520,12 +3435,9 @@ mod tests {
         .unwrap();
         let before = reg.checkpoint();
         let b = Address::new([8u8; 32]);
-        let mut p256_b = vec![9u8; 65];
-        p256_b[0] = 0x04;
         reg.register_candidate(
             b,
             vec![1u8; 1952],
-            p256_b,
             [1u8; 32],
             b,
             0,
@@ -3533,8 +3445,7 @@ mod tests {
             String::new(),
         )
         .unwrap();
-        reg.request_key_rotation(&a, vec![2u8; 1952], vec![3u8; 65])
-            .unwrap();
+        reg.request_key_rotation(&a, vec![2u8; 1952]).unwrap();
         assert_eq!(reg.list().len(), 2);
         assert!(reg.pending_key(&a).is_some());
 
@@ -3609,21 +3520,16 @@ mod tests {
         });
         let reg = ValidatorRegistry::with_storage(store.clone());
         let a = Address::new([7u8; 32]);
-        let mut p256 = vec![0u8; 65];
-        p256[0] = 0x04;
-        reg.register_candidate(a, vec![0u8; 1952], p256, [0u8; 32], a, 0, 0, String::new())
+        reg.register_candidate(a, vec![0u8; 1952], [0u8; 32], a, 0, 0, String::new())
             .unwrap();
         assert!(reg.take_storage_error().is_none());
         let checkpoint = reg.checkpoint();
 
         store.fail.store(true, Ordering::SeqCst);
         let b = Address::new([8u8; 32]);
-        let mut p256_b = vec![9u8; 65];
-        p256_b[0] = 0x04;
         reg.register_candidate(
             b,
             vec![1u8; 1952],
-            p256_b,
             [1u8; 32],
             b,
             0,
@@ -3653,12 +3559,9 @@ mod tests {
         let reg = ValidatorRegistry::new();
         let a = Address::new([7u8; 32]);
         let b = Address::new([8u8; 32]);
-        let mut p256 = vec![5u8; 65];
-        p256[0] = 0x04;
         reg.register_candidate(
             a,
             vec![4u8; 1952],
-            p256.clone(),
             [0u8; 32],
             a,
             0,
@@ -3669,7 +3572,6 @@ mod tests {
         let again = reg.register_candidate(
             b,
             vec![4u8; 1952],
-            p256.clone(),
             [1u8; 32],
             b,
             0,
@@ -3677,8 +3579,8 @@ mod tests {
             String::new(),
         );
         assert!(again.is_err());
-        assert_eq!(reg.find_by_key(&[4u8; 1952], &p256).unwrap().address, a);
-        assert!(reg.find_by_key(&[9u8; 1952], &p256).is_none());
+        assert_eq!(reg.find_by_key(&[4u8; 1952]).unwrap().address, a);
+        assert!(reg.find_by_key(&[9u8; 1952]).is_none());
     }
 
     /// A block that stopped before it was committed is not applied twice: the
@@ -3689,9 +3591,7 @@ mod tests {
         let store: Arc<dyn tenzro_storage::KvStore> = Arc::new(tenzro_storage::MemoryStore::new());
         let reg = ValidatorRegistry::with_storage(store.clone());
         let a = Address::new([7u8; 32]);
-        let mut p256 = vec![0u8; 65];
-        p256[0] = 0x04;
-        reg.register_candidate(a, vec![0u8; 1952], p256, [0u8; 32], a, 0, 0, String::new())
+        reg.register_candidate(a, vec![0u8; 1952], [0u8; 32], a, 0, 0, String::new())
             .unwrap();
         let before = reg.get(&a).unwrap().self_stake;
 
@@ -3737,9 +3637,7 @@ mod tests {
         let store: Arc<dyn tenzro_storage::KvStore> = Arc::new(tenzro_storage::MemoryStore::new());
         let reg = ValidatorRegistry::with_storage(store.clone());
         let a = Address::new([7u8; 32]);
-        let mut p256 = vec![0u8; 65];
-        p256[0] = 0x04;
-        reg.register_candidate(a, vec![0u8; 1952], p256, [0u8; 32], a, 0, 0, String::new())
+        reg.register_candidate(a, vec![0u8; 1952], [0u8; 32], a, 0, 0, String::new())
             .unwrap();
         let stake = reg.get(&a).unwrap().self_stake;
         assert_eq!(reg.recover_uncommitted(|_| true), Ok(0));
@@ -3796,9 +3694,7 @@ mod tests {
         let store: Arc<dyn tenzro_storage::KvStore> = Arc::new(tenzro_storage::MemoryStore::new());
         let reg = ValidatorRegistry::with_storage(store.clone());
         let a = Address::new([7u8; 32]);
-        let mut p256 = vec![0u8; 65];
-        p256[0] = 0x04;
-        reg.register_candidate(a, vec![0u8; 1952], p256, [0u8; 32], a, 0, 0, String::new())
+        reg.register_candidate(a, vec![0u8; 1952], [0u8; 32], a, 0, 0, String::new())
             .unwrap();
         let original = reg.get(&a).unwrap().self_stake;
         // The boundary record comes first, the block record later.
@@ -3825,9 +3721,7 @@ mod tests {
         });
         let reg = ValidatorRegistry::with_storage(store.clone());
         let a = Address::new([7u8; 32]);
-        let mut p256 = vec![0u8; 65];
-        p256[0] = 0x04;
-        reg.register_candidate(a, vec![0u8; 1952], p256, [0u8; 32], a, 0, 0, String::new())
+        reg.register_candidate(a, vec![0u8; 1952], [0u8; 32], a, 0, 0, String::new())
             .unwrap();
         let checkpoint = reg.checkpoint();
         let before = reg.get(&a).unwrap().self_stake;
@@ -3898,13 +3792,10 @@ mod tests {
     fn seeding_a_genesis_validator_again_is_always_a_no_op() {
         let reg = ValidatorRegistry::new();
         let a = Address::new([7u8; 32]);
-        let mut p256 = vec![0u8; 65];
-        p256[0] = 0x04;
         let seed = |reg: &ValidatorRegistry| {
             reg.seed_genesis_active(
                 a,
                 vec![0u8; 1952],
-                p256.clone(),
                 [0u8; 32],
                 a,
                 10,
@@ -3913,8 +3804,7 @@ mod tests {
         };
         assert!(seed(&reg).unwrap());
         assert!(!seed(&reg).unwrap(), "present and active");
-        reg.request_key_rotation(&a, vec![5u8; 1952], vec![4u8; 65])
-            .unwrap();
+        reg.request_key_rotation(&a, vec![5u8; 1952]).unwrap();
         assert!(!seed(&reg).unwrap(), "with a rotation waiting");
         reg.request_exit(&a).unwrap();
         assert!(!seed(&reg).unwrap(), "leaving");

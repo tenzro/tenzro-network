@@ -119,13 +119,11 @@ pub trait Payments: Send + Sync + 'static {
     async fn settle(&self, hold: Hold, mebibytes: u64);
 }
 
-/// A node's signatures over a welcome.
+/// A node's signature over a welcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Vouch {
-    /// ECDSA P-256 `r || s`, base64url.
+    /// ML-DSA-65 by the node's machine key, base64url.
     pub signature: String,
-    /// ML-DSA-65, base64url.
-    pub pq_signature: String,
 }
 
 /// What each key holds at once, up to a cap: connections that have not
@@ -233,12 +231,12 @@ impl Drop for AppTransport {
 }
 
 /// The TLS configuration of the listener: TLS 1.3, HTTP/3, the hybrid
-/// post-quantum key exchange ahead of the classical ones.
+/// post-quantum key exchange alone.
 fn tls_builder()
 -> Result<rustls::ConfigBuilder<rustls::ServerConfig, rustls::server::WantsServerCert>, String> {
-    use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, X25519, X25519MLKEM768};
+    use rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768;
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-    provider.kx_groups = vec![X25519MLKEM768, X25519, SECP256R1];
+    provider.kx_groups = vec![X25519MLKEM768];
     Ok(
         rustls::ServerConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])

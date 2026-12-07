@@ -257,11 +257,11 @@ impl tenzro_iroh::RequestHandler for SlaRequestHandler {
 mod tests {
     use super::*;
     use tenzro_crypto::batch::{BatchParams, BatchService};
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
 
     fn responder() -> SlaResponder {
-        let identity: Arc<dyn tenzro_crypto::composite::HybridSigner> =
-            Arc::new(TestHybridSigner::hybrid(21));
+        let identity: Arc<dyn tenzro_crypto::account_signature::AccountSigner> =
+            Arc::new(TestAccountSigner::new(21));
         SlaResponder {
             identity_registry: None,
             machine_operator: None,

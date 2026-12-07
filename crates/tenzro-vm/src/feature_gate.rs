@@ -637,7 +637,7 @@ mod tests {
     /// live chain, so the carried set is pinned by digest. The release floor is among the keys
     /// the root leaves out.
     const CARRIED_KEYS_DIGEST: &str =
-        "309b37745485975299f81def6b641deda9d9f0fb3bdbd2bef4edc3282eeeece6";
+        "b5f9026f542aa5e23aefc246a6507336171cfa3eeb6744c6b3babd71d01d6579";
 
     #[test]
     fn the_genesis_root_carries_exactly_the_governed_keys_of_0_2_1() {

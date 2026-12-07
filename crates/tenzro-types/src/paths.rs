@@ -295,14 +295,14 @@ pub fn identity_chat_history_dir(did: &str) -> PathBuf {
     identity_dir(did).join("chat-history")
 }
 
-/// ML-DSA passkey companion seeds for one identity.
+/// The ML-DSA-65 key seeds one identity's passkeys unlock.
 pub fn identity_passkey_dir(did: &str) -> PathBuf {
     identity_dir(did).join("passkey")
 }
 
-/// Sealed hybrid (Ed25519 + ML-DSA-65) keystore for one identity.
-pub fn identity_hybrid_key_path(did: &str) -> PathBuf {
-    identity_dir(did).join("hybrid_key.json")
+/// Sealed ML-DSA-65 keystore for one identity.
+pub fn identity_key_path(did: &str) -> PathBuf {
+    identity_dir(did).join("key.json")
 }
 
 /// Filesystem-safe, injective directory name for a DID.
@@ -439,7 +439,7 @@ mod identity_path_tests {
             identity_devices_dir(did),
             identity_chat_history_dir(did),
             identity_passkey_dir(did),
-            identity_hybrid_key_path(did),
+            identity_key_path(did),
         ] {
             let components: Vec<String> = path
                 .components()
@@ -471,7 +471,7 @@ mod identity_path_tests {
             identity_devices_dir(did),
             identity_chat_history_dir(did),
             identity_passkey_dir(did),
-            identity_hybrid_key_path(did),
+            identity_key_path(did),
         ]
         .iter()
         .map(|p| {

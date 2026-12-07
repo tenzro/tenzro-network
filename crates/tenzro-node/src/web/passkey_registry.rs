@@ -1,4 +1,9 @@
-//! A registry of the passkey credentials this node will accept assertions from.
+//! A registry of the passkey credentials this node will accept assertions from
+//! as a login factor of a session on this node.
+//!
+//! A passkey (WebAuthn: ES256 or EdDSA, the authenticator's format) proves
+//! user presence at sign-in. It is never Tenzro authority: no transaction is
+//! authorised, signed or relayed because an assertion verified here.
 //!
 //! # What this replaces
 //!

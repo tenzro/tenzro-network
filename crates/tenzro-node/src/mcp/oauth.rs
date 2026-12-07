@@ -224,18 +224,16 @@ pub struct AuthorizeQuery {
     pub dpop_jkt: Option<String>,
 }
 
-/// The consent form. On `approve` it carries the passkey assertion over
-/// the pending request's challenge, every byte field base64url, and the
-/// ML-DSA-65 leg over the same challenge, hex.
+/// The consent form. On `approve` it names the account and the linked key
+/// that signed (`credential_id`, base64url) and carries that key's ML-DSA-65
+/// signature over the pending request's challenge, hex. The passkey only
+/// unlocks the key on the person's device; no assertion reaches the node.
 #[derive(Debug, Deserialize)]
 pub struct AuthorizeSubmit {
     pub session_token: String,
     pub action: String,
     pub account_address: Option<String>,
     pub credential_id: Option<String>,
-    pub authenticator_data: Option<String>,
-    pub client_data_json: Option<String>,
-    pub signature: Option<String>,
     #[serde(default)]
     pub ml_dsa_signature: Option<String>,
 }
@@ -252,6 +250,10 @@ pub struct TokenRequest {
     pub resource: Option<String>,
     /// DPoP thumbprint, used when `/authorize` did not carry one.
     pub dpop_jkt: Option<String>,
+    /// The client's ML-DSA-65 account key, hex: the key of the identity the
+    /// user delegates to the client. Required with an authorization code.
+    #[serde(default)]
+    pub account_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -424,11 +426,7 @@ pub async fn authorize_handler(
         },
     );
 
-    let rp_id = state
-        .node
-        .webauthn_validator()
-        .map(|v| relying_party_id(v.relying_party()))
-        .unwrap_or_default();
+    let rp_id = state.node.http_surface().webauthn_rp_id().to_string();
 
     Html(auth_page::render_authorize_page(&auth_page::ConsentPage {
         client_name: &client.client_name,
@@ -441,182 +439,55 @@ pub async fn authorize_handler(
     .into_response()
 }
 
-/// The RP ID a browser passes to `navigator.credentials.get`.
-fn relying_party_id(rp: &tenzro_crypto::webauthn::WebAuthnRelyingParty) -> String {
-    match rp {
-        tenzro_crypto::webauthn::WebAuthnRelyingParty::Origin(origin) => url::Url::parse(origin)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_string))
-            .unwrap_or_default(),
-        tenzro_crypto::webauthn::WebAuthnRelyingParty::RegistrableDomain { rp_id, .. } => {
-            rp_id.clone()
-        }
-    }
-}
-
-/// The passkey answer to one pending authorization.
-pub struct PasskeyLogin<'a> {
+/// A sign-in answer to one pending authorization: the ML-DSA-65 signature of
+/// a key the account's keystore links, made on the person's device by the
+/// key their passkey unlocks. It opens a server-side session on this node
+/// and authorises nothing on chain.
+pub struct KeyLogin<'a> {
     pub account_address: &'a str,
+    /// The `credential.id` naming which linked key signed, base64url.
     pub credential_id_b64: &'a str,
-    pub authenticator_data_b64: &'a str,
-    pub client_data_json_b64: &'a str,
-    pub signature_b64: &'a str,
     /// The ML-DSA-65 signature over the challenge under the account-owner
-    /// context, hex, made by the hardware key enrolled with the passkey.
-    pub ml_dsa_signature_hex: Option<&'a str>,
+    /// context, hex.
+    pub ml_dsa_signature_hex: &'a str,
 }
 
-/// The P-256 key (`x || y`) of the passkey an account with no keystore on
-/// chain yet derives from, as the identity registered at enrolment names it.
-/// Only a key that derives the account is ever used (see
-/// `WebAuthnValidator::keystore_or_genesis`).
+/// The ML-DSA-65 key an account with no keystore on chain yet derives from,
+/// as the identity registered at enrolment names it. Only a key that derives
+/// the account is ever used (see `KeystoreValidator::keystore_or_genesis`).
 pub(crate) fn registered_genesis_key(
     registry: &tenzro_identity::IdentityRegistry,
     account: &[u8],
 ) -> Option<Vec<u8>> {
     let did = registry.find_did_by_wallet_id(&format!("0x{}", hex::encode(account)))?;
     let identity = registry.resolve(&did).ok()?;
-    identity
-        .public_keys
-        .iter()
-        .map(|k| match k.public_key.as_slice() {
-            [0x04, xy @ ..] if xy.len() == 64 => xy.to_vec(),
-            other => other.to_vec(),
-        })
-        .find(|k| k.len() == 64)
+    (!identity.ml_dsa_key.is_empty()).then(|| identity.ml_dsa_key.clone())
 }
 
-/// Verify a passkey login against `challenge` and return the user's DID.
+/// Verify a sign-in against `challenge` and return the user's DID.
 ///
-/// The credential must be linked by the named account's keystore (for an
-/// account with none on chain yet, be the first passkey the account derives
-/// from, whose key `genesis_key` recalls), the assertion must be a
-/// `webauthn.get` over exactly this challenge for this node's relying party
-/// with user verification, and the account's owner must be a registered,
-/// active human identity. Any linked passkey signs in as that owner. The
-/// assertion is made on the relying party's site or, for a passkey of this
-/// node's relying party, in an Android app whose origin the node's policy
-/// lists.
-///
-/// The ML-DSA-65 leg is required: it must verify over the challenge under
-/// the account-owner context against the ML-DSA-65 key enrolled for the
-/// passkey on chain or, before that, the one the owner's identity recorded
-/// at enrolment (`identity_pq_key`). A passkey with no ML-DSA-65 key cannot
-/// sign in.
-pub fn verify_passkey_login(
-    validator: &tenzro_vm::WebAuthnValidator,
+/// The signing key must be linked by the named account's keystore (for an
+/// account with none on chain yet, be the key the account derives from,
+/// which `genesis_key` recalls, enrolled on this node's relying party
+/// `node_rp_id`), its ML-DSA-65 signature must verify over exactly this
+/// challenge under the account-owner context, and the account's owner must
+/// be a registered, active human identity. Any linked key signs in as that
+/// owner.
+pub fn verify_key_login(
+    validator: &tenzro_vm::KeystoreValidator,
+    node_rp_id: &str,
     challenge: &[u8; 32],
-    login: &PasskeyLogin<'_>,
+    login: &KeyLogin<'_>,
     is_active_human: impl Fn(&str) -> bool,
     genesis_key: impl Fn(&[u8]) -> Option<Vec<u8>>,
-    identity_pq_key: impl Fn(&str) -> Option<Vec<u8>>,
 ) -> Result<String, String> {
-    verify_login(
-        validator,
-        challenge,
-        login,
-        PqLeg::Required,
-        is_active_human,
-        genesis_key,
-        identity_pq_key,
-    )
-    .map(|(did, _)| did)
-}
-
-/// [`verify_passkey_login`] for a sign-in whose token opens only the calls of
-/// a paired device: the ML-DSA-65 leg is verified when the login carries one
-/// and may be left out. Returns the DID and whether the leg came with it.
-pub fn verify_passkey_login_for_pairing(
-    validator: &tenzro_vm::WebAuthnValidator,
-    challenge: &[u8; 32],
-    login: &PasskeyLogin<'_>,
-    is_active_human: impl Fn(&str) -> bool,
-    genesis_key: impl Fn(&[u8]) -> Option<Vec<u8>>,
-    identity_pq_key: impl Fn(&str) -> Option<Vec<u8>>,
-) -> Result<(String, bool), String> {
-    verify_login(
-        validator,
-        challenge,
-        login,
-        PqLeg::WhenPresent,
-        is_active_human,
-        genesis_key,
-        identity_pq_key,
-    )
-}
-
-/// Most accounts tried for one credential in a login that names none.
-const MAX_ACCOUNTS_PER_CREDENTIAL: usize = 8;
-
-/// [`verify_passkey_login_for_pairing`] for a login that names no account
-/// (`login.account_address` is not read): the accounts whose keystore links
-/// the credential on `rp_id` are tried in turn, and the first whose passkey
-/// verifies the assertion signs in. Which accounts link a credential is
-/// learnt only through an assertion that verifies; every failure reads the
-/// same.
-pub fn verify_passkey_login_by_credential(
-    validator: &tenzro_vm::WebAuthnValidator,
-    challenge: &[u8; 32],
-    rp_id: &str,
-    login: &PasskeyLogin<'_>,
-    is_active_human: impl Fn(&str) -> bool,
-    identity_pq_key: impl Fn(&str) -> Option<Vec<u8>>,
-) -> Result<(String, bool), String> {
-    let refused = || "that passkey signs in no identity on this node".to_string();
+    let account = hex::decode(login.account_address.trim().trim_start_matches("0x"))
+        .map_err(|_| "account_address is not hex".to_string())?;
     let credential_id = URL_SAFE_NO_PAD
         .decode(login.credential_id_b64.trim_end_matches('='))
         .map_err(|_| "credential_id is not base64url".to_string())?;
-    let accounts =
-        tenzro_vm::keystore::resolve_credential(&validator.state(), rp_id, &credential_id);
-    for account in accounts.iter().take(MAX_ACCOUNTS_PER_CREDENTIAL) {
-        let named = PasskeyLogin {
-            account_address: account,
-            ..*login
-        };
-        if let Ok(signed_in) = verify_login(
-            validator,
-            challenge,
-            &named,
-            PqLeg::WhenPresent,
-            &is_active_human,
-            |_: &[u8]| None,
-            &identity_pq_key,
-        ) {
-            return Ok(signed_in);
-        }
-    }
-    Err(refused())
-}
-
-/// Whether a passkey login must carry its ML-DSA-65 leg.
-#[derive(Clone, Copy)]
-enum PqLeg {
-    Required,
-    WhenPresent,
-}
-
-fn verify_login(
-    validator: &tenzro_vm::WebAuthnValidator,
-    challenge: &[u8; 32],
-    login: &PasskeyLogin<'_>,
-    pq: PqLeg,
-    is_active_human: impl Fn(&str) -> bool,
-    genesis_key: impl Fn(&[u8]) -> Option<Vec<u8>>,
-    identity_pq_key: impl Fn(&str) -> Option<Vec<u8>>,
-) -> Result<(String, bool), String> {
-    let b64 = |field: &str, v: &str| -> Result<Vec<u8>, String> {
-        URL_SAFE_NO_PAD
-            .decode(v.trim_end_matches('='))
-            .map_err(|_| format!("{field} is not base64url"))
-    };
-    let account = hex::decode(login.account_address.trim().trim_start_matches("0x"))
-        .map_err(|_| "account_address is not hex".to_string())?;
-    let credential_id = b64("credential_id", login.credential_id_b64)?;
-    // A login ceremony is hosted by this node, on its relying party: the
-    // one an account with no keystore on chain yet enrolled through here.
-    let node_rp_id = relying_party_id(validator.relying_party());
     let anchor = genesis_key(&account).map(|public_key| tenzro_types::keystore::KeystoreAnchor {
-        rp_id: node_rp_id.clone(),
+        rp_id: node_rp_id.to_string(),
         credential_id: credential_id.clone(),
         public_key,
         aaguid: vec![0; 16],
@@ -626,102 +497,73 @@ fn verify_login(
     });
     let keystore = validator
         .keystore_or_genesis(&account, anchor.as_ref())
-        .ok_or_else(|| "that account has no keystore linking this passkey".to_string())?;
+        .ok_or_else(|| "that account has no keystore linking this key".to_string())?;
     let key = keystore
         .credential_by_id(&credential_id)
-        .ok_or_else(|| "this passkey is not linked to that account".to_string())?;
-    let mut xy = [0u8; 64];
-    xy.copy_from_slice(&key.public_key);
-
-    let assertion = tenzro_crypto::webauthn::WebAuthnAssertion {
-        authenticator_data: b64("authenticator_data", login.authenticator_data_b64)?,
-        client_data_json: b64("client_data_json", login.client_data_json_b64)?,
-        signature: b64("signature", login.signature_b64)?,
-        user_handle: None,
-    };
-    // An Android app reports the hash of its signing certificate as its
-    // origin. A passkey linked under this node's relying party signs in from
-    // the app origins the node's policy lists; a web origin listed there is
-    // not handed on, so a login from one stays refused.
-    let app_origins = match validator.relying_party() {
-        tenzro_crypto::webauthn::WebAuthnRelyingParty::RegistrableDomain {
-            rp_id,
-            related_origins,
-        } if *rp_id == key.rp_id => related_origins
-            .iter()
-            .filter(|origin| tenzro_crypto::webauthn::is_android_app_origin(origin))
-            .cloned()
-            .collect(),
-        _ => Vec::new(),
-    };
-    tenzro_crypto::webauthn::verify_webauthn_assertion_require_uv(
-        &assertion,
-        &xy,
-        &URL_SAFE_NO_PAD.encode(challenge),
-        &tenzro_crypto::webauthn::WebAuthnRelyingParty::RegistrableDomain {
-            rp_id: key.rp_id.clone(),
-            related_origins: app_origins,
-        },
-        tenzro_crypto::webauthn::WebAuthnCeremonyType::Get,
+        .ok_or_else(|| "this key is not linked to that account".to_string())?;
+    let signature = hex::decode(login.ml_dsa_signature_hex.trim().trim_start_matches("0x"))
+        .map_err(|_| "ml_dsa_signature is not hex".to_string())?;
+    tenzro_crypto::account_signature::verify_ml_dsa_component(
+        &key.public_key,
+        tenzro_crypto::account_signature::SignatureContext::AccountOwner,
+        challenge,
+        &signature,
     )
-    .map_err(|e| format!("passkey assertion rejected: {e}"))?;
+    .map_err(|e| format!("ML-DSA-65 signature rejected: {e}"))?;
 
-    // Every passkey linked to the account signs in as the account's owner.
+    // Every key linked to the account signs in as the account's owner.
     let did = keystore.owner_did.clone();
-    let post_quantum = !matches!((pq, login.ml_dsa_signature_hex), (PqLeg::WhenPresent, None));
-    if post_quantum {
-        verify_pq_leg(
-            validator,
-            challenge,
-            login,
-            &key.public_key,
-            &did,
-            identity_pq_key,
-        )?;
-    }
     if !is_active_human(&did) {
         return Err(format!(
             "{did} is not an active human identity on this node"
         ));
     }
-    Ok((did, post_quantum))
+    Ok(did)
 }
 
-/// The ML-DSA-65 leg of a passkey login: over the challenge, under the
-/// account-owner context, against the key enrolled for the passkey.
-fn verify_pq_leg(
-    validator: &tenzro_vm::WebAuthnValidator,
+/// Most accounts tried for one credential in a login that names none.
+const MAX_ACCOUNTS_PER_CREDENTIAL: usize = 8;
+
+/// [`verify_key_login`] for a login that names no account
+/// (`login.account_address` is not read): the accounts whose keystore links
+/// the credential on `rp_id` are tried in turn, and the first whose linked
+/// key verifies the signature signs in. Which accounts link a credential is
+/// learnt only through a signature that verifies; every failure reads the
+/// same.
+pub fn verify_key_login_by_credential(
+    validator: &tenzro_vm::KeystoreValidator,
     challenge: &[u8; 32],
-    login: &PasskeyLogin<'_>,
-    passkey: &[u8],
-    did: &str,
-    identity_pq_key: impl Fn(&str) -> Option<Vec<u8>>,
-) -> Result<(), String> {
-    let pq_key = validator
-        .enrolled_pq_key(passkey)
-        .or_else(|| identity_pq_key(did).filter(|k| !k.is_empty()))
-        .ok_or_else(|| {
-            "this passkey has no ML-DSA-65 key enrolled; enrol one with the passkey before signing in"
-                .to_string()
-        })?;
-    let pq_sig = login
-        .ml_dsa_signature_hex
-        .ok_or_else(|| "sign-in requires the ML-DSA-65 signature over the challenge".to_string())?;
-    let pq_sig = hex::decode(pq_sig.trim().trim_start_matches("0x"))
-        .map_err(|_| "ml_dsa_signature is not hex".to_string())?;
-    tenzro_crypto::composite::verify_pq_component(
-        Some(&pq_key),
-        tenzro_crypto::composite::SignatureContext::AccountOwner,
-        challenge,
-        Some(&pq_sig),
-        tenzro_crypto::composite::PqPolicy::Required,
-    )
-    .map(|_| ())
-    .map_err(|e| format!("ML-DSA-65 signature rejected: {e}"))
+    rp_id: &str,
+    login: &KeyLogin<'_>,
+    is_active_human: impl Fn(&str) -> bool,
+) -> Result<String, String> {
+    let refused = || "that key signs in no identity on this node".to_string();
+    let credential_id = URL_SAFE_NO_PAD
+        .decode(login.credential_id_b64.trim_end_matches('='))
+        .map_err(|_| "credential_id is not base64url".to_string())?;
+    let accounts =
+        tenzro_vm::keystore::resolve_credential(&validator.state(), rp_id, &credential_id);
+    for account in accounts.iter().take(MAX_ACCOUNTS_PER_CREDENTIAL) {
+        let named = KeyLogin {
+            account_address: account,
+            ..*login
+        };
+        if let Ok(did) = verify_key_login(
+            validator,
+            rp_id,
+            challenge,
+            &named,
+            &is_active_human,
+            |_: &[u8]| None,
+        ) {
+            return Ok(did);
+        }
+    }
+    Err(refused())
 }
 
-/// POST /authorize — the user's decision. `approve` must carry a passkey
-/// assertion; `deny` needs none.
+/// POST /authorize — the user's decision. `approve` must carry the account
+/// key's signature over the challenge; `deny` needs none.
 pub async fn authorize_submit_handler(
     State(state): State<Arc<OAuthState>>,
     Form(form): Form<AuthorizeSubmit>,
@@ -752,31 +594,27 @@ pub async fn authorize_submit_handler(
         ]));
     }
 
-    let (Some(account), Some(cred), Some(ad), Some(cdj), Some(sig)) = (
+    let (Some(account), Some(cred), Some(sig)) = (
         form.account_address.as_deref(),
         form.credential_id.as_deref(),
-        form.authenticator_data.as_deref(),
-        form.client_data_json.as_deref(),
-        form.signature.as_deref(),
+        form.ml_dsa_signature.as_deref(),
     ) else {
-        return bad_request_page("Approval requires signing in with your passkey.");
+        return bad_request_page("Approval requires signing in with your account key.");
     };
     let (Some(validator), Some(registry)) = (
-        state.node.webauthn_validator(),
+        state.node.keystore_validator(),
         state.node.identity_registry(),
     ) else {
-        return bad_request_page("Passkey sign-in is not available on this node.");
+        return bad_request_page("Sign-in is not available on this node.");
     };
-    let login = PasskeyLogin {
+    let login = KeyLogin {
         account_address: account,
         credential_id_b64: cred,
-        authenticator_data_b64: ad,
-        client_data_json_b64: cdj,
-        signature_b64: sig,
-        ml_dsa_signature_hex: form.ml_dsa_signature.as_deref(),
+        ml_dsa_signature_hex: sig,
     };
-    let user_did = match verify_passkey_login(
+    let user_did = match verify_key_login(
         validator,
+        state.node.http_surface().webauthn_rp_id(),
         &pending.challenge,
         &login,
         |did| {
@@ -785,14 +623,13 @@ pub async fn authorize_submit_handler(
             })
         },
         |account| registered_genesis_key(registry, account),
-        |did| registry.resolve(did).ok().map(|id| id.pq_verifying_key),
     ) {
         Ok(did) => did,
         Err(e) => {
             tracing::warn!(client = %pending.client_id, error = %e, "MCP authorization sign-in refused");
             return redirect(with_state(vec![
                 ("error", "access_denied".to_string()),
-                ("error_description", "Passkey sign-in failed".to_string()),
+                ("error_description", "Sign-in failed".to_string()),
             ]));
         }
     };
@@ -931,13 +768,13 @@ async fn handle_auth_code_grant(
         return oauth_error("invalid_grant", "PKCE verification failed");
     }
 
-    // The client's DPoP key anchors its machine identity: the client holds
-    // its own hardware P-256 key, so there is nothing for the node to mint.
-    // The token request carries a DPoP proof (RFC 9449 section 5) by that
-    // key; its JWK is the machine's public key and must match the thumbprint
-    // bound at `/authorize`, when one was.
+    // The token request carries a DPoP proof (RFC 9449 section 5, an
+    // external format) by the client's P-256 key, which must match the
+    // thumbprint bound at `/authorize`, when one was. The DPoP key binds the
+    // token; the client's machine identity is anchored in the ML-DSA-65
+    // account key the request names.
     let token_url = format!("{}/token", state.config.issuer);
-    let (dpop_jkt, client_key) = match dpop_client_key(headers, &token_url) {
+    let (dpop_jkt, _dpop_key) = match dpop_client_key(headers, &token_url) {
         Ok((jkt, key)) => {
             let bound = session.dpop_jkt.clone().or(req.dpop_jkt.clone());
             if bound.is_some_and(|b| b != jkt) {
@@ -951,6 +788,20 @@ async fn handle_auth_code_grant(
         Err(e) => return oauth_error("invalid_dpop_proof", &e),
     };
 
+    let client_key = match req
+        .account_key
+        .as_deref()
+        .and_then(|h| hex::decode(h.trim().trim_start_matches("0x")).ok())
+        .and_then(|key| tenzro_crypto::AccountPublicKey::new(key, None).ok())
+    {
+        Some(key) => key,
+        None => {
+            return oauth_error(
+                "invalid_request",
+                "account_key must be the client's ML-DSA-65 account key, hex",
+            );
+        }
+    };
     let (did, address) = match provision_or_retrieve_identity(
         &state.node,
         &session.user_did,
@@ -1427,7 +1278,7 @@ fn dpop_client_key(
 /// The identity is delegated by the user: its controller is the user's
 /// passkey-derived DID, so each user of a client gets a separate identity
 /// and revoking the user revokes every client acting for them. Its key is
-/// the client's own DPoP key.
+/// the client's own ML-DSA-65 account key.
 ///
 /// The stored `oauth_grant` row is only an index: a row whose identity is
 /// not controlled by `user_did` is ignored and a fresh identity provisioned.
@@ -1435,7 +1286,7 @@ async fn provision_or_retrieve_identity(
     node: &TenzroNode,
     user_did: &str,
     client_id: &str,
-    device_public_key: Vec<u8>,
+    device_public_key: tenzro_crypto::AccountPublicKey,
 ) -> std::result::Result<(String, String), NodeError> {
     let storage = node
         .storage()
@@ -1694,46 +1545,43 @@ mod tests {
         assert!(passes_without_bearer(McpAuthMode::Tiered, &public, false));
         assert!(!passes_without_bearer(McpAuthMode::Full, &public, false));
     }
-    use tenzro_crypto::p256::{P256KeyPair, P256Signer};
-    use tenzro_crypto::webauthn::{WebAuthnRelyingParty, webauthn_signed_hash};
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
+    use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
     use tenzro_storage::MemoryStore;
 
     const RESOURCE: &str = "https://mcp.tenzro.com/mcp";
 
-    /// A passkey the test holds, enrolled on `account` in `validator`.
-    struct TestPasskey {
-        keypair: P256KeyPair,
+    /// The relying party the test keystores link their keys under.
+    const RP_ID: &str = "tenzro.com";
+
+    /// A key the test holds, linked on `account` in `validator`.
+    struct TestKey {
+        signer: TestAccountSigner,
         credential_id: Vec<u8>,
         account: Vec<u8>,
-        /// The hardware ML-DSA-65 key enrolled with the passkey.
-        pq: tenzro_crypto::pq::MlDsaSigningKey,
     }
 
-    impl TestPasskey {
-        fn enroll(validator: &tenzro_vm::WebAuthnValidator, seed: u8) -> Self {
-            Self::enroll_under(
-                validator,
-                seed,
-                &relying_party_id(validator.relying_party()),
-            )
+    impl TestKey {
+        fn enroll(validator: &tenzro_vm::KeystoreValidator, seed: u8) -> Self {
+            Self::enroll_under(validator, seed, RP_ID)
         }
 
-        /// A passkey of the relying party `rp_id`, enrolled on `validator`.
-        fn enroll_under(validator: &tenzro_vm::WebAuthnValidator, seed: u8, rp_id: &str) -> Self {
-            let keypair = P256KeyPair::generate();
-            let xy = keypair.public_key_bytes();
+        /// A key linked under the relying party `rp_id`, on `validator`.
+        fn enroll_under(validator: &tenzro_vm::KeystoreValidator, seed: u8, rp_id: &str) -> Self {
+            let signer = TestAccountSigner::with_slh_dsa(seed);
             let account = vec![seed; 20];
             let credential_id = vec![seed, 0xc0, 0xde];
-            // Link the passkey the way a KeystoreUpdate leaves chain state.
+            // Link the key the way a KeystoreUpdate leaves chain state.
             let record = tenzro_types::keystore::KeystoreRecord {
                 account: account.clone(),
-                owner_did: tenzro_identity::TenzroDid::from_passkey(&xy).to_string(),
+                owner_did: tenzro_identity::TenzroDid::from_human_key(&signer.public_key().ml_dsa)
+                    .to_string(),
                 salt: 0,
                 version: 1,
                 credentials: vec![tenzro_types::keystore::KeystoreCredential {
                     rp_id: rp_id.to_string(),
                     credential_id: credential_id.clone(),
-                    public_key: xy.to_vec(),
+                    public_key: signer.public_key().ml_dsa.clone(),
                     aaguid: vec![0; 16],
                     backup_eligible: true,
                     backup_state: true,
@@ -1752,318 +1600,137 @@ mod tests {
                 .expect("link");
             state.commit().expect("commit");
             Self {
-                keypair,
+                signer,
                 credential_id,
                 account,
-                pq: tenzro_crypto::pq::MlDsaSigningKey::from_seed(&[seed; 32]).expect("pq key"),
             }
-        }
-
-        fn pq_key(&self) -> Option<Vec<u8>> {
-            Some(self.pq.verifying_key_bytes().to_vec())
-        }
-
-        /// The ML-DSA-65 leg over `challenge` under the account-owner
-        /// context, hex.
-        fn pq_leg(&self, challenge: &[u8; 32]) -> String {
-            use tenzro_crypto::composite::{
-                LABEL_MLDSA65_P256, SignatureContext, message_representative,
-            };
-            hex::encode(self.pq.sign(
-                LABEL_MLDSA65_P256,
-                &message_representative(SignatureContext::AccountOwner, challenge),
-            ))
         }
 
         fn did(&self) -> String {
-            tenzro_identity::TenzroDid::from_passkey(&self.keypair.public_key_bytes()).to_string()
+            tenzro_identity::TenzroDid::from_human_key(&self.signer.public_key().ml_dsa)
+                .to_string()
         }
 
-        /// Assertion over `challenge` for `rp`, with the given authenticator
-        /// flags (0x05 = user present + user verified).
-        fn assert(
-            &self,
-            rp: &WebAuthnRelyingParty,
-            challenge: &[u8; 32],
-            flags: u8,
-        ) -> (String, String, String, String) {
-            let (origin, rp_id) = match rp {
-                WebAuthnRelyingParty::Origin(o) => (o.clone(), relying_party_id(rp)),
-                WebAuthnRelyingParty::RegistrableDomain { rp_id, .. } => {
-                    (format!("https://{rp_id}"), rp_id.clone())
-                }
-            };
-            self.assert_from(&origin, &rp_id, challenge, flags)
-        }
-
-        /// Assertion over `challenge` scoped to `rp_id`, as a client at
-        /// `origin` reports it.
-        fn assert_from(
-            &self,
-            origin: &str,
-            rp_id: &str,
-            challenge: &[u8; 32],
-            flags: u8,
-        ) -> (String, String, String, String) {
-            let cdj = serde_json::json!({
-                "type": "webauthn.get",
-                "challenge": URL_SAFE_NO_PAD.encode(challenge),
-                "origin": origin,
-            })
-            .to_string()
-            .into_bytes();
-            let mut ad = Sha256::digest(rp_id.as_bytes()).to_vec();
-            ad.push(flags);
-            ad.extend_from_slice(&[0, 0, 0, 1]);
-            let sig = P256Signer::from_keypair(&self.keypair)
-                .sign_prehash(&webauthn_signed_hash(&ad, &cdj));
-            (
-                URL_SAFE_NO_PAD.encode(&ad),
-                URL_SAFE_NO_PAD.encode(&cdj),
-                URL_SAFE_NO_PAD.encode(sig.as_bytes()),
-                self.pq_leg(challenge),
+        /// The ML-DSA-65 signature over `challenge` under the account-owner
+        /// context, hex.
+        fn sign(&self, challenge: &[u8; 32]) -> String {
+            hex::encode(
+                self.signer
+                    .sign_ml_dsa(SignatureContext::AccountOwner, challenge),
             )
         }
 
-        fn login<'a>(
-            &'a self,
-            parts: &'a (String, String, String, String),
-            cred: &'a str,
-            acct: &'a str,
-        ) -> PasskeyLogin<'a> {
-            PasskeyLogin {
+        fn login<'a>(&'a self, signature: &'a str, cred: &'a str, acct: &'a str) -> KeyLogin<'a> {
+            KeyLogin {
                 account_address: acct,
                 credential_id_b64: cred,
-                authenticator_data_b64: &parts.0,
-                client_data_json_b64: &parts.1,
-                signature_b64: &parts.2,
-                ml_dsa_signature_hex: Some(&parts.3),
+                ml_dsa_signature_hex: signature,
             }
         }
     }
 
-    fn validator() -> tenzro_vm::WebAuthnValidator {
-        tenzro_vm::WebAuthnValidator::new(
-            [7u8; 20],
-            WebAuthnRelyingParty::Origin("https://mcp.tenzro.com".to_string()),
-        )
+    fn validator() -> tenzro_vm::KeystoreValidator {
+        tenzro_vm::KeystoreValidator::new([7u8; 20])
     }
 
     #[test]
-    fn passkey_login_yields_the_passkey_derived_did() {
+    fn key_login_yields_the_did_of_the_keys_owner() {
         let v = validator();
-        let pk = TestPasskey::enroll(&v, 1);
+        let key = TestKey::enroll(&v, 1);
         let challenge = [9u8; 32];
-        let parts = pk.assert(v.relying_party(), &challenge, 0x05);
-        let cred = URL_SAFE_NO_PAD.encode(&pk.credential_id);
-        let acct = hex::encode(&pk.account);
-        let did = verify_passkey_login(
+        let sig = key.sign(&challenge);
+        let cred = URL_SAFE_NO_PAD.encode(&key.credential_id);
+        let acct = hex::encode(&key.account);
+        let did = verify_key_login(
             &v,
+            RP_ID,
             &challenge,
-            &pk.login(&parts, &cred, &acct),
+            &key.login(&sig, &cred, &acct),
             |_| true,
             |_| None,
-            |_| pk.pq_key(),
         )
         .expect("login");
-        assert_eq!(did, pk.did());
-    }
-
-    /// A node whose policy lists `listed` beside its relying party.
-    fn validator_listing(listed: &[&str]) -> tenzro_vm::WebAuthnValidator {
-        tenzro_vm::WebAuthnValidator::new(
-            [7u8; 20],
-            WebAuthnRelyingParty::RegistrableDomain {
-                rp_id: "tenzro.com".to_string(),
-                related_origins: listed.iter().map(|origin| origin.to_string()).collect(),
-            },
-        )
-    }
-
-    /// The origin an Android app signed with the certificate whose SHA-256
-    /// is 32 bytes of `byte` reports.
-    fn app_origin(byte: u8) -> String {
-        format!(
-            "android:apk-key-hash:{}",
-            URL_SAFE_NO_PAD.encode([byte; 32])
-        )
-    }
-
-    /// Whether `pk` signs in to `v` with an assertion scoped to `rp_id` and
-    /// made at `origin`.
-    fn signs_in_from(
-        v: &tenzro_vm::WebAuthnValidator,
-        pk: &TestPasskey,
-        origin: &str,
-        rp_id: &str,
-    ) -> bool {
-        let challenge = [9u8; 32];
-        let parts = pk.assert_from(origin, rp_id, &challenge, 0x05);
-        let cred = URL_SAFE_NO_PAD.encode(&pk.credential_id);
-        let acct = hex::encode(&pk.account);
-        verify_passkey_login(
-            v,
-            &challenge,
-            &pk.login(&parts, &cred, &acct),
-            |_| true,
-            |_| None,
-            |_| pk.pq_key(),
-        )
-        .is_ok()
+        assert_eq!(did, key.did());
     }
 
     #[test]
-    fn passkey_login_accepts_a_listed_android_app_and_no_other_listed_origin() {
-        let app = app_origin(0x11);
-        let v = validator_listing(&[app.as_str(), "https://app.sibling.example"]);
-        let pk = TestPasskey::enroll(&v, 4);
-        assert!(signs_in_from(&v, &pk, "https://tenzro.com", "tenzro.com"));
-        assert!(signs_in_from(&v, &pk, &app, "tenzro.com"));
-        // A listed web origin, an app nobody listed, and the listed app's
-        // origin with one more character.
-        assert!(!signs_in_from(
-            &v,
-            &pk,
-            "https://app.sibling.example",
-            "tenzro.com"
-        ));
-        assert!(!signs_in_from(&v, &pk, &app_origin(0x22), "tenzro.com"));
-        assert!(!signs_in_from(&v, &pk, &format!("{app}A"), "tenzro.com"));
-    }
-
-    #[test]
-    fn passkey_login_from_an_android_app_needs_the_node_to_list_it() {
-        let v = validator_listing(&[]);
-        let pk = TestPasskey::enroll(&v, 5);
-        assert!(signs_in_from(&v, &pk, "https://tenzro.com", "tenzro.com"));
-        assert!(!signs_in_from(&v, &pk, &app_origin(0x11), "tenzro.com"));
-    }
-
-    #[test]
-    fn a_listed_android_app_signs_in_only_a_passkey_of_the_nodes_relying_party() {
-        // The keystore links this passkey under another relying party. Its
-        // own site still signs it in; the node's list is for the node's.
-        let app = app_origin(0x11);
-        let v = validator_listing(&[app.as_str()]);
-        let pk = TestPasskey::enroll_under(&v, 6, "example.org");
-        assert!(signs_in_from(&v, &pk, "https://example.org", "example.org"));
-        assert!(!signs_in_from(&v, &pk, &app, "example.org"));
-        assert!(!signs_in_from(&v, &pk, &app, "tenzro.com"));
-    }
-
-    #[test]
-    fn passkey_login_refuses_a_replayed_or_foreign_answer() {
+    fn key_login_refuses_a_replayed_or_foreign_answer() {
         let v = validator();
-        let pk = TestPasskey::enroll(&v, 2);
-        let other = TestPasskey::enroll(&v, 3);
+        let key = TestKey::enroll(&v, 2);
+        let other = TestKey::enroll(&v, 3);
         let challenge = [1u8; 32];
-        let cred = URL_SAFE_NO_PAD.encode(&pk.credential_id);
-        let acct = hex::encode(&pk.account);
-
-        // An assertion over a different request's challenge.
-        let stale = pk.assert(v.relying_party(), &[2u8; 32], 0x05);
-        assert!(
-            verify_passkey_login(
+        let cred = URL_SAFE_NO_PAD.encode(&key.credential_id);
+        let acct = hex::encode(&key.account);
+        let login = |sig: &str, acct: &str, active: bool| {
+            verify_key_login(
                 &v,
+                RP_ID,
                 &challenge,
-                &pk.login(&stale, &cred, &acct),
-                |_| true,
+                &key.login(sig, &cred, acct),
+                |_| active,
                 |_| None,
-                |_| pk.pq_key(),
             )
-            .is_err()
-        );
+        };
+        let good = key.sign(&challenge);
+        login(&good, &acct, true).expect("the linked key signs in");
 
-        // No user verification.
-        let no_uv = pk.assert(v.relying_party(), &challenge, 0x01);
-        assert!(
-            verify_passkey_login(
-                &v,
-                &challenge,
-                &pk.login(&no_uv, &cred, &acct),
-                |_| true,
-                |_| None,
-                |_| pk.pq_key(),
-            )
-            .is_err()
-        );
+        // A signature over a different request's challenge.
+        assert!(login(&key.sign(&[2u8; 32]), &acct, true).is_err());
 
-        // Someone else's passkey presented against this account.
-        let foreign = other.assert(v.relying_party(), &challenge, 0x05);
-        assert!(
-            verify_passkey_login(
-                &v,
-                &challenge,
-                &pk.login(&foreign, &cred, &acct),
-                |_| true,
-                |_| None,
-                |_| pk.pq_key(),
-            )
-            .is_err()
-        );
+        // Someone else's key presented against this account.
+        assert!(login(&other.sign(&challenge), &acct, true).is_err());
 
-        // A credential not enrolled on the named account.
-        let good = pk.assert(v.relying_party(), &challenge, 0x05);
-        let wrong_acct = hex::encode(&other.account);
-        assert!(
-            verify_passkey_login(
-                &v,
-                &challenge,
-                &pk.login(&good, &cred, &wrong_acct),
-                |_| true,
-                |_| None,
-                |_| pk.pq_key(),
-            )
-            .is_err()
-        );
+        // A credential not linked on the named account.
+        assert!(login(&good, &hex::encode(&other.account), true).is_err());
 
-        // A valid passkey whose DID is not a registered human.
-        assert!(
-            verify_passkey_login(
-                &v,
-                &challenge,
-                &pk.login(&good, &cred, &acct),
-                |_| false,
-                |_| None,
-                |_| pk.pq_key(),
-            )
-            .is_err()
+        // A signature under another context is not a sign-in.
+        let wrong_context = hex::encode(
+            key.signer
+                .sign_ml_dsa(SignatureContext::Transaction, &challenge),
         );
+        assert!(login(&wrong_context, &acct, true).is_err());
+
+        // A P-256 signature by the device's external key is not a sign-in.
+        let p256 = hex::encode(key.signer.sign_external(&challenge).unwrap());
+        assert!(login(&p256, &acct, true).is_err());
+
+        // A valid key whose DID is not a registered human.
+        assert!(login(&good, &acct, false).is_err());
     }
 
     #[test]
-    fn a_login_naming_no_account_finds_it_only_for_a_registered_passkey() {
+    fn a_login_naming_no_account_finds_it_only_for_a_linked_key() {
         let v = validator();
-        let pk = TestPasskey::enroll(&v, 12);
+        let key = TestKey::enroll(&v, 12);
         let challenge = [13u8; 32];
-        let rp = relying_party_id(v.relying_party());
-        let cred = URL_SAFE_NO_PAD.encode(&pk.credential_id);
-        let acct = hex::encode(&pk.account);
-        let parts = pk.assert(v.relying_party(), &challenge, 0x05);
-        let by_credential = |challenge: &[u8; 32], rp: &str, login: &PasskeyLogin<'_>| {
-            verify_passkey_login_by_credential(&v, challenge, rp, login, |_| true, |_| None)
+        let cred = URL_SAFE_NO_PAD.encode(&key.credential_id);
+        let acct = hex::encode(&key.account);
+        let sig = key.sign(&challenge);
+        let by_credential = |challenge: &[u8; 32], rp: &str, login: &KeyLogin<'_>| {
+            verify_key_login_by_credential(&v, challenge, rp, login, |_| true)
         };
 
-        let mut login = pk.login(&parts, &cred, "");
-        login.ml_dsa_signature_hex = None;
-        let (did, post_quantum) = by_credential(&challenge, &rp, &login).expect("found");
-        assert!(!post_quantum);
-        let mut named = pk.login(&parts, &cred, &acct);
-        named.ml_dsa_signature_hex = None;
-        let (named_did, _) =
-            verify_passkey_login_for_pairing(&v, &challenge, &named, |_| true, |_| None, |_| None)
-                .expect("named account");
-        assert_eq!(did, named_did);
+        let login = key.login(&sig, &cred, "");
+        let did = by_credential(&challenge, RP_ID, &login).expect("found");
+        let named = verify_key_login(
+            &v,
+            RP_ID,
+            &challenge,
+            &key.login(&sig, &cred, &acct),
+            |_| true,
+            |_| None,
+        )
+        .expect("named account");
+        assert_eq!(did, named);
 
         // A credential nobody linked, the right one over another challenge
         // and the right one under another relying party read the same.
         let unknown = URL_SAFE_NO_PAD.encode([0xee, 0xee, 0xee]);
-        let mut stranger = pk.login(&parts, &unknown, "");
-        stranger.ml_dsa_signature_hex = None;
-        let refused = by_credential(&challenge, &rp, &stranger).unwrap_err();
-        assert_eq!(refused, "that passkey signs in no identity on this node");
+        let stranger = key.login(&sig, &unknown, "");
+        let refused = by_credential(&challenge, RP_ID, &stranger).unwrap_err();
+        assert_eq!(refused, "that key signs in no identity on this node");
         assert_eq!(
-            by_credential(&[14u8; 32], &rp, &login).unwrap_err(),
+            by_credential(&[14u8; 32], RP_ID, &login).unwrap_err(),
             refused
         );
         assert_eq!(
@@ -2072,111 +1739,21 @@ mod tests {
         );
     }
 
+    /// A key linked under another relying party signs in on that relying
+    /// party only, whatever the node's own is.
     #[test]
-    fn a_pairing_sign_in_checks_the_ml_dsa_leg_only_when_it_comes() {
+    fn a_key_signs_in_only_under_the_relying_party_it_is_linked_with() {
         let v = validator();
-        let pk = TestPasskey::enroll(&v, 8);
-        let other = TestPasskey::enroll(&v, 9);
-        let challenge = [10u8; 32];
-        let cred = URL_SAFE_NO_PAD.encode(&pk.credential_id);
-        let acct = hex::encode(&pk.account);
-        let parts = pk.assert(v.relying_party(), &challenge, 0x05);
-        let sign_in = |login: &PasskeyLogin<'_>, pq_key: Option<Vec<u8>>| {
-            verify_passkey_login_for_pairing(
-                &v,
-                &challenge,
-                login,
-                |_| true,
-                |_| None,
-                |_| pq_key.clone(),
-            )
-        };
-
-        // Without the leg, and with no ML-DSA-65 key enrolled at all.
-        let mut login = pk.login(&parts, &cred, &acct);
-        login.ml_dsa_signature_hex = None;
-        let (did, post_quantum) = sign_in(&login, None).expect("passkey alone");
-        assert!(!post_quantum);
-        // With it.
-        let (with_leg, post_quantum) =
-            sign_in(&pk.login(&parts, &cred, &acct), pk.pq_key()).expect("both legs");
-        assert!(post_quantum);
-        assert_eq!(did, with_leg);
-        // A leg that comes must verify.
-        let foreign = other.pq_leg(&challenge);
-        let mut login = pk.login(&parts, &cred, &acct);
-        login.ml_dsa_signature_hex = Some(&foreign);
-        assert!(sign_in(&login, pk.pq_key()).is_err());
-        // The passkey itself is checked as for every sign-in.
-        let mut login = pk.login(&parts, &cred, &acct);
-        login.ml_dsa_signature_hex = None;
-        let wrong = [11u8; 32];
+        let key = TestKey::enroll_under(&v, 6, "example.org");
+        let challenge = [3u8; 32];
+        let sig = key.sign(&challenge);
+        let cred = URL_SAFE_NO_PAD.encode(&key.credential_id);
+        let login = key.login(&sig, &cred, "");
         assert!(
-            verify_passkey_login_for_pairing(&v, &wrong, &login, |_| true, |_| None, |_| None)
-                .is_err()
+            verify_key_login_by_credential(&v, &challenge, "example.org", &login, |_| true)
+                .is_ok()
         );
-        assert!(
-            verify_passkey_login_for_pairing(&v, &challenge, &login, |_| false, |_| None, |_| None)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn passkey_sign_in_without_the_ml_dsa_leg_is_refused() {
-        let v = validator();
-        let pk = TestPasskey::enroll(&v, 4);
-        let other = TestPasskey::enroll(&v, 5);
-        let challenge = [6u8; 32];
-        let cred = URL_SAFE_NO_PAD.encode(&pk.credential_id);
-        let acct = hex::encode(&pk.account);
-        let parts = pk.assert(v.relying_party(), &challenge, 0x05);
-
-        // The passkey assertion alone, with no ML-DSA-65 leg.
-        let mut login = pk.login(&parts, &cred, &acct);
-        login.ml_dsa_signature_hex = None;
-        let err = verify_passkey_login(&v, &challenge, &login, |_| true, |_| None, |_| pk.pq_key())
-            .unwrap_err();
-        assert!(err.contains("ML-DSA-65"), "{err}");
-
-        // A passkey whose owner never enrolled an ML-DSA-65 key.
-        let err = verify_passkey_login(
-            &v,
-            &challenge,
-            &pk.login(&parts, &cred, &acct),
-            |_| true,
-            |_| None,
-            |_| None,
-        )
-        .unwrap_err();
-        assert!(err.contains("no ML-DSA-65 key"), "{err}");
-
-        // A leg over another challenge, and a leg by another key.
-        let stale = pk.pq_leg(&[7u8; 32]);
-        let mut login = pk.login(&parts, &cred, &acct);
-        login.ml_dsa_signature_hex = Some(&stale);
-        assert!(
-            verify_passkey_login(&v, &challenge, &login, |_| true, |_| None, |_| pk.pq_key())
-                .is_err()
-        );
-        let foreign = other.pq_leg(&challenge);
-        let mut login = pk.login(&parts, &cred, &acct);
-        login.ml_dsa_signature_hex = Some(&foreign);
-        assert!(
-            verify_passkey_login(&v, &challenge, &login, |_| true, |_| None, |_| pk.pq_key())
-                .is_err()
-        );
-
-        // Both legs sign in.
-        let did = verify_passkey_login(
-            &v,
-            &challenge,
-            &pk.login(&parts, &cred, &acct),
-            |_| true,
-            |_| None,
-            |_| pk.pq_key(),
-        )
-        .expect("sign-in with both legs");
-        assert_eq!(did, pk.did());
+        assert!(verify_key_login_by_credential(&v, &challenge, RP_ID, &login, |_| true).is_err());
     }
 
     #[test]
@@ -2306,28 +1883,26 @@ mod tests {
         (node, tmp)
     }
 
-    /// Enrol a passkey on the node's validator and register its human
-    /// identity, as passkey onboarding does.
-    async fn onboard_user(node: &TenzroNode, seed: u8) -> TestPasskey {
-        let validator = node.webauthn_validator().expect("validator");
-        let pk = TestPasskey::enroll(validator, seed);
+    /// Link a key on the node's validator and register its human identity,
+    /// as account-key onboarding does.
+    async fn onboard_user(node: &TenzroNode, seed: u8) -> TestKey {
+        let validator = node.keystore_validator().expect("validator");
+        let pk = TestKey::enroll(validator, seed);
         assert!(
             validator
                 .get_credential(&pk.account, &pk.credential_id)
                 .is_some(),
             "linked"
         );
-        let xy = pk.keypair.public_key_bytes();
         node.identity_registry()
             .expect("registry")
             .register_human_with_binding(
-                tenzro_identity::TenzroDid::from_passkey(&xy),
+                tenzro_identity::TenzroDid::from_human_key(&pk.signer.public_key().ml_dsa),
                 format!("user-{seed}"),
                 tenzro_identity::WalletBinding {
                     wallet_id: format!("0x{}", hex::encode(&pk.account)),
                     address: tenzro_types::primitives::Address::new([seed; 32]),
-                    public_key: xy.to_vec(),
-                    pq_verifying_key: pk.pq_key().expect("ml-dsa key"),
+                    public_key: pk.signer.public_key().clone(),
                 },
             )
             .await
@@ -2345,10 +1920,9 @@ mod tests {
         }
 
         let client = "https://app.example.com/oauth/client.json";
-        use tenzro_crypto::composite::HybridSigner as _;
-        let key = tenzro_crypto::testing::TestHybridSigner::p256_only(5)
+        use tenzro_crypto::account_signature::AccountSigner as _;
+        let key = tenzro_crypto::testing::TestAccountSigner::new(5)
             .public_key()
-            .p256
             .clone();
         let (a1, _) = provision_or_retrieve_identity(&node, &users[0], client, key.clone())
             .await
@@ -2385,9 +1959,8 @@ mod tests {
             &node,
             &users[0],
             "https://x.example/c.json",
-            tenzro_crypto::testing::TestHybridSigner::p256_only(6)
+            tenzro_crypto::testing::TestAccountSigner::new(6)
                 .public_key()
-                .p256
                 .clone(),
         )
         .await
@@ -2433,19 +2006,27 @@ mod tests {
     /// document resolution, exact redirect matching, passkey sign-in, `iss`
     /// on the response, code redemption, and a token `/mcp` accepts.
     /// The OAuth client's own key in these tests.
-    fn client_key() -> tenzro_crypto::testing::TestHybridSigner {
-        tenzro_crypto::testing::TestHybridSigner::p256_only(31)
+    fn client_key() -> tenzro_crypto::testing::TestAccountSigner {
+        tenzro_crypto::testing::TestAccountSigner::new(31)
     }
 
-    /// The JWK of `key`'s P-256 point.
-    fn client_jwk(key: &tenzro_crypto::testing::TestHybridSigner) -> String {
-        use tenzro_crypto::composite::HybridSigner as _;
-        let xy = &key.public_key().p256;
+    /// The JWK of the P-256 point of `key`'s external key, the key DPoP
+    /// proofs are made with.
+    fn client_jwk(key: &tenzro_crypto::testing::TestAccountSigner) -> String {
+        use tenzro_crypto::account_signature::AccountSigner as _;
+        let xy = key.external_public_key();
         format!(
             r#"{{"crv":"P-256","kty":"EC","x":"{}","y":"{}"}}"#,
             URL_SAFE_NO_PAD.encode(&xy[..32]),
             URL_SAFE_NO_PAD.encode(&xy[32..])
         )
+    }
+
+    /// The client's ML-DSA-65 account key, hex: the key of the identity the
+    /// user delegates to it.
+    fn client_account_key() -> String {
+        use tenzro_crypto::account_signature::AccountSigner as _;
+        hex::encode(&client_key().public_key().ml_dsa)
     }
 
     /// The thumbprint `/authorize` binds: that of [`client_key`].
@@ -2455,10 +2036,10 @@ mod tests {
 
     /// A `DPoP` header for a token request to `token_url`, by `key`.
     fn dpop_headers(
-        key: &tenzro_crypto::testing::TestHybridSigner,
+        key: &tenzro_crypto::testing::TestAccountSigner,
         token_url: &str,
     ) -> axum::http::HeaderMap {
-        use tenzro_crypto::composite::HybridSigner as _;
+        use tenzro_crypto::account_signature::AccountSigner as _;
         let jwk = client_jwk(key);
         let header = format!(r#"{{"typ":"dpop+jwt","alg":"ES256","jwk":{jwk}}}"#);
         let iat = SystemTime::now()
@@ -2551,9 +2132,6 @@ mod tests {
                 action: "approve".to_string(),
                 account_address: None,
                 credential_id: None,
-                authenticator_data: None,
-                client_data_json: None,
-                signature: None,
                 ml_dsa_signature: None,
             }),
         )
@@ -2573,8 +2151,7 @@ mod tests {
             let e = pending.iter().next().expect("pending");
             (e.0.clone(), e.1.clone())
         };
-        let rp = node.webauthn_validator().unwrap().relying_party().clone();
-        let parts = user.assert(&rp, &pending.challenge, 0x05);
+        let sig = user.sign(&pending.challenge);
         let resp = authorize_submit_handler(
             State(state.clone()),
             Form(AuthorizeSubmit {
@@ -2582,10 +2159,7 @@ mod tests {
                 action: "approve".to_string(),
                 account_address: Some(hex::encode(&user.account)),
                 credential_id: Some(URL_SAFE_NO_PAD.encode(&user.credential_id)),
-                authenticator_data: Some(parts.0),
-                client_data_json: Some(parts.1),
-                signature: Some(parts.2),
-                ml_dsa_signature: Some(parts.3),
+                ml_dsa_signature: Some(sig),
             }),
         )
         .await
@@ -2609,6 +2183,7 @@ mod tests {
             refresh_token: None,
             resource: Some(RESOURCE.to_string()),
             dpop_jkt: None,
+            account_key: Some(client_account_key()),
         };
         let client_key = client_key();
         let token_url = format!("{}/token", state.config.issuer);
@@ -2645,7 +2220,7 @@ mod tests {
             let e = pending.iter().next().expect("pending");
             (e.0.clone(), e.1.clone())
         };
-        let parts = user.assert(&rp, &pending.challenge, 0x05);
+        let sig = user.sign(&pending.challenge);
         let resp = authorize_submit_handler(
             State(state.clone()),
             Form(AuthorizeSubmit {
@@ -2653,10 +2228,7 @@ mod tests {
                 action: "approve".to_string(),
                 account_address: Some(hex::encode(&user.account)),
                 credential_id: Some(URL_SAFE_NO_PAD.encode(&user.credential_id)),
-                authenticator_data: Some(parts.0),
-                client_data_json: Some(parts.1),
-                signature: Some(parts.2),
-                ml_dsa_signature: Some(parts.3),
+                ml_dsa_signature: Some(sig),
             }),
         )
         .await
@@ -2694,6 +2266,7 @@ mod tests {
                 refresh_token: Some(refresh),
                 resource: Some(RESOURCE.to_string()),
                 dpop_jkt: None,
+                account_key: None,
             }),
         )
         .await

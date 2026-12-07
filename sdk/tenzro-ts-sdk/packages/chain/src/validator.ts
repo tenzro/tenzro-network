@@ -32,8 +32,6 @@ export interface ValidatorRegistryEntry {
   operator: string | null;
   /** Hardware validator key, ML-DSA-65 leg (1952 bytes), hex-encoded. */
   ml_dsa_pubkey: string;
-  /** Hardware validator key, P-256 leg, hex-encoded. */
-  p256_pubkey: string;
   /** The node's Ed25519 network key (32 bytes), hex-encoded. */
   node_key: string;
   /** Base58-encoded 32-byte withdrawal address. */

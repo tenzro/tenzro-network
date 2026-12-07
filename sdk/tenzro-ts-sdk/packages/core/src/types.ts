@@ -270,9 +270,9 @@ export enum ProviderStatus {
 // Settlement types
 /** A payer's signature over one payment, as the ledger checks it on `PayerSettle`. */
 export interface PaymentAuthorization {
-  /** The payer's P-256 key `x || y`, hex. */
+  /** The payer's ML-DSA-65 key (1952 bytes), hex. */
   public_key: string;
-  /** The composite signature: the P-256 leg (raw or a passkey's WebAuthn form), plus the ML-DSA-65 leg when enrolled. */
+  /** The payer's account signature `{ml_dsa, slh_dsa?}`. */
   signature: unknown;
   /** Ceiling the payer signed, in the smallest unit (decimal string). */
   max_amount: string;
@@ -1235,8 +1235,8 @@ export interface LightClientHead {
 export interface AgentTermsView {
   /** Agent DID */
   agent_did: string;
-  /** What approved the Terms: a person's passkey or a machine's TPM / Secure Enclave key */
-  root_kind: 'passkey' | 'machine';
+  /** What approved the Terms: a person's ML-DSA-65 key or a machine's ML-DSA-65 key */
+  root_kind: 'human' | 'machine';
   status: 'active' | 'quarantined' | 'revoked' | 'expired';
   /** Increments with every approved change */
   version: number;

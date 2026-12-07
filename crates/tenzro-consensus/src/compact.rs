@@ -1,9 +1,9 @@
 //! Compact checkpoint certificates.
 //!
-//! A checkpoint certificate carries one composite session signature per
-//! signer, about 3.4 KB each (4.7 KB under ML-DSA-87). Its compact form
-//! keeps the ECDSA halves and replaces the quorum's ML-DSA halves with one
-//! STARK over the committee's session keys (see [`tenzro_cert_stark`]), about a
+//! A checkpoint certificate carries one ML-DSA session signature per
+//! signer, about 3.3 KB each (4.6 KB under ML-DSA-87). Its compact form
+//! replaces the quorum's signatures with one STARK over the committee's
+//! session keys (see [`tenzro_cert_stark`]) and carries nothing else for them, about a
 //! quarter of the size at a 100-member committee, and costs a verifier one
 //! proof check instead of a quorum of ML-DSA verifications.
 //!
@@ -84,7 +84,6 @@ pub fn prove(
     let mut slots: Vec<Option<Digest>> = (0..size)
         .map(|i| ctx.sessions.latest(i as ValidatorIndex))
         .collect();
-    let mut p256 = vec![None; size];
     let mut signatures: Vec<Option<&[u8]>> = vec![None; size];
     let mut signed_as = None;
     for ((s, session), sig) in cert
@@ -95,7 +94,6 @@ pub fn prove(
     {
         let i = *s as usize;
         slots[i] = Some(*session);
-        p256[i] = Some(sig.p256.clone());
         let (scheme, bare) = SignatureScheme::split_signature(&sig.ml_dsa).ok_or_else(|| {
             ConsensusError::InvalidCertificate("an ML-DSA signature names no scheme".into())
         })?;
@@ -121,7 +119,6 @@ pub fn prove(
     Ok(CompactCertificate {
         checkpoint: cert.checkpoint.clone(),
         slots,
-        p256,
         proof: proof.encode(),
     })
 }
@@ -334,16 +331,10 @@ mod tests {
             "another checkpoint"
         );
         let mut m = cc.clone();
-        m.p256[1] = None;
+        m.slots[1] = None;
         assert!(
             m.verify(&ctx(&c, &book), &setups).is_err(),
-            "a signer's P-256 half removed"
-        );
-        let mut m = cc.clone();
-        m.p256[3] = m.p256[2].clone();
-        assert!(
-            m.verify(&ctx(&c, &book), &setups).is_err(),
-            "a P-256 half moved to a non-signer"
+            "a signer's slot emptied"
         );
         let mut m = cc.clone();
         m.slots.swap(0, 1);
@@ -375,14 +366,6 @@ mod tests {
         assert!(
             m.verify(&ctx(&c, &book), &setups).is_err(),
             "the proof of another checkpoint"
-        );
-        let mut m = cc.clone();
-        m.p256[3] = other.p256[3].clone();
-        m.slots[3] = other.slots[3];
-        m.p256[0] = None;
-        assert!(
-            m.verify(&ctx(&c, &book), &setups).is_err(),
-            "signer sets mixed"
         );
         assert!(
             cc.verify(&ctx(&c, &SessionBook::new(7, [1; 32], 0)), &setups)
@@ -450,15 +433,14 @@ mod tests {
     /// A committee on ML-DSA-87 hardware keys votes with ML-DSA-87 session
     /// keys; their compact certificate names the scheme, and a light client
     /// holding only the committee and the session bundle verifies it. A
-    /// proof that names the other scheme, or an ECDSA half that is not the
-    /// signer's, is refused.
+    /// proof that names the other scheme is refused.
     #[test]
     fn a_committee_on_ml_dsa_87_session_keys_has_a_compact_certificate_a_light_client_verifies() {
         use crate::validator_key::{SignatureScheme, ValidatorSigner};
         let (c0, _) = committee(4);
         let s: Vec<SoftwareTestSigner> = (0..4)
             .map(|i| {
-                SoftwareTestSigner::from_seed_with_scheme(7_000 + i, SignatureScheme::MlDsa87P384)
+                SoftwareTestSigner::from_seed_with_scheme(7_000 + i, SignatureScheme::MlDsa87)
             })
             .collect();
         let mut members = c0.members().to_vec();
@@ -471,7 +453,7 @@ mod tests {
         let cert = certify(&c, &s, &[0, 2, 3], &cp, &mut book);
         for d in &cert.sessions {
             let (_, session) = book.get(d).unwrap();
-            assert_eq!(session.session_key.scheme(), SignatureScheme::MlDsa87P384);
+            assert_eq!(session.session_key.scheme(), SignatureScheme::MlDsa87);
         }
 
         let setups = ProofSetups::new();
@@ -498,12 +480,8 @@ mod tests {
             lc.hand_over(&cert, bundle.clone(), c.members().to_vec()),
             Err(tenzro_light::LightError::NotEpochEnd)
         ));
-        let raw: usize = cert
-            .signatures
-            .iter()
-            .map(|s| s.ml_dsa.len() + s.p256.len())
-            .sum();
-        let compact: usize = cc.proof.len() + cc.p256.iter().flatten().map(Vec::len).sum::<usize>();
+        let raw: usize = cert.signatures.iter().map(|s| s.ml_dsa.len()).sum();
+        let compact: usize = cc.proof.len();
         eprintln!(
             "ML-DSA-87 compact certificate: committee 4, signers 3, raw signatures {raw} B, \
              compact {compact} B, prove {prove_ms} ms, light client verify {verify_ms} ms"
@@ -519,11 +497,11 @@ mod tests {
             "a proof naming the other scheme"
         );
         let mut swapped = cc.clone();
-        swapped.p256.swap(0, 2);
+        swapped.slots.swap(0, 2);
         assert!(
             lc2.advance_compact(&swapped, bundle.clone(), &any_time())
                 .is_err(),
-            "another signer's ECDSA half"
+            "session keys swapped between slots"
         );
         let mut changed = cc.clone();
         changed.checkpoint.state_root[0] ^= 1;

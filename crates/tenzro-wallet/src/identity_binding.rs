@@ -9,14 +9,18 @@
 //!
 //! # Two identity classes, two roots
 //!
-//! | Identity | Who holds the key | Root |
+//! | Identity | Who holds the key | What unlocks the ML-DSA-65 seed |
 //! |---|---|---|
-//! | [`WalletIdentity::Human`] | a person | passkey (WebAuthn) |
+//! | [`WalletIdentity::Human`] | a person | passkey (WebAuthn PRF output) |
 //! | [`WalletIdentity::Machine`] | a node | TPM 2.0 or Apple Secure Enclave |
+//!
+//! Under both classes the wallet's key is ML-DSA-65. The passkey and the
+//! secure element are the device that derives or unseals its seed; neither
+//! one's own P-256 signature is authority anywhere on Tenzro.
 //!
 //! These are not interchangeable and the distinction is recorded rather than
 //! inferred. A machine wallet is rooted in hardware that can prove possession
-//! of a non-exportable key; a human wallet is rooted in an authenticator the
+//! of the key that seals the seed; a human wallet is rooted in an authenticator the
 //! person carries. Anything deciding what a wallet may do needs to know which,
 //! and asking "does it have a TPM?" of a passkey wallet is a category error.
 //!
@@ -28,7 +32,7 @@
 //! public half. A wallet the service could sign for alone is a wallet the
 //! service can be compelled to sign for.
 
-use tenzro_crypto::CompositePublicKey;
+use tenzro_crypto::AccountPublicKey;
 
 use crate::error::{Result, WalletError};
 
@@ -39,31 +43,32 @@ use crate::error::{Result, WalletError};
 /// without it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WalletIdentity {
-    /// A person, rooted in a passkey (WebAuthn authenticator).
+    /// A person, whose ML-DSA-65 seed is unlocked by a passkey.
     Human {
-        /// The WebAuthn credential this identity authenticates with.
+        /// The WebAuthn credential that unlocks this identity's seed.
         credential_id: Vec<u8>,
-        /// Public half of the passkey. The private half never leaves the
-        /// authenticator.
-        public_key: CompositePublicKey,
+        /// The identity's ML-DSA-65 public key. The seed is derived from the
+        /// passkey's PRF output and stays with the holder.
+        public_key: AccountPublicKey,
     },
-    /// A machine, rooted in a TPM 2.0 or Apple Secure Enclave key.
+    /// A machine, whose ML-DSA-65 seed is sealed to a TPM 2.0 or Apple
+    /// Secure Enclave.
     Machine {
         /// Stable machine identifier this wallet is bound to.
         machine_id: String,
-        /// Public half of the device key. The private half cannot be exported
-        /// from the secure element.
-        public_key: CompositePublicKey,
+        /// The machine's ML-DSA-65 public key. The seed is sealed to the
+        /// secure element.
+        public_key: AccountPublicKey,
     },
 }
 
 impl WalletIdentity {
-    /// A human identity rooted in a passkey.
+    /// A human identity whose seed a passkey unlocks.
     ///
     /// `credential_id` is rejected when empty: a passkey wallet that cannot
-    /// name its credential cannot ever be authenticated, so it would be a
+    /// name its credential cannot ever be unlocked, so it would be a
     /// wallet nobody can open.
-    pub fn human(credential_id: Vec<u8>, public_key: CompositePublicKey) -> Result<Self> {
+    pub fn human(credential_id: Vec<u8>, public_key: AccountPublicKey) -> Result<Self> {
         if credential_id.is_empty() {
             return Err(WalletError::InvalidKeyMaterial(
                 "a human wallet needs a passkey credential id".to_string(),
@@ -75,8 +80,8 @@ impl WalletIdentity {
         })
     }
 
-    /// A machine identity rooted in a TPM or Secure Enclave key.
-    pub fn machine(machine_id: impl Into<String>, public_key: CompositePublicKey) -> Result<Self> {
+    /// A machine identity whose seed is sealed to a TPM or Secure Enclave.
+    pub fn machine(machine_id: impl Into<String>, public_key: AccountPublicKey) -> Result<Self> {
         let machine_id = machine_id.into();
         if machine_id.trim().is_empty() {
             return Err(WalletError::InvalidKeyMaterial(
@@ -90,14 +95,14 @@ impl WalletIdentity {
     }
 
     /// The public key this wallet's signatures verify against.
-    pub fn public_key(&self) -> &CompositePublicKey {
+    pub fn public_key(&self) -> &AccountPublicKey {
         match self {
             Self::Human { public_key, .. } | Self::Machine { public_key, .. } => public_key,
         }
     }
 
-    /// Whether the signing key is held in a secure element rather than an
-    /// authenticator. Recorded, not inferred — see the module docs.
+    /// Whether the seed is sealed to a secure element rather than unlocked
+    /// by a passkey. Recorded, not inferred — see the module docs.
     pub fn is_machine(&self) -> bool {
         matches!(self, Self::Machine { .. })
     }
@@ -114,11 +119,11 @@ impl WalletIdentity {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tenzro_crypto::HybridSigner;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::AccountSigner;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
 
-    fn pk() -> CompositePublicKey {
-        TestHybridSigner::p256_only(7).public_key().clone()
+    fn pk() -> AccountPublicKey {
+        TestAccountSigner::new(7).public_key().clone()
     }
 
     #[test]

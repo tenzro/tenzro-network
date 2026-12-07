@@ -66,6 +66,11 @@ pub const MACHINE_KEY_LABEL: &str = "tenzro/consensus/validator";
 /// P-256 key that names the machine's ledger account.
 pub const MACHINE_WALLET_KEY_LABEL: &str = "machine/wallet";
 
+/// Derivation label of a person's account keys (ML-DSA-65 and SLH-DSA)
+/// under their passkey's PRF output. The browser enrolment page and the
+/// wallets derive under it; a passkey evaluation is bound to it.
+pub const ACCOUNT_KEY_LABEL: &str = "tenzro/account/owner";
+
 /// The autonomous machine DID, `did:tenzro:machine:{id}`, of
 /// `device_public_key`.
 pub fn machine_did(device_public_key: &[u8]) -> String {

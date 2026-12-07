@@ -209,7 +209,7 @@ pub fn check_decode(commitment: &InferenceCommitment, sampling: &SamplingParams)
 pub fn check_receipted_decode(
     receipt: &crate::inference_receipt::InferenceReceipt,
     provider_did: &str,
-    registered: &tenzro_crypto::composite::CompositePublicKey,
+    registered: &tenzro_crypto::account_signature::AccountPublicKey,
     commitment: &InferenceCommitment,
 ) -> Result<DecodeCheck, String> {
     if receipt.machine_did != provider_did {

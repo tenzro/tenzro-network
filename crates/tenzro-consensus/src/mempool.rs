@@ -1257,6 +1257,54 @@ impl Mempool {
         }
     }
 
+    /// Removes the transactions no block can take any more: those that have
+    /// waited past the pool's time to live or past their own `valid_until`,
+    /// and those behind their sender's executed nonce (executed from another
+    /// pool's copy, or superseded at that nonce). Returns how many left.
+    ///
+    /// Selection drops the expired ones as it walks, but only a node that
+    /// builds batches selects. A node that orders nothing calls this after
+    /// each block it commits, so a transaction no validator took does not
+    /// hold its sender's nonce in this pool for the life of the process.
+    pub fn remove_unrunnable(&self) -> usize {
+        let ttl = self.config.transaction_ttl();
+        let now = SystemTime::now();
+        let stamp = tenzro_types::primitives::Timestamp::now();
+        // Read first, so no entry of the pool is held while the state is read.
+        let pooled: Vec<(Hash, Address, u64, bool)> = self
+            .transactions
+            .iter()
+            .map(|e| {
+                let p = e.value();
+                let t = &p.tx.transaction;
+                let expired = now.duration_since(p.added_at).is_ok_and(|age| age > ttl)
+                    || t.valid_until < stamp;
+                (*e.key(), t.from, t.nonce.0, expired)
+            })
+            .collect();
+        let reader = self.state_reader.get();
+        let mut executed: HashMap<Address, u64> = HashMap::new();
+        let mut left = 0;
+        for (hash, sender, nonce, expired) in pooled {
+            let behind = !expired
+                && reader.is_some_and(|r| {
+                    nonce < *executed.entry(sender).or_insert_with(|| r.account_nonce(&sender))
+                });
+            if (expired || behind) && self.remove_transaction(&hash).is_some() {
+                left += 1;
+            }
+        }
+        if left > 0 {
+            // Their entries in the selection order go with them: nothing
+            // else walks the order on a node that selects nothing.
+            let mut order = self.order.lock();
+            let admitted = std::mem::take(&mut *self.admitted.lock());
+            order.extend(admitted);
+            order.retain(|key, hash| self.transactions.get(hash).is_some_and(|p| p.seq == key.1));
+        }
+        left
+    }
+
     /// Removes transactions that are included in a block
     pub fn remove_transactions(&self, hashes: &[Hash]) {
         for hash in hashes {
@@ -1401,19 +1449,19 @@ fn short_in_bincode(tx_type: &tenzro_types::transaction::TransactionType) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tenzro_crypto::HybridSigner;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::AccountSigner;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
     use tenzro_types::primitives::{Address, ChainId, Nonce};
 
     fn sign_test(tx: Transaction) -> SignedTransaction {
-        let signer = TestHybridSigner::p256_only(1);
+        let signer = TestAccountSigner::new(1);
         let signature = signer
             .sign(
                 tenzro_crypto::SignatureContext::Transaction,
                 tx.hash().as_bytes(),
             )
             .unwrap();
-        SignedTransaction::new(tx, signer.public_key().p256.clone(), signature)
+        SignedTransaction::new(tx, signer.public_key().ml_dsa.clone(), signature)
     }
     use tenzro_types::transaction::{Transaction, TransactionType};
 
@@ -1620,6 +1668,32 @@ mod tests {
         assert!(mempool.is_empty());
         assert_eq!(mempool.size(), 0);
         assert!(mempool.sender_counts.get(&sender).is_none());
+    }
+
+    /// A node that builds no batches never selects, so nothing there walks
+    /// the pool: a transaction that outlived the pool's time to live leaves
+    /// when the node sweeps after a block, and its sender's nonce is free
+    /// again in this pool.
+    #[test]
+    fn an_expired_transaction_leaves_a_pool_that_never_selects() {
+        let config = ConsensusConfig {
+            transaction_ttl_seconds: 0,
+            ..ConsensusConfig::default()
+        };
+        let mempool = Mempool::new(Arc::new(config));
+        let tx = create_test_transaction(100, 0);
+        let sender = tx.transaction.from;
+        mempool.add_transaction(tx).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let other = create_test_transaction(200, 0).hash();
+        assert!(mempool.nonce_held_by_other(&sender, 0, &other));
+        assert_eq!(mempool.remove_unrunnable(), 1);
+        assert!(!mempool.nonce_held_by_other(&sender, 0, &other));
+        assert_eq!(mempool.next_nonce(&sender, || 0), 0);
+        assert!(mempool.is_empty());
+        assert_eq!(mempool.size(), 0);
+        assert!(mempool.order.lock().is_empty());
+        assert_eq!(mempool.remove_unrunnable(), 0);
     }
 
     /// Making room by size evicts only transactions paying less than the
@@ -2070,7 +2144,7 @@ mod tests {
 
     /// A transfer of 1,000 from the account of signer `from`, at 21,000 gas
     /// and 1 Gwei, whose memo carries the consent of `payer`.
-    fn sponsored_transaction(from: u8, payer: &TestHybridSigner) -> SignedTransaction {
+    fn sponsored_transaction(from: u8, payer: &TestAccountSigner) -> SignedTransaction {
         let mut tx = Transaction::new(
             ChainId::from(1),
             Address::new([from; 32]),
@@ -2082,7 +2156,7 @@ mod tests {
         );
         let consent = tenzro_crypto::fee_payer::FeePayerConsent {
             fee_payer: payer.address(),
-            public_key: payer.public_key().p256.clone(),
+            public_key: payer.public_key().ml_dsa.clone(),
             signature: payer
                 .sign(
                     tenzro_crypto::SignatureContext::FeePayer,
@@ -2090,7 +2164,7 @@ mod tests {
                 )
                 .unwrap(),
         };
-        tx.memo = Some(consent.to_memo().unwrap());
+        tx.memo = Some(consent.to_memo());
         sign_test(tx)
     }
 
@@ -2111,7 +2185,7 @@ mod tests {
     /// that leaves frees what it held.
     #[test]
     fn a_fee_payer_balance_is_not_promised_to_more_gas_than_it_covers() {
-        let payer = TestHybridSigner::p256_only(9);
+        let payer = TestAccountSigner::new(9);
         let held = [
             (payer.address(), 2 * MAX_FEE - 1),
             (Address::new([1; 32]), 1000),
@@ -2143,7 +2217,7 @@ mod tests {
     /// payer.
     #[test]
     fn a_fee_payer_memo_is_a_plain_memo_until_the_rule_is_live() {
-        let payer = TestHybridSigner::p256_only(9);
+        let payer = TestAccountSigner::new(9);
         let poor = [
             (payer.address(), 100 * MAX_FEE),
             (Address::new([1; 32]), 1000),
@@ -2200,8 +2274,8 @@ mod tests {
     /// transactions, whatever it holds.
     #[test]
     fn a_fee_payer_is_held_to_its_pending_cap() {
-        let payer = TestHybridSigner::p256_only(9);
-        let other = TestHybridSigner::p256_only(10);
+        let payer = TestAccountSigner::new(9);
+        let other = TestAccountSigner::new(10);
         let config = ConsensusConfig {
             mempool_max_per_fee_payer: 2,
             ..ConsensusConfig::default()
@@ -2683,22 +2757,20 @@ mod tests {
     }
 
     fn registration() -> TransactionType {
-        use tenzro_types::account_signature::{ClassicalProof, CompositeSignature};
+        use tenzro_types::account_signature::AccountSignature;
         use tenzro_types::identity::RegistrationProof;
         TransactionType::RegisterIdentity {
             did: "did:tenzro:machine:aa".into(),
             identity_type: "machine".into(),
             display_name: "machine root".into(),
-            controller_pubkey: vec![4; 65],
-            key_type: "P-256".into(),
+            controller_pubkey: vec![4; 1952],
+            key_type: "ML-DSA-65".into(),
             wallet_id: "0x00".into(),
             wallet_address: Address::new([9; 32]),
-            pq_verifying_key: Vec::new(),
+            slh_dsa_verifying_key: Vec::new(),
             metadata: Default::default(),
             proof: RegistrationProof::Hardware {
-                signature: CompositeSignature::classical(ClassicalProof::Raw {
-                    signature: Vec::new(),
-                }),
+                signature: AccountSignature::new(Vec::new()),
             },
         }
     }
@@ -2914,8 +2986,8 @@ mod tests {
 #[cfg(test)]
 mod gapped_nonce_tests {
     use super::*;
-    use tenzro_crypto::HybridSigner;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::AccountSigner;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
     use tenzro_types::primitives::{Address, ChainId, Nonce};
     use tenzro_types::transaction::{Transaction, TransactionType};
 
@@ -2942,14 +3014,14 @@ mod gapped_nonce_tests {
             21000,
             gas_price,
         );
-        let s = TestHybridSigner::p256_only(1);
+        let s = TestAccountSigner::new(1);
         let sig = s
             .sign(
                 tenzro_crypto::SignatureContext::Transaction,
                 t.hash().as_bytes(),
             )
             .unwrap();
-        SignedTransaction::new(t, s.public_key().p256.clone(), sig)
+        SignedTransaction::new(t, s.public_key().ml_dsa.clone(), sig)
     }
 
     fn of_kind(from: u8, tx_type: TransactionType) -> SignedTransaction {
@@ -2962,14 +3034,14 @@ mod gapped_nonce_tests {
             21000,
             100,
         );
-        let s = TestHybridSigner::p256_only(1);
+        let s = TestAccountSigner::new(1);
         let sig = s
             .sign(
                 tenzro_crypto::SignatureContext::Transaction,
                 t.hash().as_bytes(),
             )
             .unwrap();
-        SignedTransaction::new(t, s.public_key().p256.clone(), sig)
+        SignedTransaction::new(t, s.public_key().ml_dsa.clone(), sig)
     }
 
     fn rail_plan(attestor: Option<Address>) -> TransactionType {
@@ -3005,7 +3077,7 @@ mod gapped_nonce_tests {
     }
 
     fn mint(signed: bool) -> TransactionType {
-        use tenzro_types::account_signature::{ClassicalProof, CompositeSignature};
+        use tenzro_types::account_signature::AccountSignature;
         use tenzro_types::reserve::{ReserveAttestation, ReserveSource};
         TransactionType::Token {
             op: tenzro_types::token_op::TokenOp::Mint {
@@ -3018,11 +3090,7 @@ mod gapped_nonce_tests {
                     source: ReserveSource::Issuer,
                     attestor_did: "did:tenzro:human:00".into(),
                     attested_at: 1,
-                    signature: signed.then(|| {
-                        CompositeSignature::classical(ClassicalProof::Raw {
-                            signature: vec![1; 64],
-                        })
-                    }),
+                    signature: signed.then(|| AccountSignature::new(vec![1; 3309])),
                 }],
             },
         }
@@ -3193,6 +3261,34 @@ mod gapped_nonce_tests {
         fn block_base_fee(&self) -> u128 {
             0
         }
+    }
+
+    /// A transfer no validator took stays in the pool of the node it was
+    /// sent to. Once its sender's account has moved past that nonce through
+    /// another node, the sweep after a block drops it; the sender's
+    /// transactions that can still run, and other senders', stay.
+    #[test]
+    fn a_transaction_behind_its_senders_executed_nonce_is_swept() {
+        const PRICE: u64 = 1_000_000_000;
+        let m = Mempool::new(Arc::new(ConsensusConfig::default()));
+        let reader = Arc::new(Executing(std::sync::atomic::AtomicU64::new(0)));
+        m.set_state_reader(reader.clone()).unwrap();
+        let (stuck, later, other) = (tx(9, 0, PRICE), tx(9, 2, PRICE), tx(3, 0, PRICE));
+        for t in [&stuck, &later, &other] {
+            m.add_transaction(t.clone()).unwrap();
+        }
+        assert_eq!(m.remove_unrunnable(), 0, "all three can still run");
+        // Nonces 0 and 1 execute from transactions this pool never held.
+        reader.0.store(2, std::sync::atomic::Ordering::Relaxed);
+        let sender = Address::new([9; 32]);
+        let replacement = tx(9, 0, PRICE + 1).hash();
+        assert!(m.nonce_held_by_other(&sender, 0, &replacement));
+        assert_eq!(m.remove_unrunnable(), 1);
+        assert!(!m.contains(&stuck.clone().hash()));
+        assert!(!m.nonce_held_by_other(&sender, 0, &replacement));
+        assert!(m.contains(&later.clone().hash()) && m.contains(&other.clone().hash()));
+        assert_eq!(m.next_nonce(&sender, || 2), 3);
+        assert_eq!(m.select_transactions(10, u64::MAX).len(), 2);
     }
 
     /// A pool refused a sender's transfer for the sender's pending cap here,

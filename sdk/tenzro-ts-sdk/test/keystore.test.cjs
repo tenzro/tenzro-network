@@ -34,13 +34,13 @@ test("a change is sent as the network encodes it", () => {
   }
 });
 
-test("a change is approved by a passkey over that digest", async () => {
+test("a change is approved by an ML-DSA-65 key over that digest", async () => {
   const signed = [];
   const signer = {
-    p256PublicKey: () => new Uint8Array(64).fill(9),
-    signComposite: async (m) => {
+    mlDsaPublicKey: () => new Uint8Array(1952).fill(9),
+    signAccount: async (m) => {
       signed.push(m);
-      return [new Uint8Array(64).fill(1), null];
+      return { mlDsa: new Uint8Array(3309).fill(1), slhDsa: null };
     },
   };
   const client = new sdk.KeystoreClient(new sdk.RpcClient("http://node.invalid"));
@@ -55,9 +55,11 @@ test("a change is approved by a passkey over that digest", async () => {
   };
   const approved = await client.approve(update, signer);
   assert.equal(approved.approvals.length, 1);
-  assert.equal(approved.approvals[0].public_key, "09".repeat(64));
+  assert.equal(approved.approvals[0].public_key, "09".repeat(1952));
+  assert.deepEqual(Object.keys(approved.approvals[0].signature), ["ml_dsa"]);
+  assert.equal(approved.approvals[0].signature.ml_dsa.length, 2 * 3309);
   const digest = Buffer.from(vector.cases[2].digest, "hex");
-  const expected = await sdk.compositeMessageRepresentative(sdk.ACCOUNT_OWNER_SIGNATURE_CONTEXT, digest);
+  const expected = await sdk.messageRepresentative(sdk.ACCOUNT_OWNER_SIGNATURE_CONTEXT, digest);
   assert.deepEqual(Buffer.from(signed[0]), Buffer.from(expected));
 });
 
@@ -77,7 +79,7 @@ test("the recovery code helpers agree with the network's", async () => {
   assert.notEqual(fresh, sdk.generateRecoveryCode());
 });
 
-test("a registration's model and sync flags, and a key in the keystore's form", () => {
+test("a registration's model and sync flags", () => {
   const authData = new Uint8Array(37 + 16 + 2);
   authData[32] = 0x40 | 0x08 | 0x10;
   authData.set(new Uint8Array(16).fill(0xab), 37);
@@ -86,9 +88,6 @@ test("a registration's model and sync flags, and a key in the keystore's form", 
     backupEligible: true,
     backupState: true,
   });
-  const sec1 = new Uint8Array(65);
-  sec1[0] = 4;
-  sec1.fill(7, 1);
-  assert.equal(sdk.rawP256(sec1), "07".repeat(64));
-  assert.throws(() => sdk.rawP256(new Uint8Array(10)));
+  assert.equal(sdk.rawP256, undefined, "a P-256 key is not a keystore key");
+  assert.equal(sdk.passkeyChallenge, undefined, "a passkey assertion is not an approval");
 });

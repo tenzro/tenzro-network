@@ -58,11 +58,13 @@ def missing(metadata, read=lambda path: open(path, encoding="utf-8").read()):
 
 
 def workspaces(manifests, read=lambda path: open(path, encoding="utf-8").read()):
-    """The manifests among `manifests` that hold a [workspace] table, vendored crates aside."""
+    """The manifests among `manifests` that hold a [workspace] table, vendored crates and the fuzz
+    harness aside: fuzz/ is a standalone libFuzzer workspace whose targets decode messages and are
+    never part of a release build (check-keys.sh skips it for the same reason)."""
     return [
         m
         for m in manifests
-        if not m.startswith("vendor/") and re.search(r"^\[workspace\]", read(m), re.M)
+        if not m.startswith(("vendor/", "fuzz/")) and re.search(r"^\[workspace\]", read(m), re.M)
     ]
 
 

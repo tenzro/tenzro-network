@@ -281,18 +281,29 @@ fn retry_while_contended<T, E: std::fmt::Display>(
 }
 
 /// Opens the hardware key `label`, waiting out TPM contention.
-fn open_hybrid(
+fn open_account_signer(
     label: &str,
-) -> std::result::Result<tenzro_device_key::HardwareHybridSigner, String> {
+) -> std::result::Result<tenzro_device_key::HardwareAccountSigner, String> {
     retry_while_contended(
-        || tenzro_device_key::HardwareHybridSigner::open_or_create(label),
+        || tenzro_device_key::HardwareAccountSigner::open_or_create(label),
+        TPM_PAUSES,
+    )
+}
+
+/// [`open_account_signer`] for the signer of an identity root, which carries
+/// the SLH-DSA-SHAKE-192s leg beside the ML-DSA-65 key.
+fn open_root_signer(
+    label: &str,
+) -> std::result::Result<tenzro_device_key::HardwareAccountSigner, String> {
+    retry_while_contended(
+        || tenzro_device_key::HardwareAccountSigner::open_or_create_with_slh_dsa(label),
         TPM_PAUSES,
     )
 }
 
 /// The hardware signer for the client account under `namespace`.
-pub(crate) fn client_signer(namespace: &str) -> Result<tenzro_device_key::HardwareHybridSigner> {
-    open_hybrid(&format!("client/{namespace}"))
+pub(crate) fn client_signer(namespace: &str) -> Result<tenzro_device_key::HardwareAccountSigner> {
+    open_root_signer(&format!("client/{namespace}"))
         .map_err(|e| anyhow!("the client account's hardware key: {e}"))
 }
 
@@ -312,11 +323,11 @@ fn select_node_namespace(ns: &str) -> Result<()> {
 /// the node's `hardware_key_namespace`; `None` is the machine's default node.
 /// Selecting a namespace applies to every hardware key this process opens
 /// afterwards, as it does in the node.
-fn node_signer(namespace: Option<&str>) -> Result<tenzro_device_key::HardwareHybridSigner> {
+fn node_signer(namespace: Option<&str>) -> Result<tenzro_device_key::HardwareAccountSigner> {
     if let Some(ns) = namespace {
         select_node_namespace(ns)?;
     }
-    open_hybrid(tenzro_types::did_derivation::MACHINE_WALLET_KEY_LABEL)
+    open_account_signer(tenzro_types::did_derivation::MACHINE_WALLET_KEY_LABEL)
         .map_err(|e| anyhow!("the node account's hardware key: {e}"))
 }
 
@@ -325,17 +336,17 @@ fn node_signer(namespace: Option<&str>) -> Result<tenzro_device_key::HardwareHyb
 /// `None` is the machine's default node.
 pub fn machine_identity_signer(
     namespace: Option<&str>,
-) -> Result<tenzro_device_key::HardwareHybridSigner> {
+) -> Result<tenzro_device_key::HardwareAccountSigner> {
     if let Some(ns) = namespace {
         select_node_namespace(ns)?;
     }
-    open_hybrid(tenzro_types::did_derivation::MACHINE_KEY_LABEL)
+    open_root_signer(tenzro_types::did_derivation::MACHINE_KEY_LABEL)
         .map_err(|e| anyhow!("the machine's identity key: {e}"))
 }
 
 /// The node account of this machine (see [`node_signer`]).
 pub fn node_account(namespace: Option<&str>) -> Result<[u8; 32]> {
-    use tenzro_crypto::composite::HybridSigner;
+    use tenzro_crypto::account_signature::AccountSigner;
     Ok(node_signer(namespace)?.public_key().account_slot())
 }
 
@@ -344,7 +355,7 @@ pub fn node_account(namespace: Option<&str>) -> Result<[u8; 32]> {
 /// with the registration statement signed by that key. Returns the DID and
 /// the transaction payload; anyone may submit it.
 pub fn machine_identity_registration(
-    signer: &tenzro_device_key::HardwareHybridSigner,
+    signer: &tenzro_device_key::HardwareAccountSigner,
     wallet: [u8; 32],
 ) -> Result<(String, serde_json::Value)> {
     hardware_identity_registration(signer, wallet, "machine root", true)
@@ -360,7 +371,7 @@ pub fn client_identity_registration(
     namespace: &str,
     display_name: &str,
 ) -> Result<(String, [u8; 32], serde_json::Value)> {
-    use tenzro_crypto::composite::HybridSigner;
+    use tenzro_crypto::account_signature::AccountSigner;
     let signer = client_signer(namespace)?;
     let account = signer.public_key().account_slot();
     let (did, register) = hardware_identity_registration(&signer, account, display_name, false)?;
@@ -372,17 +383,16 @@ pub fn client_identity_registration(
 /// it records the machine's TPM attestation, which admits the TPM under this
 /// identity and no other.
 fn hardware_identity_registration(
-    signer: &tenzro_device_key::HardwareHybridSigner,
+    signer: &tenzro_device_key::HardwareAccountSigner,
     wallet: [u8; 32],
     display_name: &str,
     attest: bool,
 ) -> Result<(String, serde_json::Value)> {
-    use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+    use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
     let public = signer.public_key().clone();
-    let sec1 = [&[0x04u8][..], &public.p256].concat();
-    let did = tenzro_types::did_derivation::machine_did(&sec1);
+    let did = tenzro_types::did_derivation::machine_did(&public.ml_dsa);
     let metadata = if attest {
-        machine_attestation_metadata(signer, &did, &sec1)?
+        machine_attestation_metadata(signer, &did, &public.ml_dsa)?
     } else {
         std::collections::BTreeMap::new()
     };
@@ -390,18 +400,16 @@ fn hardware_identity_registration(
         did: did.clone(),
         identity_type: "machine".into(),
         display_name: display_name.into(),
-        controller_pubkey: sec1,
-        key_type: "P-256".into(),
+        controller_pubkey: public.ml_dsa.clone(),
+        key_type: "ML-DSA-65".into(),
         wallet_id: format!("0x{}", hex::encode(wallet)),
         wallet_address: tenzro_types::primitives::Address::new(wallet),
-        pq_verifying_key: public.pq.clone().unwrap_or_default(),
+        slh_dsa_verifying_key: public.slh_dsa.clone().ok_or_else(|| {
+            anyhow!("an identity root registers with its SLH-DSA key; this signer has none")
+        })?,
         metadata,
         proof: tenzro_types::identity::RegistrationProof::Hardware {
-            signature: tenzro_types::account_signature::CompositeSignature::classical(
-                tenzro_types::account_signature::ClassicalProof::Raw {
-                    signature: Vec::new(),
-                },
-            ),
+            signature: tenzro_types::account_signature::AccountSignature::default(),
         },
     };
     let statement = tenzro_types::identity::registration_statement(&payload);
@@ -419,7 +427,7 @@ fn hardware_identity_registration(
         key_type: payload.key_type,
         wallet_id: payload.wallet_id,
         wallet_address: payload.wallet_address,
-        pq_verifying_key: payload.pq_verifying_key,
+        slh_dsa_verifying_key: payload.slh_dsa_verifying_key,
         metadata: payload.metadata,
         proof: payload.proof,
     };
@@ -433,7 +441,7 @@ fn hardware_identity_registration(
 /// TPM).
 #[cfg(any(target_os = "linux", windows))]
 fn machine_attestation_metadata(
-    signer: &tenzro_device_key::HardwareHybridSigner,
+    signer: &tenzro_device_key::HardwareAccountSigner,
     did: &str,
     identity_key: &[u8],
 ) -> Result<std::collections::BTreeMap<String, String>> {
@@ -464,7 +472,7 @@ fn machine_attestation_metadata(
 /// knows no attestation request).
 #[cfg(any(target_os = "linux", windows))]
 fn machine_attestation(
-    signer: &tenzro_device_key::HardwareHybridSigner,
+    signer: &tenzro_device_key::HardwareAccountSigner,
     did: &str,
     identity_key: &[u8],
     nonce: [u8; 32],
@@ -497,7 +505,7 @@ fn machine_attestation(
 /// A Secure Enclave has no attestation for the machine root to record.
 #[cfg(not(any(target_os = "linux", windows)))]
 fn machine_attestation_metadata(
-    _signer: &tenzro_device_key::HardwareHybridSigner,
+    _signer: &tenzro_device_key::HardwareAccountSigner,
     _did: &str,
     _identity_key: &[u8],
 ) -> Result<std::collections::BTreeMap<String, String>> {
@@ -505,10 +513,9 @@ fn machine_attestation_metadata(
 }
 
 /// The machine root DID the identity key `signer` holds derives.
-pub fn machine_root_did(signer: &tenzro_device_key::HardwareHybridSigner) -> String {
-    use tenzro_crypto::composite::HybridSigner;
-    let sec1 = [&[0x04u8][..], &signer.public_key().p256].concat();
-    tenzro_types::did_derivation::machine_did(&sec1)
+pub fn machine_root_did(signer: &tenzro_device_key::HardwareAccountSigner) -> String {
+    use tenzro_crypto::account_signature::AccountSigner;
+    tenzro_types::did_derivation::machine_did(&signer.public_key().ml_dsa)
 }
 
 /// Whether a resolved identity record carries a TPM attestation.
@@ -527,21 +534,20 @@ pub fn carries_tpm_attestation(record: &serde_json::Value) -> bool {
 /// attach.
 #[cfg(any(target_os = "linux", windows))]
 pub fn machine_attestation_attachment(
-    signer: &tenzro_device_key::HardwareHybridSigner,
+    signer: &tenzro_device_key::HardwareAccountSigner,
     wallet: [u8; 32],
     account_nonce: u64,
 ) -> Result<serde_json::Value> {
-    use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+    use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
     if crate::key_holder::active() {
         return Err(anyhow!(
             "this machine signs through a key holder, so it has no TPM of its own to attest; \
              a TPM attestation is attached from the machine that owns the TPM"
         ));
     }
-    let sec1 = [&[0x04u8][..], &signer.public_key().p256].concat();
-    let did = tenzro_types::did_derivation::machine_did(&sec1);
+    let did = tenzro_types::did_derivation::machine_did(&signer.public_key().ml_dsa);
     let nonce = tenzro_types::identity::attach_attestation_nonce(&did, &wallet, account_nonce);
-    let att = machine_attestation(signer, &did, &sec1, nonce)?.ok_or_else(|| {
+    let att = machine_attestation(signer, &did, &signer.public_key().ml_dsa, nonce)?.ok_or_else(|| {
         anyhow!(
             "the key holder's TPM does not attest for this machine's keys (its provider file \
              names another client in `attests_for`, or none), so there is no attestation to attach"
@@ -565,7 +571,7 @@ pub fn machine_attestation_attachment(
 /// A Secure Enclave has no TPM attestation to attach.
 #[cfg(not(any(target_os = "linux", windows)))]
 pub fn machine_attestation_attachment(
-    _signer: &tenzro_device_key::HardwareHybridSigner,
+    _signer: &tenzro_device_key::HardwareAccountSigner,
     _wallet: [u8; 32],
     _account_nonce: u64,
 ) -> Result<serde_json::Value> {
@@ -619,7 +625,7 @@ pub fn machine_root_approval(
     target: &[u8],
     account: &[u8],
 ) -> Result<tenzro_types::agent_terms::AgentTermsApproval> {
-    use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+    use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
     use tenzro_types::agent_terms::custody_challenge_digest;
     let signer = machine_identity_signer(namespace)?;
     let nonce: [u8; 16] = rand::random();
@@ -630,7 +636,7 @@ pub fn machine_root_approval(
     Ok(tenzro_types::agent_terms::AgentTermsApproval {
         account: account.to_vec(),
         nonce,
-        root_public_key: signer.public_key().p256.clone(),
+        root_public_key: signer.public_key().ml_dsa.clone(),
         signature,
     })
 }
@@ -639,8 +645,8 @@ pub fn machine_root_approval(
 /// key.
 pub fn client_account(
     namespace: &str,
-) -> Result<(String, tenzro_crypto::composite::CompositePublicKey)> {
-    use tenzro_crypto::composite::HybridSigner;
+) -> Result<(String, tenzro_crypto::account_signature::AccountPublicKey)> {
+    use tenzro_crypto::account_signature::AccountSigner;
     let public = client_signer(namespace)?.public_key().clone();
     Ok((format!("0x{}", hex::encode(public.account_slot())), public))
 }
@@ -654,7 +660,7 @@ pub fn sign_owner_request(
     method: &str,
     canonical: &[u8],
 ) -> Result<serde_json::Map<String, serde_json::Value>> {
-    use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+    use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
 
     let signer = client_signer(namespace)?;
     let timestamp_ms = chrono::Utc::now().timestamp_millis();
@@ -669,33 +675,34 @@ pub fn sign_owner_request(
     let public = signer.public_key();
     let mut fields = serde_json::Map::new();
     fields.insert("timestamp_ms".into(), timestamp_ms.into());
-    fields.insert("public_key".into(), hex::encode(&public.p256).into());
+    fields.insert("public_key".into(), hex::encode(&public.ml_dsa).into());
     fields.insert("signature".into(), serde_json::to_value(&sig)?);
     Ok(fields)
 }
 
-/// A composite signature by the client account under `namespace` over
-/// `message` in `context`, with the P-256 public key (`x || y`, hex) that
-/// verifies it.
-pub fn sign_composite(
+/// The account signature of the client account under `namespace` over
+/// `message` in `context`, with the ML-DSA-65 public key (hex) that verifies
+/// it.
+pub fn sign_as_client(
     namespace: &str,
-    context: tenzro_crypto::composite::SignatureContext,
+    context: tenzro_crypto::account_signature::SignatureContext,
     message: &[u8],
 ) -> Result<(String, serde_json::Value)> {
-    use tenzro_crypto::composite::HybridSigner;
+    use tenzro_crypto::account_signature::AccountSigner;
     let signer = client_signer(namespace)?;
     let sig = signer
         .sign(context, message)
         .map_err(|e| anyhow!("signing: {e}"))?;
     Ok((
-        hex::encode(&signer.public_key().p256),
+        hex::encode(&signer.public_key().ml_dsa),
         serde_json::to_value(&sig)?,
     ))
 }
 
 /// A plain ECDSA P-256 signature (`r || s` over SHA-256 of `message`) by the
-/// client account's hardware key under `namespace`, with its uncompressed
-/// SEC1 public key and the hardware it lives in.
+/// hardware key under `namespace`, with its uncompressed SEC1 public key and
+/// the hardware it lives in. Hardware evidence and external formats only: it
+/// authorises nothing on Tenzro.
 pub fn sign_p256(
     namespace: &str,
     message: &[u8],
@@ -712,12 +719,12 @@ pub fn sign_p256(
 /// A DID envelope, as its hex header value, signed by `signer` (the key `did`
 /// resolves to) authorizing `method` over `canonical`.
 pub fn did_envelope_by(
-    signer: &impl tenzro_crypto::composite::HybridSigner,
+    signer: &impl tenzro_crypto::account_signature::AccountSigner,
     did: &str,
     method: &str,
     canonical: &[u8],
 ) -> Result<String> {
-    use tenzro_crypto::composite::SignatureContext;
+    use tenzro_crypto::account_signature::SignatureContext;
     use tenzro_identity::envelope::{TenzroDidEnvelope, canonical_preimage, params_hash};
     let mut env = TenzroDidEnvelope {
         did: did.to_string(),
@@ -745,7 +752,7 @@ pub fn sign_voucher(
     cumulative_amount: u128,
     binding: [u8; 32],
 ) -> Result<tenzro_types::payment_authorization::EscrowVoucher> {
-    use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+    use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
     use tenzro_types::payment_authorization::{EscrowVoucher, escrow_voucher_preimage};
 
     let signer = client_signer(namespace)?;
@@ -761,7 +768,7 @@ pub fn sign_voucher(
         agent: None,
         escrow_id,
         cumulative_amount,
-        public_key: public.p256.clone(),
+        public_key: public.ml_dsa.clone(),
         signature: sig,
         attribution: None,
     })
@@ -778,7 +785,7 @@ pub fn sign_payment(
     max_amount: u128,
     binding: &tenzro_types::payment_authorization::PaymentBinding,
 ) -> Result<serde_json::Value> {
-    use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+    use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
     use tenzro_types::payment_authorization::{
         PaymentAuthorization, payment_authorization_preimage,
     };
@@ -797,7 +804,7 @@ pub fn sign_payment(
     let authorization = PaymentAuthorization {
         resellers: Vec::new(),
         binding: *binding,
-        public_key: public.p256.clone(),
+        public_key: public.ml_dsa.clone(),
         signature: sig,
         max_amount,
         asset: "TNZO".to_string(),
@@ -860,7 +867,7 @@ pub async fn send_as_node(
     tx_type: serde_json::Value,
     gas_limit: u64,
 ) -> Result<(serde_json::Value, String)> {
-    use tenzro_crypto::composite::HybridSigner;
+    use tenzro_crypto::account_signature::AccountSigner;
     let signer = node_signer(namespace)?;
     let from = format!("0x{}", hex::encode(signer.public_key().account_slot()));
     Ok((
@@ -882,7 +889,7 @@ pub async fn send_as_node_once(
     tx_type: serde_json::Value,
     gas_limit: u64,
 ) -> Result<(serde_json::Value, String)> {
-    use tenzro_crypto::composite::HybridSigner;
+    use tenzro_crypto::account_signature::AccountSigner;
     let signer = node_signer(namespace)?;
     let from = format!("0x{}", hex::encode(signer.public_key().account_slot()));
     let (answer, _) = submit_signed(rpc, &signer, SEND_RAW, to, tx_type, gas_limit).await?;
@@ -945,35 +952,35 @@ pub async fn send_deployment(
     .0)
 }
 
-/// What a node answers when an account that has not enrolled an ML-DSA-65
-/// key sends a transaction carrying that leg.
-const NOT_ENROLLED: &str = "no ML-DSA-65 key enrolled";
-
-/// Enroll the hardware's ML-DSA-65 key as the post-quantum key of the account
-/// `signer` names, with one `AccountKeys` transaction signed with both legs.
-/// Returns the node's answer.
-pub async fn enroll_pq_key(
+/// Enrol the SLH-DSA key of `signer` as the optional second key of the
+/// account it names, with one `AccountKeys` transaction. A signer that holds
+/// no SLH-DSA key has none to enrol and is told so. Returns the node's
+/// answer.
+pub async fn enroll_slh_dsa_key(
     rpc: &crate::rpc::RpcClient,
-    signer: &tenzro_device_key::HardwareHybridSigner,
+    signer: &tenzro_device_key::HardwareAccountSigner,
 ) -> Result<serde_json::Value> {
-    use tenzro_crypto::composite::{HybridSigner, SignatureContext};
-    use tenzro_types::account_signature::{AccountKeysOp, pq_enrollment_message};
+    use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
+    use tenzro_types::account_signature::{AccountKeysOp, slh_dsa_enrollment_message};
 
     let public = signer.public_key().clone();
-    let key = public.pq.clone().ok_or_else(|| {
-        anyhow!("this machine's hardware holds no ML-DSA-65 key to enroll for the account")
+    let key = public.slh_dsa.clone().ok_or_else(|| {
+        anyhow!(
+            "this machine's hardware signer derives no SLH-DSA-SHAKE-192s key, so the account \
+             has no SLH-DSA key to enrol; it signs with its ML-DSA-65 key alone"
+        )
     })?;
     let possession = signer
         .sign(
-            SignatureContext::PqKeyEnrollment,
-            &pq_enrollment_message(&public.account_slot(), &key),
+            SignatureContext::SlhDsaKeyEnrollment,
+            &slh_dsa_enrollment_message(&public.account_slot(), &key),
         )
         .map_err(|e| anyhow!("signing the proof of possession: {e}"))?
-        .pq
-        .ok_or_else(|| anyhow!("the hardware did not sign with its ML-DSA-65 key"))?;
+        .slh_dsa
+        .ok_or_else(|| anyhow!("the signer did not sign with its SLH-DSA key"))?;
     let op = serde_json::to_value(tenzro_types::transaction::TransactionType::AccountKeys {
-        op: AccountKeysOp::EnrollPqKey {
-            ml_dsa_public_key: key,
+        op: AccountKeysOp::EnrollSlhDsaKey {
+            slh_dsa_public_key: key,
             possession,
         },
     })?;
@@ -989,12 +996,12 @@ pub async fn enroll_pq_key(
     .map(|(answer, _)| answer)
 }
 
-/// Enroll the client account under `namespace` (see [`enroll_pq_key`]).
-pub async fn enroll_client_pq_key(
+/// Enroll the client account under `namespace` (see [`enroll_slh_dsa_key`]).
+pub async fn enroll_client_slh_dsa_key(
     rpc: &crate::rpc::RpcClient,
     namespace: &str,
 ) -> Result<serde_json::Value> {
-    enroll_pq_key(rpc, &client_signer(namespace)?).await
+    enroll_slh_dsa_key(rpc, &client_signer(namespace)?).await
 }
 
 /// How long the CLI waits for a transaction it submitted to be executed.
@@ -1091,50 +1098,24 @@ pub async fn confirm_executed(
     Ok(())
 }
 
-/// Waits for the key enrolment a node answered with `answer` to be executed,
-/// so the transaction that follows it is checked against the enrolled key.
-async fn await_enrollment(rpc: &crate::rpc::RpcClient, answer: &serde_json::Value) -> Result<()> {
-    let hash = submitted_hash(answer).ok_or_else(|| {
-        anyhow!("the node answered the key enrolment without a transaction hash: {answer}")
-    })?;
-    match await_receipt(rpc, &hash, RECEIPT_WAIT).await {
-        Ok(Some(_)) => Ok(()),
-        Ok(None) => Err(anyhow!(
-            "the key enrolment {hash} was in no block after {} seconds; send again once it is",
-            RECEIPT_WAIT.as_secs()
-        )),
-        Err(e) => Err(anyhow!("enrolling the account's ML-DSA-65 key: {e}")),
-    }
-}
 
-/// Sign and submit; an account that has not enrolled its ML-DSA-65 key is
-/// enrolled first and the transaction sent again once the enrolment has been
-/// executed, so a new account is never left unable to send.
+/// Sign and submit.
 async fn send_signed(
     rpc: &crate::rpc::RpcClient,
-    signer: &tenzro_device_key::HardwareHybridSigner,
+    signer: &tenzro_device_key::HardwareAccountSigner,
     method: &str,
     to: [u8; 32],
     tx_type: serde_json::Value,
     gas_limit: u64,
 ) -> Result<(serde_json::Value, u64)> {
-    let first = submit_fresh(rpc, signer, method, to, &tx_type, gas_limit).await;
-    match first {
-        Err(e) if e.to_string().contains(NOT_ENROLLED) && tx_type.get("AccountKeys").is_none() => {
-            eprintln!("  enrolling the account's ML-DSA-65 key first");
-            let enrolled = enroll_pq_key(rpc, signer).await?;
-            await_enrollment(rpc, &enrolled).await?;
-            submit_fresh(rpc, signer, method, to, &tx_type, gas_limit).await
-        }
-        other => other,
-    }
+    submit_fresh(rpc, signer, method, to, &tx_type, gas_limit).await
 }
 
 /// [`submit_signed`], sent again with a freshly read nonce when the node
 /// refuses the nonce it was signed with.
 async fn submit_fresh(
     rpc: &crate::rpc::RpcClient,
-    signer: &tenzro_device_key::HardwareHybridSigner,
+    signer: &tenzro_device_key::HardwareAccountSigner,
     method: &str,
     to: [u8; 32],
     tx_type: &serde_json::Value,
@@ -1177,15 +1158,35 @@ where
     }
 }
 
+/// Whether the chain `rpc` serves has an SLH-DSA key enrolled for the
+/// ML-DSA-65 key `ml_dsa`. Asked of the node's signature check, which
+/// answers for the key whatever the signature; the empty one sent here signs
+/// nothing. A node that does not answer is taken to have the key: the leg is
+/// then sent as the signer made it.
+async fn slh_dsa_enrolled(rpc: &crate::rpc::RpcClient, ml_dsa: &[u8]) -> bool {
+    rpc.call::<serde_json::Value>(
+        "tenzro_verifySignature",
+        serde_json::json!({
+            "public_key": hex::encode(ml_dsa),
+            "message_hex": "00",
+            "signature": { "ml_dsa": "" },
+        }),
+    )
+    .await
+    .ok()
+    .and_then(|answer| answer.get("slh_dsa_enrolled").and_then(|v| v.as_bool()))
+    .unwrap_or(true)
+}
+
 async fn submit_signed(
     rpc: &crate::rpc::RpcClient,
-    signer: &tenzro_device_key::HardwareHybridSigner,
+    signer: &tenzro_device_key::HardwareAccountSigner,
     method: &str,
     to: [u8; 32],
     tx_type: serde_json::Value,
     gas_limit: u64,
 ) -> Result<(serde_json::Value, u64)> {
-    use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+    use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
     use tenzro_types::primitives::{Address, ChainId, Nonce};
     use tenzro_types::transaction::{Transaction, TransactionType};
 
@@ -1217,6 +1218,15 @@ async fn submit_signed(
     let sig = signer
         .sign(SignatureContext::Transaction, tx.hash().as_bytes())
         .map_err(|e| anyhow!("signing the transaction: {e}"))?;
+    // The SLH-DSA leg goes out only where the chain has a key to check it
+    // against: a fresh account's first transactions, the registration that
+    // enrols its key among them, carry the ML-DSA-65 signature alone.
+    let sig = if sig.slh_dsa.is_some() {
+        let enrolled = slh_dsa_enrolled(rpc, &public.ml_dsa).await;
+        tenzro_types::account_signature::transaction_signature(sig, &tx.tx_type, enrolled)
+    } else {
+        sig
+    };
     rpc.call(
         method,
         serde_json::json!({
@@ -1229,7 +1239,7 @@ async fn submit_signed(
             "timestamp": tx.timestamp.as_millis(),
             "valid_until": tx.valid_until.as_millis(),
             "tx_type": tx_type,
-            "public_key": hex::encode(&public.p256),
+            "public_key": hex::encode(&public.ml_dsa),
             "signature": sig,
         }),
     )

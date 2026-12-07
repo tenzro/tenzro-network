@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tenzro_types::keystore::{KeystoreAnchor, KeystoreRecord};
 
 use crate::node::TenzroNode;
-use crate::passkey_rpc::{decode_hex, parse_params};
+use crate::custody_rpc::{decode_hex, parse_params};
 use crate::rpc::JsonRpcError;
 
 fn invalid(message: impl Into<String>) -> JsonRpcError {
@@ -46,7 +46,7 @@ async fn chain_time_ms(node: &Arc<TenzroNode>) -> Result<u64, JsonRpcError> {
 }
 
 fn chain_state(node: &Arc<TenzroNode>) -> Result<tenzro_vm::StateAdapter, JsonRpcError> {
-    node.webauthn_validator()
+    node.keystore_validator()
         .map(|v| v.state())
         .ok_or_else(|| JsonRpcError {
             code: -32603,
@@ -110,16 +110,15 @@ pub(crate) async fn handle_get_keystore(
 
 #[derive(Debug, Deserialize)]
 struct AccountSigningKeyRequest {
-    /// The P-256 public key (`x || y`), hex.
+    /// The ML-DSA-65 public key, hex.
     public_key: String,
     /// The account the key would sign for, hex.
     account: String,
 }
 
 /// `tenzro_getAccountSigningKey`: the public keys `public_key` signs with
-/// for `account` now, as a signature by it is judged in a block: the P-256
-/// key, the ML-DSA-65 key enrolled for it, and the relying party a passkey
-/// assertion by it must be for when the account's keystore links it. An
+/// for `account` now, as a signature by it is judged in a block: the
+/// ML-DSA-65 key and the SLH-DSA key enrolled for it, when it has one. An
 /// error says why the key does not act for the account.
 pub(crate) async fn handle_get_account_signing_key(
     node: &Arc<TenzroNode>,
@@ -129,7 +128,7 @@ pub(crate) async fn handle_get_account_signing_key(
     let public_key = decode_hex(&req.public_key)?;
     let account = decode_hex(&req.account)?;
     let state = chain_state(node)?;
-    let (key, rp_id) = tenzro_vm::keystore::account_signing_key(
+    let key = tenzro_vm::keystore::account_signing_key(
         &state,
         &public_key,
         &account,
@@ -141,9 +140,8 @@ pub(crate) async fn handle_get_account_signing_key(
         data: None,
     })?;
     Ok(json!({
-        "p256": hex::encode(&key.p256),
-        "ml_dsa": key.pq.as_ref().map(hex::encode),
-        "rp_id": rp_id,
+        "ml_dsa": hex::encode(&key.ml_dsa),
+        "slh_dsa": key.slh_dsa.as_ref().map(hex::encode),
     }))
 }
 

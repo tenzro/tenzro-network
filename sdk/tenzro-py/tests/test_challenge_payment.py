@@ -1,9 +1,9 @@
 """Paying a node-issued challenge against the shared vector under sdk/fixtures/payments."""
 
 import pytest
-from conftest import fixture
+from conftest import FakeAccountSigner, fixture
 
-from tenzro.wallet import composite_message_representative
+from tenzro.wallet import message_representative
 from tenzro.payments import (
     PAYMENT_AUTHORIZATION_CONTEXT,
     challenge_authorization_message,
@@ -15,19 +15,9 @@ CHALLENGE = VECTOR["challenge"]
 PUBLIC_KEY = bytes.fromhex(VECTOR["public_key"])
 
 
-class RecordingSigner:
+class RecordingSigner(FakeAccountSigner):
     def __init__(self):
-        self.signed = []
-
-    def p256_public_key(self):
-        return PUBLIC_KEY
-
-    def ml_dsa_public_key(self):
-        return None
-
-    def sign_composite(self, m_prime):
-        self.signed.append(m_prime)
-        return bytes([1]) * 64, None
+        super().__init__(PUBLIC_KEY)
 
 
 class RecordingRpc:
@@ -55,14 +45,14 @@ def test_a_challenge_without_a_chain_id_is_refused():
 def test_the_credential_signs_that_message_and_names_the_keys_account():
     signer = RecordingSigner()
     credential = sign_challenge_credential(CHALLENGE, signer, "did:tenzro:human:p", int(VECTOR["max_amount"]))
-    expected = composite_message_representative(PAYMENT_AUTHORIZATION_CONTEXT, bytes.fromhex(VECTOR["message"]))
+    expected = message_representative(PAYMENT_AUTHORIZATION_CONTEXT, bytes.fromhex(VECTOR["message"]))
     assert signer.signed[0] == expected
     assert credential["challenge_id"] == CHALLENGE["challenge_id"]
     assert credential["protocol"] == "mpp"
     assert credential["payer_address"] == VECTOR["payer_address"]
     assert credential["amount"] == CHALLENGE["amount"]
     assert credential["extra"] == {"public_key": VECTOR["public_key"], "upto_max": VECTOR["max_amount"]}
-    assert "pq" not in credential["signature"]
+    assert credential["signature"] == {"ml_dsa": "01" * 3309}
 
 
 def test_a_ceiling_below_the_charge_is_refused_and_an_exact_credential_has_none():

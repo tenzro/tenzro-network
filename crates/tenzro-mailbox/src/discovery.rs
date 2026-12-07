@@ -12,28 +12,24 @@ use std::net::IpAddr;
 use reqwest::Url;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tenzro_crypto::CompositePublicKey;
+use tenzro_crypto::AccountPublicKey;
 
 /// The service type a DID document gives its mailboxes.
 pub const MAILBOX_SERVICE_TYPE: &str = "TenzroMailbox";
 
-const KEY_DOMAIN: &[u8] = b"tenzro/mailbox/operator-key";
+const KEY_DOMAIN: &[u8] = b"tenzro/mailbox/v2/operator-key";
 const KEY_FRAGMENT: &str = "#key=";
 
 /// The digest a DID document pins an operator key by.
-pub fn operator_key_digest(key: &CompositePublicKey) -> [u8; 32] {
+pub fn operator_key_digest(key: &AccountPublicKey) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(KEY_DOMAIN);
-    h.update((key.p256.len() as u32).to_be_bytes());
-    h.update(&key.p256);
-    let pq = key.pq.as_deref().unwrap_or_default();
-    h.update((pq.len() as u32).to_be_bytes());
-    h.update(pq);
+    h.update(&key.ml_dsa);
     h.finalize().into()
 }
 
 /// The service endpoint a recipient publishes for the mailbox at `base`.
-pub fn mailbox_endpoint(base: &str, operator: &CompositePublicKey) -> String {
+pub fn mailbox_endpoint(base: &str, operator: &AccountPublicKey) -> String {
     format!(
         "{}{KEY_FRAGMENT}{}",
         base.trim_end_matches('/'),

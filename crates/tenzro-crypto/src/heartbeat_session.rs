@@ -1,8 +1,8 @@
 //! Session keys for provider heartbeats.
 //!
-//! A heartbeat is signed every few seconds, and a hardware signature costs
-//! the chip about a second. A serving node therefore makes one Ed25519 key
-//! from the OS random source at start, keeps it only in this process's memory
+//! A heartbeat is signed every few seconds, and a signature by the machine
+//! identity costs its hardware about a second. A serving node therefore makes
+//! one ML-DSA-65 key from the OS random source at start, keeps it only in this process's memory
 //! (wiped when dropped), and has its machine identity certify it once: the
 //! certificate is a batch-signed record under [`CERTIFICATE_DOMAIN`] naming
 //! the identity key, the session key, a boot nonce, the time it was issued
@@ -25,24 +25,23 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 
-use ed25519_dalek::{Signature as DalekSignature, Signer as _, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
 
 use crate::batch::{BatchProof, BatchedSignature, RecordSignature, RecordSigner, RootSignature};
-use crate::composite::{ClassicalProof, CompositePublicKey, CompositeSignature};
+use crate::account_signature::{AccountPublicKey, AccountSignature};
 use crate::error::{CryptoError, Result};
+use crate::pq::{ML_DSA_65_SIG_LEN, ML_DSA_65_VK_LEN, MlDsaSigningKey, ml_dsa_verify};
 use crate::rng::fill_random_bytes;
 use crate::session::now_ms;
 
 /// Domain of the certificate a machine identity signs over a session key.
-pub const CERTIFICATE_DOMAIN: &[u8] = b"tenzro/heartbeat-session/certificate/v1";
+pub const CERTIFICATE_DOMAIN: &[u8] = b"tenzro/heartbeat-session/certificate/v2";
 
-/// Domain of a session key's signature over a heartbeat.
-pub const SIGNATURE_DOMAIN: &[u8] = b"tenzro/heartbeat-session/signature/v1";
+/// FIPS 204 context of a session key's signature over a heartbeat.
+pub const SIGNATURE_DOMAIN: &[u8] = b"tenzro/heartbeat-session/signature/v2";
 
 /// The tag a session form leads with inside the signature field.
-const FORM_TAG: &[u8] = b"tenzro/heartbeat-session/form/v1\0";
+const FORM_TAG: &[u8] = b"tenzro/heartbeat-session/form/v2\0";
 
 /// What a verifier holds a session certificate to. The node reads both
 /// values from the governed parameters `heartbeat.session_max_lifetime_ms`
@@ -69,33 +68,25 @@ fn put(m: &mut Vec<u8>, bytes: &[u8]) {
 
 /// What a machine identity signs to certify `session_key`.
 fn certificate_message(
-    identity: &CompositePublicKey,
-    session_key: &[u8; 32],
+    identity: &AccountPublicKey,
+    session_key: &[u8],
     boot_nonce: &[u8; 16],
     issued_at_ms: u64,
     not_after_ms: u64,
 ) -> Vec<u8> {
     let mut m = CERTIFICATE_DOMAIN.to_vec();
-    put(&mut m, &identity.p256);
-    match &identity.pq {
-        Some(pq) => {
+    put(&mut m, &identity.ml_dsa);
+    match &identity.slh_dsa {
+        Some(slh_dsa) => {
             m.push(1);
-            put(&mut m, pq);
+            put(&mut m, slh_dsa);
         }
         None => m.push(0),
     }
-    m.extend_from_slice(session_key);
+    put(&mut m, session_key);
     m.extend_from_slice(boot_nonce);
     m.extend_from_slice(&issued_at_ms.to_le_bytes());
     m.extend_from_slice(&not_after_ms.to_le_bytes());
-    m
-}
-
-/// What a session key signs: the heartbeat's own signing preimage under
-/// [`SIGNATURE_DOMAIN`].
-fn signed_message(message: &[u8]) -> Vec<u8> {
-    let mut m = SIGNATURE_DOMAIN.to_vec();
-    m.extend_from_slice(message);
     m
 }
 
@@ -103,7 +94,8 @@ fn signed_message(message: &[u8]) -> Vec<u8> {
 /// it until `not_after_ms`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionCertificate {
-    pub session_key: [u8; 32],
+    /// The ML-DSA-65 session key.
+    pub session_key: Vec<u8>,
     /// Random per boot, so two boots never share a certificate.
     pub boot_nonce: [u8; 16],
     pub issued_at_ms: u64,
@@ -121,7 +113,7 @@ pub fn cache_hits() -> u64 {
 }
 
 impl SessionCertificate {
-    fn message(&self, identity: &CompositePublicKey) -> Vec<u8> {
+    fn message(&self, identity: &AccountPublicKey) -> Vec<u8> {
         certificate_message(
             identity,
             &self.session_key,
@@ -136,7 +128,7 @@ impl SessionCertificate {
     /// once per certificate; the validity window on every call.
     pub fn verify(
         &self,
-        identity: &CompositePublicKey,
+        identity: &AccountPublicKey,
         at_ms: u64,
         limits: &SessionLimits,
     ) -> Result<()> {
@@ -161,7 +153,7 @@ impl SessionCertificate {
         let entry: [u8; 32] = Sha256::new()
             .chain_update((message.len() as u64).to_le_bytes())
             .chain_update(&message)
-            .chain_update(encode_record_signature(&self.signature)?)
+            .chain_update(encode_record_signature(&self.signature))
             .finalize()
             .into();
         if VERIFIED
@@ -188,7 +180,8 @@ impl SessionCertificate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionForm {
     pub certificate: SessionCertificate,
-    pub signature: [u8; 64],
+    /// The session key's ML-DSA-65 signature over the heartbeat.
+    pub signature: Vec<u8>,
 }
 
 impl SessionForm {
@@ -196,25 +189,30 @@ impl SessionForm {
     /// certificate was valid at `at_ms`, and that the key signed `message`.
     pub fn verify(
         &self,
-        identity: &CompositePublicKey,
+        identity: &AccountPublicKey,
         message: &[u8],
         at_ms: u64,
         limits: &SessionLimits,
     ) -> Result<()> {
         self.certificate.verify(identity, at_ms, limits)?;
-        let key = VerifyingKey::from_bytes(&self.certificate.session_key)
-            .map_err(|e| bad(format!("session key: {e}")))?;
-        key.verify_strict(
-            &signed_message(message),
-            &DalekSignature::from_bytes(&self.signature),
+        if self.certificate.session_key.len() != ML_DSA_65_VK_LEN
+            || self.signature.len() != ML_DSA_65_SIG_LEN
+        {
+            return Err(bad("a heartbeat session key and its signature are ML-DSA-65"));
+        }
+        ml_dsa_verify(
+            &self.certificate.session_key,
+            SIGNATURE_DOMAIN,
+            message,
+            &self.signature,
         )
         .map_err(|_| bad("the session key did not sign this heartbeat"))
     }
 
     /// The form as the signature field of a heartbeat. Its tag leads the
-    /// ML-DSA bytes of the root signature, which a batch signature's never
-    /// do (an ML-DSA-65 signature is 3309 bytes of no fixed lead), so the
-    /// two forms cannot be taken for one another.
+    /// ML-DSA bytes of the root signature, and the whole is longer than the
+    /// 3309 bytes of an ML-DSA-65 signature, which a batch signature's
+    /// always are, so the two forms cannot be taken for one another.
     pub fn to_record_signature(&self) -> Result<RecordSignature> {
         let mut body = FORM_TAG.to_vec();
         let c = &self.certificate;
@@ -222,7 +220,7 @@ impl SessionForm {
         body.extend_from_slice(&c.boot_nonce);
         body.extend_from_slice(&c.issued_at_ms.to_le_bytes());
         body.extend_from_slice(&c.not_after_ms.to_le_bytes());
-        put(&mut body, &encode_record_signature(&c.signature)?);
+        put(&mut body, &encode_record_signature(&c.signature));
         body.extend_from_slice(&self.signature);
         Ok(RecordSignature::batched(BatchedSignature {
             proof: BatchProof {
@@ -234,12 +232,7 @@ impl SessionForm {
                 signed_at_ms: c.issued_at_ms,
                 count: 0,
                 root: [0u8; 32],
-                signature: CompositeSignature {
-                    classical: ClassicalProof::Raw {
-                        signature: Vec::new(),
-                    },
-                    pq: Some(body),
-                },
+                signature: AccountSignature::new(body),
             },
         }))
     }
@@ -247,8 +240,12 @@ impl SessionForm {
     /// `None` when `signature` is not a session form (a batch signature);
     /// otherwise the form it carries, or why it does not parse.
     pub fn from_record_signature(signature: &RecordSignature) -> Option<Result<Self>> {
-        let body = signature.batched.root.signature.pq.as_deref()?;
-        let rest = body.strip_prefix(FORM_TAG)?;
+        let rest = signature
+            .batched
+            .root
+            .signature
+            .ml_dsa
+            .strip_prefix(FORM_TAG)?;
         Some(parse_form(rest))
     }
 }
@@ -272,13 +269,13 @@ fn parse_form(rest: &[u8]) -> Result<SessionForm> {
         }
     }
     let mut r = Reader(rest);
-    let session_key = r.array::<32>()?;
+    let session_key = r.take(ML_DSA_65_VK_LEN)?.to_vec();
     let boot_nonce = r.array::<16>()?;
     let issued_at_ms = r.u64()?;
     let not_after_ms = r.u64()?;
     let len = u32::from_le_bytes(r.array::<4>()?) as usize;
     let signature = decode_record_signature(r.take(len)?)?;
-    let session_signature = r.array::<64>()?;
+    let session_signature = r.take(ML_DSA_65_SIG_LEN)?.to_vec();
     if !r.0.is_empty() {
         return Err(bad("a heartbeat session form has trailing bytes"));
     }
@@ -295,15 +292,9 @@ fn parse_form(rest: &[u8]) -> Result<SessionForm> {
 }
 
 /// A batch signature as bytes: the proof, the root signature's fields and
-/// both legs, each variable part length-prefixed. A machine identity's
-/// signature has a raw P-256 leg; any other form is refused.
-fn encode_record_signature(s: &RecordSignature) -> Result<Vec<u8>> {
+/// its legs, each variable part length-prefixed.
+fn encode_record_signature(s: &RecordSignature) -> Vec<u8> {
     let b = &s.batched;
-    let ClassicalProof::Raw { signature } = &b.root.signature.classical else {
-        return Err(bad(
-            "a machine identity signs with a raw P-256 signature, not a passkey assertion",
-        ));
-    };
     let mut m = Vec::new();
     m.extend_from_slice(&b.proof.index.to_le_bytes());
     m.extend_from_slice(&b.proof.count.to_le_bytes());
@@ -314,15 +305,15 @@ fn encode_record_signature(s: &RecordSignature) -> Result<Vec<u8>> {
     m.extend_from_slice(&b.root.signed_at_ms.to_le_bytes());
     m.extend_from_slice(&b.root.count.to_le_bytes());
     m.extend_from_slice(&b.root.root);
-    put(&mut m, signature);
-    match &b.root.signature.pq {
-        Some(pq) => {
+    put(&mut m, &b.root.signature.ml_dsa);
+    match &b.root.signature.slh_dsa {
+        Some(slh_dsa) => {
             m.push(1);
-            put(&mut m, pq);
+            put(&mut m, slh_dsa);
         }
         None => m.push(0),
     }
-    Ok(m)
+    m
 }
 
 fn decode_record_signature(bytes: &[u8]) -> Result<RecordSignature> {
@@ -362,11 +353,11 @@ fn decode_record_signature(bytes: &[u8]) -> Result<RecordSignature> {
     let signed_at_ms = r.u64()?;
     let root_count = r.u32()?;
     let root: [u8; 32] = r.take(32)?.try_into().expect("32");
-    let classical = r.bytes()?;
-    let pq = match r.take(1)?[0] {
+    let ml_dsa = r.bytes()?;
+    let slh_dsa = match r.take(1)?[0] {
         0 => None,
         1 => Some(r.bytes()?),
-        _ => return Err(bad("a certificate signature's ML-DSA flag is not 0 or 1")),
+        _ => return Err(bad("a certificate signature's SLH-DSA flag is not 0 or 1")),
     };
     if !r.0.is_empty() {
         return Err(bad("a certificate signature has trailing bytes"));
@@ -377,19 +368,14 @@ fn decode_record_signature(bytes: &[u8]) -> Result<RecordSignature> {
             signed_at_ms,
             count: root_count,
             root,
-            signature: CompositeSignature {
-                classical: ClassicalProof::Raw {
-                    signature: classical,
-                },
-                pq,
-            },
+            signature: AccountSignature { ml_dsa, slh_dsa },
         },
     }))
 }
 
 /// One certified session key. The key is wiped when the value is dropped.
 struct Live {
-    key: SigningKey,
+    key: MlDsaSigningKey,
     certificate: SessionCertificate,
     renew_at_ms: u64,
 }
@@ -405,7 +391,7 @@ pub struct HeartbeatSessionSigner {
 
 impl HeartbeatSessionSigner {
     /// Makes the first session key and has the identity certify it: one
-    /// hardware signature. `lifetime_ms` is how long each certificate is valid:
+    /// signature by the identity. `lifetime_ms` is how long each certificate is valid:
     /// the caller passes at most the governed maximum.
     pub fn new(identity: Arc<dyn RecordSigner>, lifetime_ms: u64) -> Result<Self> {
         let lifetime_ms = lifetime_ms.max(2);
@@ -418,19 +404,17 @@ impl HeartbeatSessionSigner {
     }
 
     /// The machine identity the session keys sign for.
-    pub fn identity(&self) -> &CompositePublicKey {
+    pub fn identity(&self) -> &AccountPublicKey {
         self.identity.identity()
     }
 
     fn certify(identity: &dyn RecordSigner, lifetime_ms: u64) -> Result<Live> {
-        let mut seed = Zeroizing::new([0u8; 32]);
-        fill_random_bytes(seed.as_mut());
-        let key = SigningKey::from_bytes(&seed);
+        let key = MlDsaSigningKey::generate();
         let mut boot_nonce = [0u8; 16];
         fill_random_bytes(&mut boot_nonce);
         let issued_at_ms = now_ms();
         let not_after_ms = issued_at_ms.saturating_add(lifetime_ms);
-        let session_key = key.verifying_key().to_bytes();
+        let session_key = key.verifying_key_bytes().to_vec();
         let message = certificate_message(
             identity.identity(),
             &session_key,
@@ -487,7 +471,7 @@ impl HeartbeatSessionSigner {
                 "the heartbeat session key has expired and could not be replaced",
             ));
         }
-        let signature = live.key.sign(&signed_message(message)).to_bytes();
+        let signature = live.key.sign(SIGNATURE_DOMAIN, message);
         SessionForm {
             certificate: live.certificate.clone(),
             signature,
@@ -505,11 +489,11 @@ mod tests {
         issue_skew_ms: 60_000,
     };
     use crate::batch::ImmediateRecordSigner;
-    use crate::composite::testing::TestHybridSigner;
+    use crate::account_signature::testing::TestAccountSigner;
 
     fn identity() -> Arc<ImmediateRecordSigner> {
         Arc::new(ImmediateRecordSigner::new(Arc::new(
-            TestHybridSigner::random(),
+            TestAccountSigner::random(),
         )))
     }
 
@@ -607,10 +591,10 @@ mod tests {
         let id = identity();
         let signer = HeartbeatSessionSigner::new(id, LIMITS.max_lifetime_ms).unwrap();
         let mut sig = signer.sign_heartbeat(b"beat").unwrap();
-        sig.batched.root.signature.pq.as_mut().unwrap().pop();
+        sig.batched.root.signature.ml_dsa.pop();
         assert!(SessionForm::from_record_signature(&sig).unwrap().is_err());
         let mut sig = signer.sign_heartbeat(b"beat").unwrap();
-        sig.batched.root.signature.pq.as_mut().unwrap().push(0);
+        sig.batched.root.signature.ml_dsa.push(0);
         assert!(SessionForm::from_record_signature(&sig).unwrap().is_err());
     }
 

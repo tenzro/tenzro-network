@@ -1342,7 +1342,7 @@ mod tests {
     fn signed_with(text: &str, commitment: Option<&str>, temperature: f64) -> InferenceReceipt {
         use crate::inference_receipt::{ModelIdentity, ReceiptClaims, SamplingParams};
         let signer = tenzro_crypto::batch::ImmediateRecordSigner::new(Arc::new(
-            tenzro_crypto::composite::testing::TestHybridSigner::random(),
+            tenzro_crypto::account_signature::testing::TestAccountSigner::random(),
         ));
         InferenceReceipt::sign(
             &signer,
@@ -1524,14 +1524,13 @@ mod tests {
         assert!(preimage.ends_with(
             &tenzro_types::inference_verification::receipt_preimage_tail(
                 e.served_at_ms,
-                &receipt.public_key.p256,
-                receipt.public_key.pq.as_deref(),
+                &receipt.public_key.ml_dsa,
             )
         ));
         let sig: tenzro_crypto::batch::BatchedSignature =
             serde_json::from_slice(&hex::decode(&e.batched).unwrap()).unwrap();
         tenzro_crypto::batch::RecordSignature::batched(sig)
-            .verify_record_at(
+            .verify(
                 &receipt.public_key,
                 &hex::decode(&e.receipt_preimage).unwrap(),
                 e.served_at_ms,
@@ -1554,7 +1553,10 @@ mod tests {
         assert_eq!(parts.len(), 1);
         assert_eq!(filed.parts_at.as_deref(), Some("holder"));
         let e = evidence_for(&filed, "d".into(), "ee".repeat(20), 9).unwrap();
-        assert!(e.dispute.len() < 2 * INLINE_COMMIT_BYTES);
+        // What is filed holds the signed receipt (an ML-DSA-65 key and
+        // signature are about 12 KB as JSON) and a reference to the
+        // conversation, not the conversation, which is the cap in size.
+        assert!(e.dispute.len() < MAX_FAULT_DISPUTE_BYTES / 2);
         let back: FiledAnswer = serde_json::from_str(&e.dispute).unwrap();
         assert!(
             back.served(&Default::default()).is_err(),

@@ -8,14 +8,15 @@
 //! charge is then exactly what the seller's meter claims, and the buyer holds
 //! the seller's signed statement of it.
 
-use tenzro_crypto::composite::HybridSigner;
+use tenzro_crypto::account_signature::{AccountSignature, AccountSigner};
+use tenzro_types::account_signature::ML_DSA_65_PUBLIC_KEY_LEN;
 
 use crate::error::{PaymentError, Result};
 use crate::types::{PaymentChallenge, PaymentCredential};
 
 pub use tenzro_types::metering::{USAGE_RECORD_DOMAIN, UsageLine, UsageRecord};
 
-/// Challenge `extra` key naming the meter's P-256 key (hex `x || y`) that signs usage.
+/// Challenge `extra` key naming the meter's ML-DSA-65 key (hex) that signs usage.
 pub const METER_KEY: &str = "meter_key";
 
 /// Credential `extra` key carrying the usage record.
@@ -37,7 +38,7 @@ pub trait MeterRecord: Sized {
         payer: &str,
         ceiling: u128,
         lines: Vec<UsageLine>,
-        signer: &dyn HybridSigner,
+        signer: &dyn AccountSigner,
     ) -> Result<Self> {
         Self::sign_committed(challenge, payer, ceiling, lines, Default::default(), signer)
     }
@@ -50,12 +51,11 @@ pub trait MeterRecord: Sized {
         ceiling: u128,
         lines: Vec<UsageLine>,
         commitments: std::collections::BTreeMap<String, String>,
-        signer: &dyn HybridSigner,
+        signer: &dyn AccountSigner,
     ) -> Result<Self>;
 
     /// Check the record backs `charge` for `payer` against `challenge`,
-    /// signed by the meter's P-256 key and, when the meter's account enrolled
-    /// one, its ML-DSA-65 key.
+    /// signed by the meter's ML-DSA-65 key.
     fn verify(
         &self,
         keys: &dyn crate::payer_auth::EnrolledKeys,
@@ -77,7 +77,7 @@ impl MeterRecord for UsageRecord {
         ceiling: u128,
         lines: Vec<UsageLine>,
         commitments: std::collections::BTreeMap<String, String>,
-        signer: &dyn HybridSigner,
+        signer: &dyn AccountSigner,
     ) -> Result<Self> {
         if !tenzro_types::metering::commitments_well_formed(&commitments) {
             return Err(refuse(
@@ -91,19 +91,15 @@ impl MeterRecord for UsageRecord {
             lines,
             measured_at_ms: chrono::Utc::now().timestamp_millis(),
             commitments,
-            meter_key: hex::encode(&signer.public_key().p256),
-            signature: tenzro_crypto::composite::CompositeSignature::classical(
-                tenzro_crypto::composite::ClassicalProof::Raw {
-                    signature: Vec::new(),
-                },
-            ),
+            meter_key: hex::encode(&signer.public_key().ml_dsa),
+            signature: AccountSignature::new(Vec::new()),
         };
         if record.checked_charge()? > ceiling {
             return Err(refuse("the metered charge exceeds the signed ceiling"));
         }
         let sig = signer
             .sign(
-                tenzro_crypto::composite::SignatureContext::UsageRecord,
+                tenzro_crypto::account_signature::SignatureContext::UsageRecord,
                 &record.preimage(),
             )
             .map_err(|e| PaymentError::CryptoError(format!("meter signing: {e}")))?;
@@ -143,13 +139,14 @@ impl MeterRecord for UsageRecord {
                 charge
             )));
         }
-        let key = self
-            .meter_public_key()
-            .ok_or_else(|| refuse("meter key is not a P-256 key"))?;
+        let key = hex::decode(self.meter_key.trim_start_matches("0x"))
+            .ok()
+            .filter(|k| k.len() == ML_DSA_65_PUBLIC_KEY_LEN)
+            .ok_or_else(|| refuse("meter key is not an ML-DSA-65 key"))?;
         crate::payer_auth::verify_payer_signature(
             keys,
             &key,
-            tenzro_crypto::composite::SignatureContext::UsageRecord,
+            tenzro_crypto::account_signature::SignatureContext::UsageRecord,
             &self.preimage(),
             &self.signature,
         )
@@ -187,11 +184,11 @@ mod tests {
     use super::*;
     use crate::test_support::signer;
 
-    fn challenge(meter: &dyn HybridSigner) -> PaymentChallenge {
+    fn challenge(meter: &dyn AccountSigner) -> PaymentChallenge {
         let mut extra = std::collections::HashMap::new();
         extra.insert(
             METER_KEY.to_string(),
-            serde_json::json!(hex::encode(&meter.public_key().p256)),
+            serde_json::json!(hex::encode(&meter.public_key().ml_dsa)),
         );
         PaymentChallenge {
             challenge_id: "ch-1".into(),

@@ -31,11 +31,10 @@ pub const REGISTRY_INDEX_KEY: &[u8] = b"index";
 pub struct EpochValidator {
     /// Validator address.
     pub address: Address,
-    /// ML-DSA-65 half of the composite consensus key.
+    /// The validator's ML-DSA-65 consensus key.
     pub ml_dsa_public_key: Vec<u8>,
-    /// P-256 half of the composite consensus key.
-    pub p256_public_key: Vec<u8>,
-    /// The node's Ed25519 key, whose address is `address`.
+    /// The node's Ed25519 transport key (the iroh endpoint id, a library
+    /// format and not authority), whose address is `address`.
     pub node_key: [u8; 32],
     /// Voting power.
     pub stake: u128,
@@ -60,10 +59,7 @@ impl EpochRecord {
             .validators
             .iter()
             .map(|v| {
-                let key = tenzro_consensus::ValidatorPublicKey::new(
-                    v.ml_dsa_public_key.clone(),
-                    v.p256_public_key.clone(),
-                )
+                let key = tenzro_consensus::ValidatorPublicKey::new(v.ml_dsa_public_key.clone())
                 .map_err(|e| format!("epoch {} validator key: {e}", self.number))?;
                 Ok(tenzro_consensus::ValidatorInfo::new(
                     v.address, key, v.node_key, v.stake,
@@ -153,7 +149,6 @@ pub fn epoch_open_record(
             .map(|v| EpochValidator {
                 address: v.address,
                 ml_dsa_public_key: v.public_key.ml_dsa.clone(),
-                p256_public_key: v.public_key.p256.clone(),
                 node_key: v.node_key,
                 stake: v.stake,
             })
@@ -442,9 +437,7 @@ mod tests {
     fn the_projection_drops_the_wall_clock() {
         let reg = ValidatorRegistry::new();
         let a = Address::new([7u8; 32]);
-        let mut p256 = vec![0u8; 65];
-        p256[0] = 0x04;
-        reg.register_candidate(a, vec![0u8; 1952], p256, [0u8; 32], a, 0, 0, String::new())
+        reg.register_candidate(a, vec![0u8; 1952], [0u8; 32], a, 0, 0, String::new())
             .unwrap();
         let entry = reg.get(&a).unwrap();
         let mut later = entry.clone();
@@ -461,14 +454,10 @@ mod tests {
         let store: Arc<dyn tenzro_storage::KvStore> =
             Arc::new(tenzro_storage::RocksDbStore::open_default(dir).unwrap());
         let reg = ValidatorRegistry::with_storage(store);
-        let mut p256 = vec![0u8; 65];
-        p256[0] = 0x04;
         for a in [Some(Address::new([7u8; 32])), own].into_iter().flatten() {
             let mut ml_dsa = vec![0u8; 1952];
             ml_dsa[..32].copy_from_slice(a.as_bytes());
-            let mut key = p256.clone();
-            key[1..33].copy_from_slice(a.as_bytes());
-            reg.register_candidate(a, ml_dsa, key, [0u8; 32], a, 0, 0, String::new())
+            reg.register_candidate(a, ml_dsa, [0u8; 32], a, 0, 0, String::new())
                 .unwrap();
         }
         reg
@@ -498,16 +487,12 @@ mod tests {
         let keys = |a: &Address| {
             let mut ml_dsa = vec![0u8; 1952];
             ml_dsa[..32].copy_from_slice(a.as_bytes());
-            let mut p256 = vec![0u8; 65];
-            p256[0] = 0x04;
-            p256[1..33].copy_from_slice(a.as_bytes());
-            (ml_dsa, p256)
+            ml_dsa
         };
         let equivocation = |a: &Address| {
-            let (ml_dsa, p256) = keys(a);
+            let ml_dsa = keys(a);
             let mut data = 3u64.to_be_bytes().to_vec();
             data.extend_from_slice(&17u64.to_be_bytes());
-            data.extend_from_slice(&p256);
             data.extend_from_slice(&ml_dsa);
             (vec![b"CheckpointEquivocation".to_vec()], data)
         };
@@ -534,11 +519,10 @@ mod tests {
                 Arc::new(tenzro_storage::RocksDbStore::open_default(dir.path()).unwrap());
             let live = ValidatorRegistry::with_storage(store);
             for a in &members {
-                let (ml_dsa, p256) = keys(a);
+                let ml_dsa = keys(a);
                 live.register_candidate(
                     *a,
                     ml_dsa,
-                    p256,
                     [0u8; 32],
                     *a,
                     tenzro_token::DEFAULT_MIN_VALIDATOR_SELF_STAKE,
@@ -597,13 +581,9 @@ mod tests {
 
             // The registry kept a change the chain never committed.
             let stray = Address::new([3u8; 32]);
-            let mut p256 = vec![0u8; 65];
-            p256[0] = 0x04;
-            p256[1] = 3;
             reg.register_candidate(
                 stray,
                 vec![3u8; 1952],
-                p256,
                 [0u8; 32],
                 stray,
                 0,
@@ -657,13 +637,9 @@ mod tests {
         assert!(!live.is_unverified().unwrap());
 
         let stray = Address::new([3u8; 32]);
-        let mut p256 = vec![0u8; 65];
-        p256[0] = 0x04;
-        p256[1] = 3;
         live.register_candidate(
             stray,
             vec![3u8; 1952],
-            p256,
             [0u8; 32],
             stray,
             0,
@@ -705,14 +681,11 @@ mod tests {
     #[test]
     fn nodes_registering_at_different_times_commit_the_same_projection() {
         let a = Address::new([9u8; 32]);
-        let mut p256 = vec![0u8; 65];
-        p256[0] = 0x04;
         let register = || {
             let reg = ValidatorRegistry::new();
             reg.register_candidate(
                 a,
                 vec![0u8; 1952],
-                p256.clone(),
                 [0u8; 32],
                 a,
                 0,
@@ -763,10 +736,10 @@ mod tests {
             Arc::new(tenzro_storage::RocksDbStore::open_default(dir.path()).unwrap());
 
         // An autonomous agent bonds itself from the account of its device key.
-        use tenzro_crypto::composite::HybridSigner as _;
-        let device = tenzro_crypto::composite::testing::TestHybridSigner::p256_only(7);
-        let key = device.public_key().p256.clone();
-        let controller = tenzro_crypto::composite::account_slot(&key);
+        use tenzro_crypto::account_signature::AccountSigner as _;
+        let device = tenzro_crypto::account_signature::testing::TestAccountSigner::new(7);
+        let key = device.public_key().ml_dsa.clone();
+        let controller = tenzro_crypto::account_signature::account_slot(&key);
         let agent = tenzro_types::did_derivation::machine_did(&key);
         let mut balance_key = b"balance:".to_vec();
         balance_key.extend_from_slice(&controller);
@@ -859,12 +832,11 @@ mod tests {
             tenzro_crypto::pq::MlDsaSigningKey::generate()
                 .verifying_key_bytes()
                 .to_vec(),
-            tenzro_crypto::P256KeyPair::generate()
-                .public_key_sec1()
-                .to_vec(),
         )
         .unwrap();
-        let node_key = tenzro_crypto::P256KeyPair::generate().public_key_sec1();
+        let node_key = tenzro_crypto::pq::MlDsaSigningKey::generate()
+            .verifying_key_bytes()
+            .to_vec();
         let mut raw = [0u8; 32];
         raw.copy_from_slice(&blake3::hash(&node_key).as_bytes()[..32]);
         tenzro_consensus::ValidatorInfo::new(Address::new(raw), key, raw, stake)

@@ -923,7 +923,7 @@ mod tests {
     use std::collections::HashMap;
     use tenzro_consensus::checkpoint::{merkle_root, state_root_height};
     use tenzro_storage::da::{DaBackendId, DaBackendStatus};
-    use tenzro_types::account_signature::{ClassicalProof, CompositeSignature};
+    use tenzro_types::account_signature::AccountSignature;
     use tenzro_types::block::{BlockHeader, BlockMetadata};
     use tenzro_types::primitives::{Address, ChainId, Hash, Nonce, Timestamp};
     use tenzro_types::transaction::{SignedTransaction, Transaction, TransactionType};
@@ -1024,9 +1024,7 @@ mod tests {
         SignedTransaction::new(
             tx,
             Vec::new(),
-            CompositeSignature::classical(ClassicalProof::Raw {
-                signature: Vec::new(),
-            }),
+            AccountSignature::new(Vec::new()),
         )
     }
 

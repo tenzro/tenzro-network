@@ -1,21 +1,78 @@
 //! Node.js binding over `tenzro-device-key`.
 //!
-//! The binding exposes exactly three things about a hardware key: its public
-//! key, a signature over a caller-supplied 32-byte digest, and the backend's
-//! attestation evidence. There is no call that returns, imports or exports
-//! private key material, and no constructor that accepts one: a key object can
-//! only come from [`Key::open`], which goes to the TPM (Linux `/dev/tpmrm0`,
-//! Windows TBS) or the Apple Secure Enclave. A machine with neither gets an
-//! error, never a key held in memory.
+//! The binding exposes two objects, both held by this machine's TPM (Linux
+//! `/dev/tpmrm0`, Windows TBS) or Apple Secure Enclave:
+//!
+//! - [`AccountKey`], the ML-DSA-65 key that signs as Tenzro authority: its
+//!   public key and a signature over a message representative.
+//! - [`Key`], the hardware P-256 key: its public key, an ES256 signature over
+//!   a caller-supplied 32-byte digest for external protocols that fix that
+//!   format, and the backend's attestation evidence. Nothing it signs is
+//!   Tenzro authority.
+//!
+//! There is no call that returns, imports or exports private key material,
+//! and no constructor that accepts one: a key object can only come from
+//! `open`. A machine without key hardware gets an error, never a key held in
+//! memory.
 
-use tenzro_device_key::signer::{self, HardwareSigner};
+use tenzro_device_key::signer::{self, HardwareAccountSigner, HardwareSigner};
 use tenzro_device_key::{Attestation, DeviceKeyError};
 
 /// The refusal a machine without key hardware gets.
 pub const NO_HARDWARE: &str = "no TPM 2.0 or Secure Enclave is available on this machine; \
      Tenzro device keys live only in hardware and there is no software fallback";
 
-/// One hardware-resident P-256 key.
+/// The ML-DSA-65 account key of a label: held in the hardware where it
+/// implements ML-DSA, otherwise derived from the hardware's root for each
+/// signature. This is the key that signs as Tenzro authority.
+pub struct AccountKey {
+    signer: HardwareAccountSigner,
+}
+
+impl AccountKey {
+    /// Open the labelled account key, creating it on first use. Refuses on a
+    /// machine whose hardware cannot hold or derive an ML-DSA-65 key.
+    pub fn open(label: &str) -> Result<Self, String> {
+        if label.is_empty() {
+            return Err("an account key needs a non-empty label".into());
+        }
+        if signer::platform_backend().is_none() {
+            return Err(NO_HARDWARE.into());
+        }
+        HardwareAccountSigner::open_or_create(label)
+            .map(|signer| Self { signer })
+            .map_err(reason)
+    }
+
+    /// Wrap a signer the caller already holds. Crate-private: the only
+    /// signers the binding's public surface can reach come from
+    /// [`AccountKey::open`].
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn from_signer(signer: HardwareAccountSigner) -> Self {
+        Self { signer }
+    }
+
+    pub fn backend(&self) -> &'static str {
+        self.signer.backend().as_str()
+    }
+
+    /// The ML-DSA-65 verifying key (1952 bytes): the key that names the
+    /// account.
+    pub fn public_key(&self) -> Vec<u8> {
+        self.signer.ml_dsa_public_key().to_vec()
+    }
+
+    /// The ML-DSA-65 signature (3309 bytes) over a message representative
+    /// the caller built. Anything else is refused.
+    pub fn sign(&self, representative: &[u8]) -> Result<Vec<u8>, String> {
+        self.signer
+            .sign_representative(representative)
+            .map_err(reason)
+    }
+}
+
+/// One hardware-resident P-256 key: attestation evidence and the ES256 key
+/// of external protocols. Its signatures are never Tenzro authority.
 pub struct Key {
     signer: Box<dyn HardwareSigner>,
 }
@@ -152,7 +209,8 @@ impl Key {
             .map_err(reason)
     }
 
-    /// ECDSA-P256 over a 32-byte SHA-256 digest; raw low-S `r || s`.
+    /// ECDSA-P256 over a 32-byte SHA-256 digest; raw low-S `r || s`. An
+    /// external protocol's format, not a Tenzro authority signature.
     pub fn sign_digest(&self, digest: &[u8]) -> Result<Vec<u8>, String> {
         let digest: &[u8; 32] = digest
             .try_into()
@@ -209,7 +267,66 @@ mod node {
         pub public_key: Buffer,
     }
 
-    /// A P-256 key held by this machine's TPM or Secure Enclave.
+    /// The ML-DSA-65 account key held by or derived from this machine's TPM
+    /// or Secure Enclave: the key that signs as Tenzro authority.
+    #[napi]
+    pub struct AccountKey {
+        inner: Arc<super::AccountKey>,
+    }
+
+    #[napi]
+    impl AccountKey {
+        /// Open the labelled account key, creating it on first use. Throws
+        /// when the machine's hardware cannot hold or derive one.
+        #[napi(factory)]
+        pub fn open(label: String) -> Result<Self> {
+            super::AccountKey::open(&label)
+                .map(|k| Self { inner: Arc::new(k) })
+                .map_err(Error::from_reason)
+        }
+
+        #[napi(getter)]
+        pub fn backend(&self) -> String {
+            self.inner.backend().to_string()
+        }
+
+        /// The ML-DSA-65 verifying key (1952 bytes).
+        #[napi]
+        pub fn public_key(&self) -> Buffer {
+            self.inner.public_key().into()
+        }
+
+        /// Sign a message representative off the event loop. Resolves to
+        /// the ML-DSA-65 signature (3309 bytes).
+        #[napi(ts_return_type = "Promise<Buffer>")]
+        pub fn sign(&self, representative: Buffer) -> AsyncTask<AccountSignTask> {
+            AsyncTask::new(AccountSignTask {
+                key: self.inner.clone(),
+                representative: representative.to_vec(),
+            })
+        }
+    }
+
+    pub struct AccountSignTask {
+        key: Arc<super::AccountKey>,
+        representative: Vec<u8>,
+    }
+
+    impl Task for AccountSignTask {
+        type Output = Vec<u8>;
+        type JsValue = Buffer;
+        fn compute(&mut self) -> Result<Vec<u8>> {
+            self.key
+                .sign(&self.representative)
+                .map_err(Error::from_reason)
+        }
+        fn resolve(&mut self, _env: Env, out: Vec<u8>) -> Result<Buffer> {
+            Ok(out.into())
+        }
+    }
+
+    /// A P-256 key held by this machine's TPM or Secure Enclave: attestation
+    /// evidence and ES256 for external protocols, never Tenzro authority.
     #[napi]
     pub struct DeviceKey {
         inner: Arc<super::Key>,
@@ -415,6 +532,88 @@ mod tests {
     #[test]
     fn open_refuses_an_empty_label() {
         assert!(Key::open("").is_err());
+        assert!(AccountKey::open("").is_err());
+    }
+
+    /// Stands in for the hardware-held ML-DSA-65 key. Test-only.
+    struct MockMlDsa(tenzro_crypto::MlDsaSigningKey);
+
+    impl signer::HardwareMlDsaSigner for MockMlDsa {
+        fn backend(&self) -> HardwareBackend {
+            HardwareBackend::Tpm
+        }
+        fn label(&self) -> &str {
+            "mock/ml-dsa-65"
+        }
+        fn scheme(&self) -> tenzro_types::signature_scheme::SignatureScheme {
+            tenzro_types::signature_scheme::SignatureScheme::MlDsa65
+        }
+        fn verifying_key(&self) -> tenzro_device_key::Result<Vec<u8>> {
+            Ok(self.0.verifying_key_bytes().to_vec())
+        }
+        fn sign(&self, ctx: &[u8], message: &[u8]) -> tenzro_device_key::Result<Vec<u8>> {
+            assert_eq!(ctx, tenzro_crypto::account_signature::LABEL_MLDSA65);
+            Ok(self
+                .0
+                .sign(tenzro_crypto::account_signature::LABEL_MLDSA65, message))
+        }
+    }
+
+    fn account_key() -> AccountKey {
+        AccountKey::from_signer(
+            HardwareAccountSigner::from_parts(
+                Box::new(MockHardware {
+                    key: SigningKey::from_slice(&[7u8; 32]).unwrap(),
+                    attests: false,
+                }),
+                Box::new(MockMlDsa(
+                    tenzro_crypto::MlDsaSigningKey::from_seed(&[9u8; 32]).unwrap(),
+                )),
+            )
+            .unwrap(),
+        )
+    }
+
+    /// The account key signs a message representative with ML-DSA-65, and
+    /// the signature verifies as the account's under the key it publishes.
+    #[test]
+    fn the_account_key_signs_a_representative_with_ml_dsa_65() {
+        use tenzro_crypto::account_signature::{
+            SignatureContext, message_representative, verify_ml_dsa_component,
+        };
+        let k = account_key();
+        let pk = k.public_key();
+        assert_eq!(pk.len(), 1952);
+        let sig = k
+            .sign(&message_representative(
+                SignatureContext::Transaction,
+                b"payload",
+            ))
+            .unwrap();
+        assert_eq!(sig.len(), 3309);
+        verify_ml_dsa_component(&pk, SignatureContext::Transaction, b"payload", &sig).unwrap();
+        assert!(
+            verify_ml_dsa_component(&pk, SignatureContext::Transaction, b"other", &sig).is_err()
+        );
+    }
+
+    /// The account key signs nothing that is not a message representative,
+    /// and the hardware P-256 key's signature is not the account's.
+    #[test]
+    fn a_digest_or_a_p256_signature_is_not_an_account_signature() {
+        use tenzro_crypto::account_signature::{SignatureContext, verify_ml_dsa_component};
+        let k = account_key();
+        assert!(k.sign(&[0x42u8; 32]).is_err());
+        let p256 = key(false).sign_digest(&[0x42u8; 32]).unwrap();
+        assert!(
+            verify_ml_dsa_component(
+                &k.public_key(),
+                SignatureContext::Transaction,
+                &[0x42u8; 32],
+                &p256
+            )
+            .is_err()
+        );
     }
 
     #[test]

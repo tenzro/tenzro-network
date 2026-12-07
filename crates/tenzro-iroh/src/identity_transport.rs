@@ -22,14 +22,15 @@ use iroh::endpoint::{Builder, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tenzro_device_key::HardwareSigner;
 use url::Url;
 
 use crate::connection_limits::ConnectionLimits;
 use crate::discovery::{DiscoveryRequest, DiscoveryResponse, DiscoveryStore, ask};
 use crate::error::{IrohError, IrohResult};
 use crate::identity_gate::IdentityGate;
-use crate::identity_record::{BootIdentity, EndpointKey, EndpointRecord, RecordScope, RelayRef};
+use crate::identity_record::{
+    BootIdentity, EndpointKey, EndpointRecord, MachineKey, RecordScope, RelayRef,
+};
 use crate::reachability::{self, Connectivity, Observations};
 use crate::relay::{RelayCheck, RelayServer, check_relay, fetch_relay_record, now_ms};
 
@@ -372,13 +373,10 @@ pub fn peer_crypto_provider() -> rustls::crypto::CryptoProvider {
 }
 
 /// The TLS provider for HTTPS to relays, their records and address lookup:
-/// aws-lc-rs, offering the X25519MLKEM768 hybrid first and X25519 for a TLS
-/// terminator that cannot do the hybrid. Never used between endpoints.
+/// the same hybrid-only provider as between endpoints. A relay or terminator
+/// that cannot do X25519MLKEM768 is not reachable.
 pub fn relay_crypto_provider() -> rustls::crypto::CryptoProvider {
-    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
-    let mut provider = default_provider();
-    provider.kx_groups = vec![kx_group::X25519MLKEM768, kx_group::X25519];
-    provider
+    peer_crypto_provider()
 }
 
 /// An endpoint builder with the hybrid-only TLS provider between endpoints,
@@ -642,22 +640,14 @@ impl IdentityTransport {
 
     /// Binds this node's records with the machine's hardware ML-DSA key
     /// `machine`: every record signed from here carries the binding, and the
-    /// versioned RPC ALPNs prove possession with `channel`, the machine's
-    /// hardware P-256 key, and `machine` on each connection. Returns false
-    /// when a key was already bound.
-    pub fn enable_pq_binding(
-        &self,
-        machine: Arc<dyn crate::pq_endpoint::MachinePqKey>,
-        channel: Arc<dyn tenzro_device_key::signer::HardwareSigner>,
-    ) -> bool {
+    /// versioned RPC ALPNs prove possession of `machine` on each connection.
+    /// Returns false when a key was already bound.
+    pub fn enable_pq_binding(&self, machine: Arc<dyn crate::pq_endpoint::MachinePqKey>) -> bool {
         if self.machine_pq.set(machine.clone()).is_err() {
             return false;
         }
         self.pq_channel
-            .set_own_key(crate::pq_endpoint::ChannelKeys {
-                p256: channel,
-                ml_dsa: machine,
-            })
+            .set_own_key(crate::pq_endpoint::ChannelKeys { ml_dsa: machine })
     }
 
     /// The records and ML-DSA endpoint key the versioned RPC ALPNs use.
@@ -1167,13 +1157,13 @@ impl IdentityTransport {
 
     /// This machine's current record for `endpoint` reached through the
     /// `home` relays, signing a fresh one when there is none, it is past half
-    /// its lifetime, or the endpoint moved to other relays. Signing uses the
-    /// hardware key, so this runs on a blocking thread.
+    /// its lifetime, or the endpoint moved to other relays. Signing derives
+    /// the machine key from the hardware, so this runs on a blocking thread.
     fn own_record(
         &self,
         endpoint: EndpointId,
         home: &[Url],
-        signer: &dyn HardwareSigner,
+        signer: &dyn MachineKey,
     ) -> Option<EndpointRecord> {
         // Nothing waits on a record under a deadline: its signatures go
         // behind votes at the TPM, and are held back while the chip stalls.
@@ -1265,7 +1255,7 @@ impl IdentityTransport {
     pub async fn sync_once(
         self: &Arc<Self>,
         endpoint: &Endpoint,
-        signer: Option<&'static dyn HardwareSigner>,
+        signer: Option<&'static dyn MachineKey>,
     ) {
         let silent = self.choose_forwarders(endpoint).await;
         let own = match signer {
@@ -1578,12 +1568,12 @@ impl IdentityTransport {
     pub async fn run(
         self: Arc<Self>,
         endpoint: Endpoint,
-        signer: Option<&'static dyn HardwareSigner>,
+        signer: Option<&'static dyn MachineKey>,
     ) {
         // This machine's identity, read from the hardware once: it cannot
         // change while the node runs, so every round reuses it.
         let own = match signer {
-            Some(s) => tokio::task::spawn_blocking(move || s.public_key_sec1().ok())
+            Some(s) => tokio::task::spawn_blocking(move || s.public_key().ok())
                 .await
                 .ok()
                 .flatten()
@@ -2464,10 +2454,9 @@ mod tests {
         assert!(plain.pq.is_none());
         assert!(transport.pq_channel().own_key().is_none());
 
-        assert!(transport.enable_pq_binding(
-            Arc::new(crate::pq_endpoint::tests::TestMachinePq::generate()),
-            Arc::new(TestMachineKey::from_seed(81)),
-        ));
+        assert!(transport.enable_pq_binding(Arc::new(
+            crate::pq_endpoint::tests::TestMachinePq::generate()
+        )));
         let bound = transport
             .own_record(endpoint, std::slice::from_ref(&url), key)
             .unwrap();
@@ -2478,12 +2467,12 @@ mod tests {
                 .pq_channel()
                 .own_key()
                 .unwrap()
-                .p256
-                .public_key_sec1()
-                .unwrap()
-                .to_vec(),
-            bound.machine_key
+                .ml_dsa
+                .public_key()
+                .unwrap(),
+            bound.pq.as_ref().unwrap().machine_pq_key
         );
+        assert_eq!(bound.machine_key, key.public_key().unwrap());
         assert_eq!(transport.store().lookup(&key.did()), Some(bound.clone()));
         // A newer record without the binding is now refused for this
         // identity.

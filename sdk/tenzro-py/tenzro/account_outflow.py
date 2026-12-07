@@ -41,7 +41,7 @@ def _op(name: str, account: bytes, **fields: Any) -> dict[str, Any]:
 
 
 def set_policy(account: bytes, window_ms: int, cap: int, hold_ms: int, guardian: str | None = None) -> dict[str, Any]:
-    """``guardian`` is a person's identity (DID) whose passkey approves a cancel or an early payment."""
+    """``guardian`` is a person's identity (DID) whose ML-DSA-65 key (a passkey may unlock it) approves a cancel or an early payment."""
     return _op("set", account, window_ms=window_ms, cap=str(cap), hold_ms=hold_ms, guardian=guardian)
 
 
@@ -50,7 +50,7 @@ def remove_policy(account: bytes) -> dict[str, Any]:
 
 
 def cancel_pending(account: bytes, approval: dict[str, Any] | None = None) -> dict[str, Any]:
-    """``approval`` is the guardian's passkey approval when the guardian cancels."""
+    """``approval`` is the guardian's account-signature approval when the guardian cancels."""
     return _op("cancel_pending", account, approval=approval)
 
 
@@ -68,7 +68,7 @@ def claim_release(account: bytes, release_id: int, approval: dict[str, Any] | No
 
 
 def approval_target(account: bytes, action: str, release_id: int, step: int) -> bytes:
-    """The bytes a guardian's passkey signs; ``step`` is ``approval_step`` from the node's answer."""
+    """The bytes a guardian's key signs; ``step`` is ``approval_step`` from the node's answer."""
     a = action.encode()
     return (len(account).to_bytes(4, "big") + account + len(a).to_bytes(4, "big") + a
             + release_id.to_bytes(8, "big") + step.to_bytes(8, "big"))
@@ -124,8 +124,8 @@ def describe(op: dict[str, Any], current: OutflowPolicy | None, now_ms: int) -> 
             f"Cap: this account can send at most {_tnzo(cap)} per {_span(win)}.",
             f"Hold: a larger payment is queued and waits {_span(hold)} before it can be paid. "
             f"You{' or your guardian' if g else ''} can cancel it meanwhile.",
-            (f"Guardian: {g} can cancel a queued payment and can approve one at once, each with their own passkey. "
-             "Choose a person whose passkey is on different hardware from this account's.") if g else
+            (f"Guardian: {g} can cancel a queued payment and can approve one at once, each with their own key. "
+             "Choose a person whose key is on different hardware from this account's.") if g else
             ("No guardian: only this account can cancel or approve. A thief holding its key could also "
              "approve a queued payment once the hold ends, so the hold is your only protection."),
         ]
@@ -154,7 +154,7 @@ def describe(op: dict[str, Any], current: OutflowPolicy | None, now_ms: int) -> 
         return [f"Cancel queued payment #{op['id']}. Nothing is sent; it leaves the queue."]
     if kind == "claim_release":
         return [f"Pay queued payment #{op['id']}. The account pays it once its hold has ended; "
-                "its guardian may pay it at once, with their passkey approval."]
+                "its guardian may pay it at once, with their approval."]
     raise ValueError(f"unknown outflow operation {kind}")
 
 
@@ -163,6 +163,6 @@ def creation_offer() -> list[str]:
     return [
         "Optional: protect this account with an outflow limit.",
         "You choose a cap per window and a hold. A payment above the cap is queued and waits the hold, and you can cancel it meanwhile.",
-        "For the strongest protection name a guardian: a person whose passkey is on different hardware from this account's. The guardian can cancel, and can approve a payment at once.",
+        "For the strongest protection name a guardian: a person whose key is on different hardware from this account's. The guardian can cancel, and can approve a payment at once.",
         "Nothing is set unless you set it: tenzro wallet outflow set --cap <TNZO> --guardian <did>",
     ]

@@ -21,23 +21,24 @@
 //! ```no_run
 //! # use tenzro_sdk::{TenzroClient, config::SdkConfig};
 //! # use tenzro_sdk::passkey_client::{CustodyAuthorization, CustodyChallengeResponse};
-//! # async fn sign_on_my_authenticator(
+//! # async fn sign_on_my_device(
 //! #     _: CustodyChallengeResponse,
 //! # ) -> tenzro_sdk::error::SdkResult<CustodyAuthorization> { unimplemented!() }
 //! # #[tokio::main]
 //! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! # let client = tenzro_sdk::network::connect_to_network(&tenzro_sdk::network::NetworkOptions::default()).await?;
-//! # let (credential_id_hex, public_key_hex) = ("", "");
+//! # let (credential_id_hex, public_key_hex, slh_dsa_public_key_hex) = ("", "", "");
 //! let auth = client.auth();
-//! // The passkey stays on the caller's authenticator, which signs the
-//! // node's `enroll_passkey` challenge.
+//! // The keys stay on the caller's device, which signs the node's
+//! // `enroll_key` challenge with them.
 //! let session = auth
 //!     .onboard_human(
 //!         "Alice",
 //!         credential_id_hex,
 //!         public_key_hex,
+//!         slh_dsa_public_key_hex,
 //!         None,
-//!         sign_on_my_authenticator,
+//!         sign_on_my_device,
 //!     )
 //!     .await?;
 //! println!("DID:    {}", session.identity["did"]);
@@ -52,8 +53,7 @@ use crate::passkey_client::{
 };
 use crate::rpc::RpcClient;
 use crate::wallet::{
-    ACCOUNT_OWNER_SIGNATURE_CONTEXT, HybridSigner, composite_message_representative,
-    composite_signature_json,
+    ACCOUNT_OWNER_SIGNATURE_CONTEXT, AccountSigner, checked_ml_dsa_key, sign_account,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -67,26 +67,24 @@ use std::sync::Arc;
 pub struct MachineRootAuthorization {
     /// From [`CustodyChallengeResponse::challenge_id`].
     pub challenge_id: String,
-    /// The composite signature, JSON.
+    /// The account signature, JSON: `{"ml_dsa", "slh_dsa"?}`.
     pub signature: serde_json::Value,
 }
 
-/// The composite signature of the machine root `signer` over a challenge
+/// The account signature of the machine root `signer` over a challenge
 /// digest under the account-owner context, as validators verify it.
 async fn sign_root_digest(
-    signer: &dyn HybridSigner,
+    signer: &dyn AccountSigner,
     digest_hex: &str,
 ) -> SdkResult<serde_json::Value> {
     let digest = decode_hex_field("challenge_hex", digest_hex)?;
-    let m_prime = composite_message_representative(ACCOUNT_OWNER_SIGNATURE_CONTEXT, &digest);
-    let (p256, pq) = signer.sign_composite(&m_prime).await?;
-    Ok(composite_signature_json(&p256, pq.as_deref()))
+    sign_account(signer, ACCOUNT_OWNER_SIGNATURE_CONTEXT, &digest).await
 }
 
 /// Approve `challenge` as a machine root with its hardware `signer`.
 pub async fn machine_root_authorization(
     challenge: &CustodyChallengeResponse,
-    signer: &dyn HybridSigner,
+    signer: &dyn AccountSigner,
 ) -> SdkResult<MachineRootAuthorization> {
     Ok(MachineRootAuthorization {
         challenge_id: challenge.challenge_id.clone(),
@@ -99,7 +97,7 @@ pub async fn machine_root_authorization(
 /// action again with the result as its `step_up`.
 pub async fn machine_root_step_up(
     step_up: &serde_json::Value,
-    signer: &dyn HybridSigner,
+    signer: &dyn AccountSigner,
 ) -> SdkResult<AgentStepUp> {
     let step_up = step_up.get("step_up").unwrap_or(step_up);
     let field = |name: &str| {
@@ -112,7 +110,7 @@ pub async fn machine_root_step_up(
     Ok(AgentStepUp {
         account: field("account")?,
         nonce: field("nonce")?,
-        root_public_key: hex::encode(signer.p256_public_key()),
+        root_public_key: hex::encode(checked_ml_dsa_key(signer)?),
         signature: sign_root_digest(signer, &field("challenge_hex")?).await?,
     })
 }
@@ -135,7 +133,7 @@ pub fn governance_ballot_digest(
     target.push(validator.len() as u8);
     target.extend_from_slice(validator);
     let mut h = Sha256::new();
-    h.update(b"tenzro/custody-challenge/v2");
+    h.update(b"tenzro/custody-challenge/v3");
     h.update(chain_id.to_be_bytes());
     for part in [account, b"governance_ballot".as_slice(), target.as_slice()] {
         h.update((part.len() as u32).to_be_bytes());
@@ -151,7 +149,7 @@ pub fn governance_ballot_digest(
 /// Put it in the transaction's `GovernanceVote.root_approval`; any account
 /// may submit it.
 pub async fn machine_root_ballot(
-    signer: &dyn HybridSigner,
+    signer: &dyn AccountSigner,
     chain_id: u64,
     proposal_id_hex: &str,
     vote: bool,
@@ -172,13 +170,12 @@ pub async fn machine_root_ballot(
             .map_err(|e| SdkError::InvalidParameter(format!("nonce: {e}")))?;
         let digest =
             governance_ballot_digest(chain_id, &validator, &proposal_id, vote, &validator, &nonce);
-        let m_prime = composite_message_representative(ACCOUNT_OWNER_SIGNATURE_CONTEXT, &digest);
-        let (p256, pq) = signer.sign_composite(&m_prime).await?;
+        let signature = sign_account(signer, ACCOUNT_OWNER_SIGNATURE_CONTEXT, &digest).await?;
         Ok(serde_json::json!({
             "account": validator,
             "nonce": nonce,
-            "root_public_key": signer.p256_public_key().to_vec(),
-            "signature": composite_signature_json(&p256, pq.as_deref()),
+            "root_public_key": checked_ml_dsa_key(signer)?,
+            "signature": signature,
         }))
     }
 }
@@ -208,33 +205,37 @@ impl AuthClient {
         Self { rpc }
     }
 
-    /// Onboard a new **human** participant — provisions a TDIP `did:tenzro:human:*`
-    /// identity rooted in the caller's passkey, a permissionless wallet, and
-    /// returns an OAuth 2.1 access token.
+    /// Onboard a new **human** participant: provisions a TDIP `did:tenzro:human:*`
+    /// identity rooted in the caller's ML-DSA-65 and SLH-DSA-SHAKE-192s keys, a
+    /// permissionless wallet, and returns an OAuth 2.1 access token.
     ///
-    /// The node only onboards a caller that proves it holds the passkey. This
-    /// method requests the `enroll_passkey` custody challenge for exactly that
-    /// passkey and hands it to `authorize`, which has the authenticator sign
-    /// its `webauthn_challenge` and returns the [`CustodyAuthorization`]. The
-    /// SDK never sees the private key.
+    /// The keys are made on the person's device, their seeds derived or
+    /// unwrapped with their passkey's PRF output. The node only onboards a
+    /// caller that proves it holds them: this method requests the `enroll_key`
+    /// custody challenge for exactly that key and hands it to `authorize`,
+    /// which signs the challenge digest with the keys and returns the
+    /// [`CustodyAuthorization`]. The SDK never sees the private key.
     ///
     /// # Arguments
     ///
     /// * `display_name` — human-readable label surfaced in approver UIs.
-    /// * `credential_id_hex` — the passkey's credential id.
-    /// * `public_key_hex` — the passkey's P-256 public key, raw `x || y` or
-    ///   SEC1 uncompressed (`04 || x || y`).
-    /// * `dpop_jkt` — optional RFC 7638 JWK thumbprint of the holder's Ed25519
+    /// * `credential_id_hex` — the credential id of the passkey that unlocks
+    ///   the keys.
+    /// * `public_key_hex` — the ML-DSA-65 public key (1952 bytes), hex.
+    /// * `slh_dsa_public_key_hex` — the SLH-DSA-SHAKE-192s public key
+    ///   (48 bytes), hex.
+    /// * `dpop_jkt` — optional RFC 7638 JWK thumbprint of the holder's DPoP
     ///   public key. If supplied, the issued JWT is DPoP-bound to that key
     ///   and every subsequent privileged call must accompany the bearer with
     ///   a fresh DPoP proof signed by the same key. Strongly recommended.
-    /// * `authorize` — signs the issued challenge on the caller's
-    ///   authenticator; its `credential_id_hex` must be `credential_id_hex`.
+    /// * `authorize` — signs the issued challenge with the account key; its
+    ///   `credential_id_hex` must be `credential_id_hex`.
     pub async fn onboard_human<F, Fut>(
         &self,
         display_name: &str,
         credential_id_hex: &str,
         public_key_hex: &str,
+        slh_dsa_public_key_hex: &str,
         dpop_jkt: Option<&str>,
         authorize: F,
     ) -> SdkResult<OnboardSession>
@@ -244,25 +245,31 @@ impl AuthClient {
     {
         let credential_id = decode_hex_field("credential_id_hex", credential_id_hex)?;
         let public_key = decode_hex_field("public_key_hex", public_key_hex)?;
-        let passkey_xy = match public_key.len() {
-            64 => public_key.as_slice(),
-            65 if public_key[0] == 0x04 => &public_key[1..],
-            n => {
-                return Err(SdkError::InvalidParameter(format!(
-                    "public_key_hex must be a raw 64-byte or SEC1 65-byte P-256 key, got {n} bytes"
-                )));
-            }
-        };
+        if public_key.len() != crate::wallet::ML_DSA_65_VK_LEN {
+            return Err(SdkError::InvalidParameter(format!(
+                "public_key_hex must be a {}-byte ML-DSA-65 key, got {} bytes",
+                crate::wallet::ML_DSA_65_VK_LEN,
+                public_key.len()
+            )));
+        }
+        let slh_dsa_key = decode_hex_field("slh_dsa_public_key_hex", slh_dsa_public_key_hex)?;
+        if slh_dsa_key.len() != crate::wallet::SLH_DSA_VK_LEN {
+            return Err(SdkError::InvalidParameter(format!(
+                "slh_dsa_public_key_hex must be a {}-byte SLH-DSA-SHAKE-192s key, got {} bytes",
+                crate::wallet::SLH_DSA_VK_LEN,
+                slh_dsa_key.len()
+            )));
+        }
 
-        // The challenge names the passkey being enrolled and binds its
+        // The challenge names the key being enrolled and binds its
         // credential id, so it cannot enrol another credential.
         let challenge: CustodyChallengeResponse = self
             .rpc
             .call(
                 "tenzro_createCustodyChallenge",
                 serde_json::to_value(CustodyChallengeParams {
-                    account_address: hex::encode(passkey_xy),
-                    operation: CustodyOperation::EnrollPasskey,
+                    account_address: hex::encode(&public_key),
+                    operation: CustodyOperation::EnrollKey,
                     target_hex: Some(hex::encode(&credential_id)),
                 })?,
             )
@@ -272,7 +279,8 @@ impl AuthClient {
         let mut params = serde_json::json!({
             "display_name": display_name,
             "credential_id": hex::encode(&credential_id),
-            "public_key": hex::encode(passkey_xy),
+            "public_key": hex::encode(&public_key),
+            "slh_dsa_public_key": hex::encode(&slh_dsa_key),
             "authorization": authorization,
         });
         if let Some(jkt) = dpop_jkt {
@@ -410,7 +418,7 @@ impl AuthClient {
     /// never exceed what it paid.
     pub async fn refund_payment(
         &self,
-        signer: &dyn crate::wallet::HybridSigner,
+        signer: &dyn crate::wallet::AccountSigner,
         pay_ref: &str,
         amount: u128,
     ) -> SdkResult<serde_json::Value> {
@@ -424,7 +432,7 @@ impl AuthClient {
     /// signs locally.
     pub async fn set_payee_split(
         &self,
-        signer: &dyn crate::wallet::HybridSigner,
+        signer: &dyn crate::wallet::AccountSigner,
         rule: Option<serde_json::Value>,
     ) -> SdkResult<serde_json::Value> {
         self.send_payment_op(signer, serde_json::json!({ "set_split": { "rule": rule } }))
@@ -433,7 +441,7 @@ impl AuthClient {
 
     async fn send_payment_op(
         &self,
-        signer: &dyn crate::wallet::HybridSigner,
+        signer: &dyn crate::wallet::AccountSigner,
         op: serde_json::Value,
     ) -> SdkResult<serde_json::Value> {
         use crate::typed_tx::{TxKind, TypedTransaction, TypedTxClient};
@@ -546,7 +554,7 @@ impl AuthClient {
     #[allow(clippy::too_many_arguments)]
     pub async fn revoke_identity<F, Fut>(
         &self,
-        signer: &dyn crate::wallet::HybridSigner,
+        signer: &dyn crate::wallet::AccountSigner,
         account_address: &str,
         did: &str,
         approver_did: Option<&str>,
@@ -886,12 +894,10 @@ pub struct AgentStepUp {
     pub account: String,
     /// The challenge nonce, 16 bytes, hex.
     pub nonce: String,
-    /// The root's P-256 key, `x || y`, hex.
+    /// The root's ML-DSA-65 key, hex.
     pub root_public_key: String,
-    /// The root's composite signature over the challenge digest under the
-    /// account-owner context: `{"classical": {"form": "web_authn", ...}}`
-    /// from a passkey, `{"classical": {"form": "raw", ...}, "pq": ...}` from
-    /// a TPM or Secure Enclave.
+    /// The root's account signature over the challenge digest under the
+    /// account-owner context: `{"ml_dsa": hex, "slh_dsa": hex?}`.
     pub signature: serde_json::Value,
 }
 
@@ -973,13 +979,10 @@ pub struct RevokeResponse {
 /// in a `RevokeIdentity` transaction carries it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RootApproval {
-    /// The root's P-256 key, `x || y` (64 bytes).
+    /// The root's ML-DSA-65 key (1952 bytes).
     pub root_public_key: Vec<u8>,
-    /// The composite signature: a passkey's WebAuthn assertion
-    /// (`{"classical": {"form": "web_authn", "authenticator_data", "client_data_json",
-    /// "signature"}}`, hex fields) or a machine's raw hardware signature
-    /// (`{"classical": {"form": "raw", "signature"}, "pq"}`), over the
-    /// challenge under the account-owner context.
+    /// The root's account signature (`{"ml_dsa": hex, "slh_dsa": hex?}`) over
+    /// the challenge under the account-owner context.
     pub signature: serde_json::Value,
 }
 
@@ -1159,7 +1162,7 @@ mod root_ballot_tests {
             governance_ballot_digest(13380, &[0x11; 32], &[0xab; 32], true, &[0x22; 32], &[5; 16]);
         assert_eq!(
             hex::encode(digest),
-            "cb7ff4bed1bbc009122add80adb1a59663fa621e7234251e9017c53f8bbb0192"
+            "abd80d4f82e156035c7fb34ff7eb4709bceaa3df026d5f354900bcbaad11d4f1"
         );
     }
 }

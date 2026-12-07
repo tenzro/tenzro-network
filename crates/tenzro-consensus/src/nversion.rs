@@ -4,7 +4,7 @@
 //! RustCrypto ML-DSA-65 verifier, the one the finality prover also runs.
 //! Before a validator counts a vote or accepts a certificate it asks the
 //! formally verified `libcrux-ml-dsa` the same question for every ML-DSA-65
-//! leg the object carries. When the two implementations answer differently
+//! signature the object carries. When the two implementations answer differently
 //! the object is refused and the core halts (see `Core::on_disagreement`):
 //! a signature one implementation accepts and the other refuses is an attack
 //! on one of them or a bug in one of them, and going on would let validators
@@ -12,7 +12,7 @@
 
 use tenzro_finality::checkpoint::{CHECKPOINT_VOTE_DOMAIN, Certificate};
 use tenzro_finality::key::{
-    CompositeSignature, ValidatorPublicKey, message_representative, ml_dsa_context, verify_ml_dsa,
+    ValidatorSignature, ValidatorPublicKey, message_representative, ml_dsa_context, verify_ml_dsa,
 };
 use tenzro_finality::session::{SESSION_CERTIFICATE_DOMAIN, SessionBook, certificate_message};
 
@@ -20,27 +20,27 @@ use crate::checkpoint::CheckpointVote;
 use crate::committee::Committee;
 use crate::session::SessionCertificate;
 
-/// One implementation's verdict on an ML-DSA-65 leg: public key, message
+/// One implementation's verdict on an ML-DSA-65 signature: public key, message
 /// representative, signature.
-pub(crate) type MlDsaLeg = fn(&[u8], &[u8], &[u8]) -> bool;
+pub(crate) type MlDsaVerify = fn(&[u8], &[u8], &[u8]) -> bool;
 
-/// The two ML-DSA-65 implementations a validator checks every leg with.
+/// The two ML-DSA-65 implementations a validator checks every signature with.
 #[derive(Clone, Copy)]
 pub(crate) struct Verifiers {
-    pub(crate) primary: MlDsaLeg,
-    pub(crate) second: MlDsaLeg,
+    pub(crate) primary: MlDsaVerify,
+    pub(crate) second: MlDsaVerify,
 }
 
 impl Default for Verifiers {
     fn default() -> Self {
         Self {
             primary: verify_ml_dsa,
-            second: libcrux_leg,
+            second: libcrux_verify,
         }
     }
 }
 
-fn libcrux_leg(public_key: &[u8], representative: &[u8], signature: &[u8]) -> bool {
+fn libcrux_verify(public_key: &[u8], representative: &[u8], signature: &[u8]) -> bool {
     tenzro_crypto::pq::libcrux_ml_dsa_verify(
         public_key,
         ml_dsa_context(),
@@ -51,14 +51,14 @@ fn libcrux_leg(public_key: &[u8], representative: &[u8], signature: &[u8]) -> bo
 }
 
 impl Verifiers {
-    /// Whether both implementations give one verdict on the ML-DSA-65 leg of
+    /// Whether both implementations give one verdict on the signature
     /// `sig` by `key`, made for `domain` over `message`.
     fn agree(
         &self,
         key: &ValidatorPublicKey,
         domain: &[u8],
         message: &[u8],
-        sig: &CompositeSignature,
+        sig: &ValidatorSignature,
     ) -> bool {
         // A domain too long for a context makes every verifier refuse.
         let Some(rep) = message_representative(domain, message) else {
@@ -87,7 +87,7 @@ impl Verifiers {
         )
     }
 
-    /// Whether both agree on every ML-DSA-65 leg of a vote: its session
+    /// Whether both agree on every signature of a vote: its session
     /// certificate's and the session key's over the checkpoint.
     pub(crate) fn vote_agrees(&self, committee: &Committee, vote: &CheckpointVote) -> bool {
         self.session_agrees(committee, &vote.signature.session)

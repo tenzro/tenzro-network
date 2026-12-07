@@ -4,11 +4,11 @@
 //! under a controller is one), so the request carries `did_envelope`: the
 //! DID's signature over the method name and a hash of every other parameter.
 //! The node rebuilds the same bytes and checks the signature against the key
-//! the DID resolves to. The signature comes from a [`HybridSigner`] over the
+//! the DID resolves to. The signature comes from a [`AccountSigner`] over the
 //! hardware; the SDK never holds a private key.
 
 use crate::error::{SdkError, SdkResult};
-use crate::wallet::{HybridSigner, composite_message_representative, composite_signature_json};
+use crate::wallet::{AccountSigner, sign_account};
 use sha2::{Digest, Sha256};
 
 /// Signature context of a DID envelope.
@@ -92,7 +92,7 @@ impl DidEnvelopeFields {
 
     /// The hex header value the node takes as `did_envelope`: `did` and
     /// `method` length-prefixed, `params_hash`, `timestamp_ms`, `nonce`, then
-    /// the JSON of the composite `signature`, length-prefixed.
+    /// the JSON of the account `signature`, length-prefixed.
     pub fn header(&self, signature: &serde_json::Value) -> SdkResult<String> {
         let sig = serde_json::to_vec(signature)
             .map_err(|e| SdkError::InvalidParameter(format!("envelope signature: {e}")))?;
@@ -113,7 +113,7 @@ impl DidEnvelopeFields {
 /// `did`'s envelope, signed by `signer`, authorizing `method` over every
 /// field of `params` but `did_envelope`, at `timestamp_ms` with `nonce`.
 pub async fn sign_request_envelope_at(
-    signer: &dyn HybridSigner,
+    signer: &dyn AccountSigner,
     did: &str,
     method: &str,
     params: &serde_json::Value,
@@ -127,16 +127,14 @@ pub async fn sign_request_envelope_at(
         timestamp_ms,
         nonce,
     };
-    let m_prime = composite_message_representative(DID_ENVELOPE_CONTEXT, &fields.preimage());
-    let (p256, pq) = signer.sign_composite(&m_prime).await?;
-    fields.header(&composite_signature_json(&p256, pq.as_deref()))
+    fields.header(&sign_account(signer, DID_ENVELOPE_CONTEXT, &fields.preimage()).await?)
 }
 
 /// `params` with `did_envelope` set: `did`'s envelope, signed now by
 /// `signer`, authorizing `method` over every other field. `signer` must hold
 /// the key `did` resolves to on the node.
 pub async fn with_request_envelope(
-    signer: &dyn HybridSigner,
+    signer: &dyn AccountSigner,
     did: &str,
     method: &str,
     mut params: serde_json::Value,
@@ -176,28 +174,25 @@ mod tests {
     pub(crate) struct VectorSigner(pub serde_json::Value);
 
     #[async_trait]
-    impl HybridSigner for VectorSigner {
-        fn p256_public_key(&self) -> [u8; 64] {
-            bytes(&self.0, "controller_public_key").try_into().unwrap()
+    impl AccountSigner for VectorSigner {
+        fn ml_dsa_public_key(&self) -> Vec<u8> {
+            bytes(&self.0, "controller_public_key")
         }
-        fn ml_dsa_public_key(&self) -> Option<Vec<u8>> {
+        fn slh_dsa_public_key(&self) -> Option<Vec<u8>> {
             None
         }
-        async fn sign_composite(&self, m_prime: &[u8]) -> SdkResult<([u8; 64], Option<Vec<u8>>)> {
+        async fn sign_ml_dsa(&self, m_prime: &[u8]) -> SdkResult<Vec<u8>> {
             assert_eq!(hex::encode(m_prime), self.0["m_prime"].as_str().unwrap());
-            let rs = hex::decode(
-                self.0["signature"]["classical"]["signature"]
-                    .as_str()
-                    .unwrap(),
-            )
-            .unwrap();
-            Ok((rs.try_into().unwrap(), None))
+            Ok(hex::decode(self.0["signature"]["ml_dsa"].as_str().unwrap()).unwrap())
         }
-        async fn sign_ml_dsa_leg(&self, _m_prime: &[u8]) -> SdkResult<Vec<u8>> {
-            unreachable!("this signer holds no ML-DSA-65 key")
+        async fn sign_slh_dsa(&self, _m_prime: &[u8]) -> SdkResult<Vec<u8>> {
+            unreachable!("this signer holds no SLH-DSA key")
         }
-        async fn sign_p256(&self, _message: &[u8]) -> SdkResult<[u8; 64]> {
-            unreachable!("an envelope is a composite signature")
+        fn external_public_key(&self) -> [u8; 64] {
+            unreachable!("an envelope is an account signature")
+        }
+        async fn sign_external(&self, _data: &[u8]) -> SdkResult<[u8; 64]> {
+            unreachable!("an envelope is an account signature")
         }
     }
 
@@ -222,7 +217,7 @@ mod tests {
         assert_eq!(fields.params_hash.to_vec(), bytes(&v, "params_hash"));
         assert_eq!(fields.preimage(), bytes(&v, "preimage"));
         assert_eq!(
-            composite_message_representative(DID_ENVELOPE_CONTEXT, &fields.preimage()),
+            crate::wallet::message_representative(DID_ENVELOPE_CONTEXT, &fields.preimage()),
             bytes(&v, "m_prime")
         );
         assert_eq!(

@@ -1,9 +1,9 @@
 import { RpcClient } from "@tenzro/core";
-import type { HybridSigner } from "@tenzro/core";
+import type { AccountSigner } from "@tenzro/core";
 import {
   ACCOUNT_OWNER_SIGNATURE_CONTEXT,
-  compositeMessageRepresentative,
-  compositeSignatureJson,
+  messageRepresentative,
+  accountSignatureJson,
 } from "@tenzro/core";
 import {
   PaymentChallenge,
@@ -88,20 +88,20 @@ export class PaymentClient {
    * signs the preference change under the account-owner context.
    */
   async setSettlementPreference<T = unknown>(
-    signer: HybridSigner,
+    signer: AccountSigner,
     payeeDid: string,
     asset: "tnzo" | "keep_inbound",
   ): Promise<T> {
     const timestampMs = Date.now();
     const preimage = settlementPreferencePreimage(payeeDid, asset, timestampMs);
-    const mPrime = await compositeMessageRepresentative(ACCOUNT_OWNER_SIGNATURE_CONTEXT, preimage);
-    const [p256, pq] = await signer.signComposite(mPrime);
+    const mPrime = await messageRepresentative(ACCOUNT_OWNER_SIGNATURE_CONTEXT, preimage);
+    const legs = await signer.signAccount(mPrime);
     return this.rpc.call<T>("tenzro_setSettlementPreference", {
       payee_did: payeeDid,
       asset,
       timestamp_ms: timestampMs,
-      public_key: Array.from(signer.p256PublicKey(), (b) => b.toString(16).padStart(2, "0")).join(""),
-      signature: compositeSignatureJson(p256, pq),
+      public_key: Array.from(signer.mlDsaPublicKey(), (b) => b.toString(16).padStart(2, "0")).join(""),
+      signature: accountSignatureJson(legs),
     });
   }
 

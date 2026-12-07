@@ -24,7 +24,7 @@ The `tenzro-model` crate provides the core infrastructure for managing AI models
 - Health monitoring with heartbeat mechanism and circuit breaker integration
 - Provider ranking and scoring
 - TEE provider tracking
-- Authenticated gossip announcements: model and provider registrations are Ed25519-signed and verified on ingest; a model announcement advertises `weights_sha256` (a streaming SHA-256 of the served on-disk weights) inside the signed payload so consumers can detect weight substitution
+- Authenticated gossip announcements: announcements are signed in a hardware batch (ML-DSA-65) and verified on ingest; a model announcement advertises `weights_sha256` (a streaming SHA-256 of the served on-disk weights) inside the signed payload so consumers can detect weight substitution
 
 ### Inference Routing
 
@@ -129,11 +129,11 @@ During generation the provider records, per output token, the top-k raw logits (
 
 ### SLA Probes
 
-`SlaManager::issue_probe` gives validators a liveness challenge for staked providers that cannot be selectively targeted. The validator generates a VRF proof over `epoch || round || provider_did` with its own Ed25519-compatible VRF key and folds the 64-byte output into a per-provider challenge nonce, so anyone holding the validator's VRF public key can confirm the nonce matches the tuple — no grinding, and no forging a challenge after the response was sampled. Providers reply with an Ed25519 signature over the canonical payload. Misses, signature failures, and past-deadline responses score as unavailable; the validator's per-epoch tally becomes its `SlaAttest` outcome, and a provider the bonded stake freezes unavailable pays the governed penalty out of its compute bond in consensus. The crate owns the protocol types, the VRF derivation, and the fault detector; transport is wired at the node layer.
+`SlaManager::issue_probe` gives validators a liveness challenge for staked providers that cannot be selectively targeted. The validator generates a VRF proof over `epoch || round || provider_did` with its own Ed25519-compatible VRF key and folds the 64-byte output into a per-provider challenge nonce, so anyone holding the validator's VRF public key can confirm the nonce matches the tuple — no grinding, and no forging a challenge after the response was sampled. Providers reply with a batch signature (ML-DSA-65) over the canonical payload. Misses, signature failures, and past-deadline responses score as unavailable; the validator's per-epoch tally becomes its `SlaAttest` outcome, and a provider the bonded stake freezes unavailable pays the governed penalty out of its compute bond in consensus. The crate owns the protocol types, the VRF derivation, and the fault detector; transport is wired at the node layer.
 
 ### Provenance and Jurisdiction Receipts
 
-`provenance` signs a statement binding an inference result to the model, weights hash, and serving key. `jurisdiction` mirrors it for locality: a request may pin `parameters.custom["jurisdiction"]` to ISO 3166-1 alpha-2 country codes and bloc tokens, the router hard-filters to providers whose declared `JurisdictionClaim` satisfies the pin, and the serving node returns a signed `JurisdictionReceipt` binding the claim to the exact request and response byte hashes. A receipt is an attestation-bound claim, not a geolocation proof: the signature proves which key and — through `attestation_hash` — which enclave made the claim, and reputation and slashing punish false declarations. Both modules expose a pluggable signer trait, an in-process Ed25519 implementation, and offline verification helpers.
+`provenance` signs a statement binding an inference result to the model, weights hash, and serving key. `jurisdiction` mirrors it for locality: a request may pin `parameters.custom["jurisdiction"]` to ISO 3166-1 alpha-2 country codes and bloc tokens, the router hard-filters to providers whose declared `JurisdictionClaim` satisfies the pin, and the serving node returns a signed `JurisdictionReceipt` binding the claim to the exact request and response byte hashes. A receipt is an attestation-bound claim, not a geolocation proof: the signature proves which key and — through `attestation_hash` — which enclave made the claim, and reputation and slashing punish false declarations. Both modules expose a pluggable signer trait, an in-process ML-DSA-65 implementation, and offline verification helpers.
 
 ### LAN Clustering — Layer-Wise Pipeline Parallelism
 

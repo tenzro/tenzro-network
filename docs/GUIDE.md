@@ -65,7 +65,7 @@ println!("{} {}", local.get_chain_id().await?, local.get_balance(address).await?
 Every method the node serves has a named binding in each SDK and is also
 reachable by name through the gateway; see [SURFACES.md](SURFACES.md). The SDK
 never signs with a software key: transactions are signed by the machine's TPM
-or Secure Enclave, or by a passkey in a browser.
+or Secure Enclave, or in a browser by an ML-DSA-65 key derived from a passkey (WebAuthn PRF).
 
 ## Quickstart: a local developer chain
 
@@ -191,11 +191,11 @@ tenzro chat
 To earn from network demand instead of just consuming it, run a node and
 become a provider in one command — see §4.3.
 
-Every account signs with a P-256 key and an ML-DSA-65 key together, and the
-network requires both legs. A new account's first transaction enrols the
-hardware's ML-DSA-65 key (the SDKs' `sendEnrolling` / `send_enrolling` do this on
-the first send; to do it on its own, `tenzro pq-hybrid enroll`); until then the
-account signs nothing else. See
+Every account signs with an ML-DSA-65 key, and the account address derives
+from that key, so there is nothing to enrol before the first transaction. An
+account may also enrol an SLH-DSA-SHAKE-192s key as an optional second key
+(`tenzro account-keys enroll`, RPC `tenzro_enrollAccountKey`); once enrolled,
+every transaction of the account needs both signatures. See
 [PQ-AND-AI-SAFETY.md](PQ-AND-AI-SAFETY.md).
 
 Public endpoints:
@@ -531,9 +531,9 @@ curl -X POST http://localhost:8545 \
 
 Ctrl+C or `kill -TERM <pid>`. The node drains pending RPC requests, flushes RocksDB with fsync, and persists agent/swarm state before exit.
 
-**Your identity is in hardware.** A node's P-256 keys live inside its TPM 2.0 or
-Secure Enclave. Its Ed25519, ML-DSA-65 and X25519 keys, which that
-hardware cannot hold, are derived from a TPM or enclave key at the moment they
+**Your identity is in hardware.** A node's root secret lives inside its TPM 2.0 or
+Secure Enclave. Its ML-DSA-65 and SLH-DSA-SHAKE-192s machine keys, which that
+hardware cannot hold (unless the TPM implements ML-DSA), are derived from it at the moment they
 sign and wiped afterwards; `tenzro-node init` only prints their public halves
 for genesis. The data directory holds chain state and public records, never
 keys. On Linux the TPM root is usable only with a fresh signature, made inside
@@ -626,7 +626,7 @@ tenzro setup --path local --network-name lab --yes
 ```
 
 This derives the validator's keys from the machine's hardware root (its TPM
-2.0 or Secure Enclave; your passkey controls the operator account but never holds the key), assembles a schema-v1 `genesis.toml`
+2.0 or Secure Enclave; your passkey unlocks the operator account's keys but never holds a validator key), assembles a schema-v1 `genesis.toml`
 with your node as the founding validator plus a funded account, and writes
 a service unit (launchd plist on macOS, systemd unit on Linux) into the data
 directory. It then prints three things:
@@ -833,16 +833,17 @@ domain as coming from a staked provider.
 Building the wallet itself takes the SDK alone; no other provider is involved
 and none can sign for your users. With the TypeScript SDK (`tenzro-sdk`):
 
-1. Register a passkey on your domain with WebAuthn. Take its key with
-   `rawP256(publicKey)` and its model and sync flags with
-   `registrationFacts(authenticatorData)`; these form the `KeystoreAnchor`
-   of a new account or the `KeystoreCredential` of a linked one.
+1. Register a passkey on your domain with WebAuthn and derive the account's
+   ML-DSA-65 key from its PRF output in the browser (`@noble/post-quantum`).
+   The key, with the passkey's model and sync flags
+   (`registrationFacts(authenticatorData)`), forms the `KeystoreAnchor`
+   of a new account or the `KeystoreCredential` of a linked one (SDK helper
+   names for the key step: unverified).
 2. Build a change with `KeystoreClient.prepare(account, op)`, have the
-   account's passkeys approve it with `approve(update, signer)` and a passkey
-   being linked prove possession with `prove(update, signer)`, each signer a
-   WebAuthn passkey. A flow that drives WebAuthn itself asks the passkey to
-   sign `passkeyChallenge(digest)`, where `digest` is
-   `keystoreDigest(chain_id, account, previous_commitment, op)` over the
+   account's keys approve it with `approve(update, signer)` and a key
+   being linked prove possession with `prove(update, signer)`, each signer an
+   ML-DSA-65 key a passkey unlocks, signing under the account-owner context the
+   digest `keystoreDigest(chain_id, account, previous_commitment, op)` over the
    update's fields. A change names the chain it is for (`prepare` takes the
    node's `eth_chainId`); a chain refuses a change approved for another.
 3. Send it with `KeystoreClient.send`: from the account itself once it holds a
@@ -1300,7 +1301,7 @@ Logs go to stderr in human-readable format. Pipe to `jq` for structured filterin
 
 ### 13.1 Key material
 
-- The wallet is permissionless and no custody is held: every private key lives in the holder's own hardware — a passkey (WebAuthn) for a human, a TPM 2.0 or Apple Secure Enclave for a node — and never leaves it, so neither the network nor any file holds the secret. No key is ever written to disk, placed in configuration or an environment variable, or sent in an RPC. The hardware root is the wallet; losing it is unrecoverable, so guard it accordingly.
+- The wallet is permissionless and no custody is held: every private key lives in the holder's own hardware — a passkey (WebAuthn PRF derives the ML-DSA-65 key) for a human, a TPM 2.0 or Apple Secure Enclave for a node — and never leaves it, so neither the network nor any file holds the secret. No key is ever written to disk, placed in configuration or an environment variable, or sent in an RPC. The hardware root is the wallet; losing it is unrecoverable, so guard it accordingly.
 
 ### 13.2 RPC exposure
 

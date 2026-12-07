@@ -502,15 +502,14 @@ mod tests {
     const CONTROLLER: &str = "did:tenzro:human:abc";
     const MACHINE: &str = "did:tenzro:machine:node";
 
-    fn node_key() -> p256::ecdsa::SigningKey {
-        p256::ecdsa::SigningKey::from_bytes(&[7u8; 32].into()).unwrap()
+    fn node_key() -> tenzro_crypto::pq::MlDsaSigningKey {
+        tenzro_crypto::pq::MlDsaSigningKey::from_seed(&[7u8; 32]).unwrap()
     }
 
     /// An agent allowed to "call" on the EVM, up to 2 TNZO
     /// a transaction, with a funded wallet and bond. Returns its DID.
     fn agent(state: &mut StateAdapter) -> String {
         let did = tenzro_types::agent_terms::agent_did(CONTROLLER, "buyer").unwrap();
-        let point = node_key().verifying_key().to_sec1_point(false);
         let terms = AgentTerms {
             controller_did: CONTROLLER.into(),
             agent_name: "buyer".into(),
@@ -525,7 +524,7 @@ mod tests {
             serving_nodes: vec![ServingNode {
                 machine_did: MACHINE.into(),
                 operator_did: "did:tenzro:human:op".into(),
-                dpop_public_key: hex::encode(&point.as_bytes()[1..]),
+                node_public_key: hex::encode(node_key().verifying_key_bytes()),
                 dpop_jkt: String::new(),
                 key_certification: String::new(),
                 sealing_public_key: String::new(),
@@ -542,7 +541,7 @@ mod tests {
             &did,
             &agent_terms::StoredAgentTerms {
                 terms,
-                root: tenzro_types::agent_terms::RootKind::Passkey,
+                root: tenzro_types::agent_terms::RootKind::Human,
                 version: 1,
                 approval_digest: String::new(),
                 updated_at_ms: 0,
@@ -573,7 +572,6 @@ mod tests {
         calls: Vec<VmCall>,
         nonce: u64,
     ) -> VmTransaction {
-        use p256::ecdsa::signature::hazmat::PrehashSigner;
         let action = AgentAction {
             asset: None,
             usd_e6: 0,
@@ -595,12 +593,12 @@ mod tests {
             tainted: false,
             step_up: None,
         };
-        let sig: p256::ecdsa::Signature = node_key().sign_prehash(&action.digest()).unwrap();
+        let sig = node_key().sign(tenzro_types::account_signature::AGENT_NODE_PQ_CONTEXT, &action.digest());
         let mut data = SELECTOR_AGENT_ACT.to_vec();
         data.extend_from_slice(
             &serde_json::to_vec(&serde_json::json!({
                 "action": action,
-                "signature": sig.to_bytes().to_vec(),
+                "signature": sig,
             }))
             .unwrap(),
         );
@@ -798,7 +796,6 @@ mod tests {
     /// share leaves supply, and the block's value check must see it declared.
     #[tokio::test]
     async fn an_agents_payment_settles_in_a_block_with_its_fee_burned() {
-        use p256::ecdsa::signature::hazmat::PrehashSigner;
         let rt = MultiVmRuntime::new(VmConfig::default()).await.unwrap();
         let mut state = StateAdapter::new();
         let did = paying_agent(&mut state);
@@ -830,12 +827,12 @@ mod tests {
             tainted: false,
             step_up: None,
         };
-        let sig: p256::ecdsa::Signature = node_key().sign_prehash(&action.digest()).unwrap();
+        let sig = node_key().sign(tenzro_types::account_signature::AGENT_NODE_PQ_CONTEXT, &action.digest());
         let mut data = SELECTOR_AGENT_ACT.to_vec();
         data.extend_from_slice(
             &serde_json::to_vec(&serde_json::json!({
                 "action": action,
-                "signature": sig.to_bytes().to_vec(),
+                "signature": sig,
             }))
             .unwrap(),
         );

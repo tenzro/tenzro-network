@@ -169,6 +169,34 @@ impl TimeseriesRuntime {
             .get(model_id)
             .is_some_and(|m| m.takes_covariates())
     }
+
+    /// Run a forecast with covariates whose values over the forecast steps
+    /// are already known: `covariates[i]` is the covariate's past and
+    /// `known_future[i]` what is known of it ahead (empty when nothing is).
+    /// Refused by a model that does not read them.
+    pub async fn forecast_with_known_future(
+        &self,
+        model_id: &str,
+        history: Vec<f32>,
+        covariates: Vec<Vec<f32>>,
+        known_future: Vec<Vec<f32>>,
+        config: ForecastConfig,
+    ) -> Result<ForecastResult> {
+        self.models
+            .run(model_id, move |model| {
+                model
+                    .forecast_with_known_future(&history, &covariates, &known_future, &config)
+                    .map_err(ModelError::from)
+            })
+            .await
+    }
+
+    /// Whether a registered model reads covariates known ahead of time.
+    pub fn takes_known_future(&self, model_id: &str) -> bool {
+        self.models
+            .get(model_id)
+            .is_some_and(|m| m.takes_known_future())
+    }
 }
 
 #[cfg(test)]
@@ -257,6 +285,83 @@ mod tests {
         fn max_horizon(&self) -> usize {
             1024
         }
+    }
+
+    /// A mock that reads covariates known ahead: its forecast is the first
+    /// covariate's known future, so a test can see the values arrive whole
+    /// and in order.
+    struct ToldForecast;
+    impl ForecastModel for ToldForecast {
+        fn forecast(
+            &self,
+            _history: &[f32],
+            config: &ForecastConfig,
+        ) -> praecise_onnx::Result<ForecastResult> {
+            Ok(ForecastResult {
+                point: vec![0.0; config.horizon],
+                quantiles: Vec::new(),
+                quantile_levels: Vec::new(),
+                generation_time_ms: 0,
+            })
+        }
+        fn context_length(&self) -> usize {
+            512
+        }
+        fn max_horizon(&self) -> usize {
+            64
+        }
+        fn takes_known_future(&self) -> bool {
+            true
+        }
+        fn forecast_with_known_future(
+            &self,
+            _history: &[f32],
+            _covariates: &[Vec<f32>],
+            known_future: &[Vec<f32>],
+            _config: &ForecastConfig,
+        ) -> praecise_onnx::Result<ForecastResult> {
+            Ok(ForecastResult {
+                point: known_future.first().cloned().unwrap_or_default(),
+                quantiles: Vec::new(),
+                quantile_levels: Vec::new(),
+                generation_time_ms: 0,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn known_future_reaches_a_model_that_reads_it_and_is_refused_by_one_that_does_not() {
+        let rt = TimeseriesRuntime::new();
+        rt.register("told", Arc::new(ToldForecast)).unwrap();
+        rt.register("echo", Arc::new(EchoForecast)).unwrap();
+        assert!(rt.takes_known_future("told"));
+        assert!(!rt.takes_known_future("echo"));
+        assert!(!rt.takes_known_future("missing"));
+        let cfg = ForecastConfig {
+            horizon: 3,
+            ..Default::default()
+        };
+        let r = rt
+            .forecast_with_known_future(
+                "told",
+                vec![1.0; 16],
+                vec![vec![0.0; 16]],
+                vec![vec![5.0, 6.0, 7.0]],
+                cfg.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.point, vec![5.0, 6.0, 7.0]);
+        let refused = rt
+            .forecast_with_known_future(
+                "echo",
+                vec![1.0; 16],
+                vec![vec![0.0; 16]],
+                vec![vec![5.0]],
+                cfg,
+            )
+            .await;
+        assert!(refused.is_err());
     }
 
     #[tokio::test]

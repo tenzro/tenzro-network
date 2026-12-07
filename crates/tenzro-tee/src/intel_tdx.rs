@@ -185,14 +185,22 @@ async fn fetch_collateral(fmspc: &str, ca: &str) -> Result<dcap_qvl::QuoteCollat
     let pck_crl_issuer_chain = header(&resp, &["SGX-PCK-CRL-Issuer-Chain"])?;
     let pck_crl = resp.bytes().await.map_err(|e| err(e.to_string()))?.to_vec();
 
-    let resp = get(format!("{PCS_BASE}/tdx/certification/v4/tcb?fmspc={fmspc}")).await?;
+    // `update=early` is the newest TCB info. The default lags a TCB recovery
+    // by up to a year, and the verifier's minimum asks for the newest.
+    let resp = get(format!(
+        "{PCS_BASE}/tdx/certification/v4/tcb?fmspc={fmspc}&update=early"
+    ))
+    .await?;
     let tcb_info_issuer_chain = header(
         &resp,
         &["TCB-Info-Issuer-Chain", "SGX-TCB-Info-Issuer-Chain"],
     )?;
     let tcb: serde_json::Value = resp.json().await.map_err(|e| err(e.to_string()))?;
 
-    let resp = get(format!("{PCS_BASE}/tdx/certification/v4/qe/identity")).await?;
+    let resp = get(format!(
+        "{PCS_BASE}/tdx/certification/v4/qe/identity?update=early"
+    ))
+    .await?;
     let qe_identity_issuer_chain = header(&resp, &["SGX-Enclave-Identity-Issuer-Chain"])?;
     let qe: serde_json::Value = resp.json().await.map_err(|e| err(e.to_string()))?;
 

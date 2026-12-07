@@ -1,11 +1,17 @@
-//! Passkey-first wallet onboarding + custody RPC handlers.
+//! Account onboarding and custody RPC handlers.
 //!
-//! - **Enrollment** — `tenzro_enrollPasskey` checks a passkey's registration
-//!   and possession and returns the identity and account it derives. Nothing
-//!   about the account is stored by the node: until its first change the
-//!   account's keystore is the passkey alone, and every change after that is
+//! - **Enrolment** — `tenzro_enrollAccountKey` checks that the caller holds
+//!   the ML-DSA-65 key (and the SLH-DSA key of the identity root) it enrols
+//!   and returns the identity and account the key derives. The key is made on
+//!   the person's device, its seed derived or unwrapped with the PRF output
+//!   of their passkey; the passkey itself signs nothing the node accepts.
+//!   Nothing about the account is stored by the node: until its first change
+//!   the account's keystore is that key alone, and every change after that is
 //!   a `KeystoreUpdate` transaction held in consensus state (see
 //!   [`crate::keystore_rpc`]), so any linked device works through any node.
+//! - **Custody** — every custody change is approved by the ML-DSA-65
+//!   signature of a key the account's keystore links, over a challenge this
+//!   node issued. A passkey assertion approves nothing.
 //!
 
 use crate::node::TenzroNode;
@@ -13,14 +19,13 @@ use crate::rpc::JsonRpcError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
-use tenzro_crypto::composite::{
-    ClassicalProof, CompositePublicKey, CompositeSignature, SignatureContext,
+use tenzro_crypto::account_signature::{
+    AccountPublicKey, AccountSignature, SignatureContext, SlhDsaPolicy,
 };
-use tenzro_crypto::webauthn::WebAuthnAssertion;
 use tenzro_storage::{CF_VALIDATOR_MODULES, KvStore};
 use tenzro_types::admission::ExpiringMap;
 use tenzro_types::device_binding::CredentialProvenance;
-use tenzro_vm::PasskeySignature;
+use tenzro_vm::KeystoreSignature;
 
 /// The hardware key that integrity-tags rows persisted under
 /// `CF_VALIDATOR_MODULES` (auth sessions), so a row edited on disk or copied
@@ -28,6 +33,8 @@ use tenzro_vm::PasskeySignature;
 ///
 /// The tag is an ECDSA P-256 signature by a key created in and held by this
 /// machine's TPM or Secure Enclave, so no tag can be made without the chip.
+/// It seals rows this machine wrote for itself (hardware evidence that the
+/// row is its own); nothing on the network accepts it as authority.
 /// A host with neither cannot persist these rows at all.
 fn local_state_signer() -> Result<&'static dyn tenzro_device_key::HardwareSigner, &'static str> {
     use std::sync::OnceLock;
@@ -85,13 +92,12 @@ fn mac_verify(blob: &[u8]) -> Result<&[u8], &'static str> {
 // =============================================================================
 
 #[derive(Debug, Deserialize)]
-pub struct EnrollPasskeyRequest {
+pub struct EnrollAccountKeyRequest {
     /// Proof that the caller holds the keys being enrolled.
     ///
     /// Required. Both the DID and the smart-account address are pure functions
-    /// of the public key, so without this anyone who has seen a passkey's
-    /// public half could claim the identity it derives — see
-    /// [`require_key_possession`].
+    /// of the public key, so without this anyone who has seen a public key
+    /// could claim the identity it derives — see [`require_key_possession`].
     #[serde(default)]
     pub authorization: Option<CustodyAuthorization>,
     /// Optional display name (e.g. "Alice's iPhone"). Stored on the TDIP
@@ -99,21 +105,26 @@ pub struct EnrollPasskeyRequest {
     /// device list.
     #[serde(default)]
     pub display_name: Option<String>,
-    /// Raw 64-byte uncompressed P-256 public key (X || Y) or SEC1 65-byte
-    /// (0x04 || X || Y) or COSE_Key CBOR. All three forms accepted; the
-    /// node normalizes to raw `x || y` for the on-chain validator.
-    pub passkey_public_key_hex: String,
-    /// Opaque WebAuthn credential ID, which the platform authenticator
-    /// locates the credential by.
+    /// The ML-DSA-65 verifying key being enrolled (1952 bytes, hex): the key
+    /// that names the account and signs for it. Its seed is derived or
+    /// unwrapped on the person's device with their passkey's PRF output.
+    pub account_public_key_hex: String,
+    /// The SLH-DSA-SHAKE-192s verifying key of the identity (48 bytes, hex).
+    /// An identity root carries both keys, and both sign its enrolment and
+    /// its registration.
+    pub slh_dsa_public_key_hex: String,
+    /// The WebAuthn credential ID of the passkey that unlocks the key: the
+    /// name the keystore lists the key under, and how the device finds the
+    /// passkey again.
     pub credential_id_hex: String,
-    /// The registration's `authenticatorData`, hex: the `authData` of the
-    /// attestation object `navigator.credentials.create()` returned, or
-    /// `response.getAuthenticatorData()`. The node reads the credential's
-    /// AAGUID and backup flags from it, after checking it names this node's
-    /// relying party and the credential and key being enrolled. Required,
-    /// except for a further wallet (salt > 0) under an existing identity, whose
-    /// passkey is already enrolled on the identity's own account and keeps the
-    /// provenance recorded there.
+    /// The passkey registration's `authenticatorData`, hex: the `authData` of
+    /// the attestation object `navigator.credentials.create()` returned, or
+    /// `response.getAuthenticatorData()`. The node reads the passkey's AAGUID
+    /// and backup flags from it, after checking it names this relying party
+    /// and the credential. It is evidence about where the key is unlocked,
+    /// not authority. Required, except for a further wallet (salt > 0) under
+    /// an existing identity, whose key is already linked on the identity's
+    /// own account and keeps the provenance recorded there.
     #[serde(default)]
     pub registration_authenticator_data_hex: Option<String>,
     /// The relying party the passkey is registered on: the wallet provider's
@@ -127,33 +138,25 @@ pub struct EnrollPasskeyRequest {
     /// duplicated); enrolling that salt again returns that wallet.
     #[serde(default)]
     pub salt: u64,
-    /// The hardware ML-DSA-65 verifying key enrolled with the passkey, hex.
-    /// Required: `authorization` carries its signature over the same
-    /// challenge as the proof that the caller holds it, and passkey sign-in
-    /// checks the ML-DSA-65 leg against it.
-    #[serde(default)]
-    pub ml_dsa_public_key_hex: Option<String>,
     /// Registers the identity on chain, bound to its own account (salt 0):
-    /// the passkey's composite signature over the identity's registration
-    /// statement, context `IdentityRegistration`. The P-256 leg is a WebAuthn
-    /// assertion with user verification and the ML-DSA-65 leg is by the key
-    /// enrolled with the passkey. An enrolment without it returns the
-    /// statement as `registration_statement_hex` and the challenge the passkey
-    /// signs as `registration_webauthn_challenge`; an identity enrolled before
-    /// it registers on chain by enrolling again with it.
+    /// the signature of the enrolled keys, ML-DSA-65 and SLH-DSA, over the
+    /// identity's registration statement, context `IdentityRegistration`. An
+    /// enrolment without it returns the statement as
+    /// `registration_statement_hex`; an identity enrolled before it registers
+    /// on chain by enrolling again with it.
     #[serde(default)]
-    pub registration_proof: Option<tenzro_crypto::composite::CompositeSignature>,
+    pub registration_proof: Option<AccountSignature>,
 }
 
 #[derive(Debug, Serialize)]
-pub struct EnrollPasskeyResponse {
-    /// The human DID the passkey derives.
+pub struct EnrollAccountKeyResponse {
+    /// The human DID the ML-DSA-65 key derives.
     pub did: String,
     /// The account address it derives under the requested salt.
     pub smart_account_address: String,
     pub credential_id_hex: String,
     /// The account's keystore: the one on chain, or before its first change
-    /// the genesis record of this passkey.
+    /// the genesis record of this key.
     pub keystore: tenzro_types::keystore::KeystoreRecord,
     /// Commitment of `keystore`, hex: the `previous_commitment` the account's
     /// next `KeystoreUpdate` names.
@@ -169,12 +172,9 @@ pub struct EnrollPasskeyResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity_tx: Option<String>,
     /// While the identity is not on chain: the registration statement the
-    /// passkey signs to register it, hex.
+    /// enrolled keys sign to register it, hex.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registration_statement_hex: Option<String>,
-    /// The WebAuthn challenge for `registration_statement_hex`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub registration_webauthn_challenge: Option<String>,
 }
 
 // =============================================================================
@@ -223,26 +223,36 @@ pub(crate) fn custody_authorization_param(
         })
 }
 
-pub(crate) fn normalize_p256_pubkey_to_raw_xy(bytes: &[u8]) -> Result<[u8; 64], JsonRpcError> {
-    let xy = if bytes.len() == 64 {
-        let mut a = [0u8; 64];
-        a.copy_from_slice(bytes);
-        a
-    } else if bytes.len() == 65 && bytes[0] == 0x04 {
-        let mut a = [0u8; 64];
-        a.copy_from_slice(&bytes[1..]);
-        a
-    } else {
+/// An ML-DSA-65 account key from its hex form (1952 bytes).
+pub(crate) fn account_key_param(hex_key: &str) -> Result<Vec<u8>, JsonRpcError> {
+    let key = decode_hex(hex_key)?;
+    if key.len() != tenzro_crypto::ML_DSA_65_VK_LEN {
         return Err(JsonRpcError {
             code: -32602,
             message: format!(
-                "Unsupported P-256 public key form: expected raw 64 or SEC1 65-byte, got {}",
-                bytes.len()
+                "an account key is a {}-byte ML-DSA-65 verifying key, got {} bytes",
+                tenzro_crypto::ML_DSA_65_VK_LEN,
+                key.len()
             ),
             data: None,
         });
-    };
-    Ok(xy)
+    }
+    Ok(key)
+}
+
+/// The keys of an identity root from their hex forms: the ML-DSA-65 key
+/// (1952 bytes) and the SLH-DSA key (48 bytes).
+pub(crate) fn root_key_param(
+    ml_dsa_hex: &str,
+    slh_dsa_hex: &str,
+) -> Result<AccountPublicKey, JsonRpcError> {
+    AccountPublicKey::new(account_key_param(ml_dsa_hex)?, Some(decode_hex(slh_dsa_hex)?)).map_err(
+        |e| JsonRpcError {
+            code: -32602,
+            message: format!("the keys being enrolled: {e}"),
+            data: None,
+        },
+    )
 }
 
 fn now_ms() -> u64 {
@@ -254,36 +264,37 @@ fn now_ms() -> u64 {
 }
 
 // =============================================================================
-// Handler: tenzro_enrollPasskey
+// Handler: tenzro_enrollAccountKey
 // =============================================================================
 
-/// Enroll a passkey: check its registration and that the caller holds it,
-/// register the human identity it derives on first enrolment, and return the
-/// account it derives with that account's keystore.
+/// Enrol an account key: check that the caller holds it, register the human
+/// identity it derives on first enrolment, and return the account it derives
+/// with that account's keystore.
 ///
 /// Nothing about the account is stored here. Before its first change the
-/// account's keystore is this passkey alone; its first `KeystoreUpdate`
-/// carries the returned anchor and puts the keystore in consensus state.
-/// Enrolling a passkey an account's keystore no longer links is refused.
-pub(crate) async fn handle_enroll_passkey(
+/// account's keystore is this key alone; its first `KeystoreUpdate` carries
+/// the returned anchor and puts the keystore in consensus state. Enrolling a
+/// key an account's keystore no longer links is refused.
+pub(crate) async fn handle_enroll_account_key(
     node: &Arc<TenzroNode>,
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
     use tenzro_types::keystore::{KeystoreAnchor, KeystoreRecord, smart_account_address};
-    let req: EnrollPasskeyRequest = parse_params(params)?;
+    let req: EnrollAccountKeyRequest = parse_params(params)?;
     let internal = |message: &str| JsonRpcError {
         code: -32603,
         message: message.to_string(),
         data: None,
     };
     let validator = node
-        .webauthn_validator()
-        .ok_or_else(|| internal("WebAuthnValidator not initialized on this node"))?;
+        .keystore_validator()
+        .ok_or_else(|| internal("KeystoreValidator not initialized on this node"))?;
     let identity_registry = node
         .identity_registry()
         .ok_or_else(|| internal("IdentityRegistry not initialized"))?;
 
-    let p256_xy = normalize_p256_pubkey_to_raw_xy(&decode_hex(&req.passkey_public_key_hex)?)?;
+    let root_key = root_key_param(&req.account_public_key_hex, &req.slh_dsa_public_key_hex)?;
+    let account_key = root_key.ml_dsa.clone();
     let credential_id = decode_hex(&req.credential_id_hex)?;
     let rp_id = req
         .rp_id
@@ -296,26 +307,13 @@ pub(crate) async fn handle_enroll_passkey(
             data: None,
         });
     }
-    let ml_dsa_key = required_ml_dsa_key(req.ml_dsa_public_key_hex.as_deref())?;
-    let did = tenzro_identity::TenzroDid::from_passkey(&p256_xy);
+    let did = tenzro_identity::TenzroDid::from_human_key(&account_key);
     let did_string = did.to_string();
     let state = validator.state();
-    // A key already enrolled for this passkey on chain moves only by a signed
-    // rotation, never by a re-enrolment.
-    if validator
-        .enrolled_pq_key(&p256_xy)
-        .is_some_and(|enrolled| enrolled != ml_dsa_key)
-    {
-        return Err(JsonRpcError {
-            code: -32001,
-            message: "this passkey already has a different ML-DSA-65 key enrolled".to_string(),
-            data: None,
-        });
-    }
 
-    // Where the key lives: from the registration, checked against the
-    // credential and key being enrolled; or, without one, as a keystore of
-    // the identity on chain recorded it.
+    // Where the key is unlocked: from the passkey's registration, checked
+    // against the credential being enrolled; or, without one, as a keystore
+    // of the identity on chain recorded it.
     let provenance = match req.registration_authenticator_data_hex.as_deref() {
         Some(registration) => registration_provenance(
             &decode_hex(registration)?,
@@ -324,13 +322,16 @@ pub(crate) async fn handle_enroll_passkey(
                 Sha256::digest(rp_id.as_bytes()).into()
             },
             &credential_id,
-            &p256_xy,
         )?,
         None => tenzro_vm::keystore::accounts_of_did(&state, &did_string)
             .iter()
             .filter_map(|a| hex::decode(a).ok())
             .filter_map(|a| tenzro_vm::keystore::read_record(&state, &a))
-            .find_map(|r| r.credential_by_key(&p256_xy).filter(|c| c.rp_id == rp_id).map(|c| c.provenance_at()))
+            .find_map(|r| {
+                r.credential_by_key(&account_key)
+                    .filter(|c| c.rp_id == rp_id)
+                    .map(|c| c.provenance_at())
+            })
             .ok_or_else(|| JsonRpcError {
                 code: -32602,
                 message: "registration_authenticator_data_hex is required: send the authenticatorData from \
@@ -339,38 +340,27 @@ pub(crate) async fn handle_enroll_passkey(
                 data: None,
             })?,
     };
-    if let Some(auth) = req.authorization.as_ref() {
-        require_matching_backup_eligibility(&provenance, &auth.assertion.authenticator_data)?;
-    }
     // The identity and the account are both functions of the public key, so
     // nothing is returned for a key nobody proved they hold.
-    require_key_possession(
-        node,
-        &rp_id,
-        &p256_xy,
-        &credential_id,
-        &ml_dsa_key,
-        req.authorization,
-    )
-    .await?;
+    require_key_possession(node, &root_key, &credential_id, req.authorization).await?;
 
     let anchor = KeystoreAnchor {
         rp_id: rp_id.clone(),
         credential_id: credential_id.clone(),
-        public_key: p256_xy.to_vec(),
+        public_key: account_key.clone(),
         aaguid: provenance.aaguid.0.to_vec(),
         backup_eligible: provenance.backup_eligible,
         backup_state: provenance.backup_state,
         salt: req.salt,
     };
-    let address = smart_account_address(&p256_xy, &credential_id, req.salt);
+    let address = smart_account_address(&account_key, &credential_id, req.salt);
     let (keystore, anchor) = match tenzro_vm::keystore::read_record(&state, &address) {
         Some(record) => {
-            if record.credential_by_key(&p256_xy).is_none() {
+            if record.credential_by_key(&account_key).is_none() {
                 return Err(JsonRpcError {
                     code: -32001,
                     message: format!(
-                        "account 0x{} no longer links this passkey; link it again from a passkey the account \
+                        "account 0x{} no longer links this key; link it again from a key the account \
                          still has, or recover the account through its recovery signers",
                         hex::encode(address)
                     ),
@@ -389,12 +379,9 @@ pub(crate) async fn handle_enroll_passkey(
         let binding = tenzro_identity::WalletBinding {
             wallet_id: format!("0x{}", hex::encode(address)),
             address: tenzro_types::primitives::Address::new(wallet),
-            public_key: p256_xy.to_vec(),
-            pq_verifying_key: ml_dsa_key.clone(),
+            public_key: root_key.clone(),
         };
-        let display_name = req
-            .display_name
-            .unwrap_or_else(|| "Passkey User".to_string());
+        let display_name = req.display_name.unwrap_or_else(|| "User".to_string());
         identity_registry
             .register_human_with_binding(did, display_name, binding)
             .await
@@ -406,20 +393,17 @@ pub(crate) async fn handle_enroll_passkey(
                 format!("0x{}", hex::encode(address)),
             )],
         ) {
-            tracing::warn!(did = %did_string, error = %e, "passkey enroll: identity metadata write skipped");
+            tracing::warn!(did = %did_string, error = %e, "account key enrolment: identity metadata write skipped");
         }
     }
 
     let on_chain = if req.salt == 0 {
-        Some(
-            register_identity_on_chain(node, &rp_id, &p256_xy, &did_string, req.registration_proof)
-                .await?,
-        )
+        Some(register_identity_on_chain(node, &account_key, &did_string, req.registration_proof).await?)
     } else {
         None
     };
 
-    let resp = EnrollPasskeyResponse {
+    let resp = EnrollAccountKeyResponse {
         did: did_string,
         smart_account_address: format!("0x{}", hex::encode(address)),
         credential_id_hex: format!("0x{}", hex::encode(&credential_id)),
@@ -429,12 +413,6 @@ pub(crate) async fn handle_enroll_passkey(
         identity_on_chain: on_chain.as_ref().map(|o| o.registered),
         identity_tx: on_chain.as_ref().and_then(|o| o.tx.clone()),
         registration_statement_hex: on_chain.as_ref().and_then(|o| o.statement).map(hex::encode),
-        registration_webauthn_challenge: on_chain.as_ref().and_then(|o| o.statement).map(|s| {
-            tenzro_crypto::composite::webauthn_challenge(
-                tenzro_crypto::composite::SignatureContext::IdentityRegistration,
-                &s,
-            )
-        }),
     };
     serde_json::to_value(resp).map_err(|e| internal(&format!("serialize response: {e}")))
 }
@@ -449,17 +427,16 @@ struct OnChainIdentity {
     statement: Option<[u8; 32]>,
 }
 
-/// Registers the passkey identity `did` on chain with the wallet its record
-/// binds, when `proof` is the passkey's signature over the registration
-/// statement. Without a proof, returns the statement to sign.
+/// Registers the human identity `did` on chain with the wallet its record
+/// binds, when `proof` is the signature of its keys, ML-DSA-65 and SLH-DSA,
+/// over the registration statement. Without a proof, returns the statement
+/// to sign.
 async fn register_identity_on_chain(
     node: &Arc<TenzroNode>,
-    rp_id: &str,
-    p256_xy: &[u8; 64],
+    account_key: &[u8],
     did: &str,
-    proof: Option<tenzro_crypto::composite::CompositeSignature>,
+    proof: Option<AccountSignature>,
 ) -> Result<OnChainIdentity, JsonRpcError> {
-    use tenzro_crypto::composite::SignatureContext;
     use tenzro_types::identity::RegistrationProof;
     let refused = |message: String| JsonRpcError {
         code: -32001,
@@ -475,8 +452,8 @@ async fn register_identity_on_chain(
         .identity_registry()
         .ok_or_else(|| internal("IdentityRegistry not initialized".to_string()))?;
     let validator = node
-        .webauthn_validator()
-        .ok_or_else(|| internal("WebAuthnValidator not initialized on this node".to_string()))?;
+        .keystore_validator()
+        .ok_or_else(|| internal("KeystoreValidator not initialized on this node".to_string()))?;
     let identity = registry
         .resolve(did)
         .map_err(|e| internal(format!("identity {did}: {e}")))?;
@@ -491,11 +468,7 @@ async fn register_identity_on_chain(
         });
     }
     let unsigned = RegistrationProof::Hardware {
-        signature: tenzro_crypto::composite::CompositeSignature::classical(
-            tenzro_crypto::composite::ClassicalProof::Raw {
-                signature: Vec::new(),
-            },
-        ),
+        signature: AccountSignature::new(Vec::new()),
     };
     let mut payload = crate::node::identity_register_payload(&identity, "human", unsigned);
     let statement = tenzro_types::identity::registration_statement(&payload);
@@ -506,33 +479,33 @@ async fn register_identity_on_chain(
             statement: Some(statement),
         });
     };
-    if signature.pq.is_none() {
+    // An identity root is a long-lived object: its registration carries both
+    // signatures.
+    if signature.slh_dsa.is_none() {
         return Err(refused(
-            "registration_proof needs the ML-DSA-65 leg, by the key enrolled with the passkey, over \
-             registration_statement_hex"
+            "registration_proof needs the SLH-DSA signature of the identity's SLH-DSA key beside \
+             the ML-DSA-65 one, both over registration_statement_hex"
                 .to_string(),
         ));
     }
-    tenzro_crypto::composite::verify_classical_component_for(
-        rp_id,
-        p256_xy,
+    tenzro_crypto::account_signature::verify_ml_dsa_component(
+        account_key,
         SignatureContext::IdentityRegistration,
         &statement,
-        &signature.classical,
+        &signature.ml_dsa,
     )
     .map_err(|e| {
         refused(format!(
-            "registration_proof: the assertion is not by this passkey, with user verification, over \
+            "registration_proof: not the ML-DSA-65 signature of the enrolled key over \
              registration_statement_hex: {e}"
         ))
     })?;
     payload.proof = RegistrationProof::Hardware { signature };
-    let enrolled_pq = validator.enrolled_pq_key(p256_xy);
-    if !tenzro_tee::identity_evidence::registration_is_authorized(&payload, enrolled_pq.as_deref())
-    {
+    let enrolled = validator.enrolled_slh_dsa_key(account_key);
+    if !tenzro_tee::identity_evidence::registration_is_authorized(&payload, enrolled.as_deref()) {
         return Err(refused(
-            "registration_proof does not register this identity: the ML-DSA-65 leg must be by the key \
-             enrolled with the passkey, over registration_statement_hex"
+            "registration_proof does not register this identity: both of its keys must sign \
+             registration_statement_hex"
                 .to_string(),
         ));
     }
@@ -551,70 +524,40 @@ async fn register_identity_on_chain(
 // Custody signing context
 // =============================================================================
 
-/// The context custody approvals are signed under: both legs sign the
-/// composite representative of the custody challenge digest, and the WebAuthn
-/// challenge is [`custody_webauthn_challenge`] of it.
+/// The context custody approvals are signed under: the approving key signs
+/// the custody challenge digest.
 pub(crate) const CUSTODY_CONTEXT: SignatureContext = SignatureContext::AccountOwner;
-
-/// The WebAuthn challenge a passkey signs to approve the custody challenge
-/// `digest`.
-pub(crate) fn custody_webauthn_challenge(digest: &[u8; 32]) -> String {
-    tenzro_vm::WebAuthnValidator::expected_challenge_for(CUSTODY_CONTEXT, digest)
-}
-
-/// One passkey's entry in a signature bundle: its assertion as the P-256
-/// leg, with the hardware ML-DSA-65 leg when the caller supplied one.
-fn passkey_leg(
-    assertion: WebAuthnAssertion,
-    credential_id: Vec<u8>,
-    ml_dsa_signature_hex: Option<&str>,
-) -> Result<PasskeySignature, JsonRpcError> {
-    let classical = ClassicalProof::WebAuthn {
-        authenticator_data: assertion.authenticator_data,
-        client_data_json: assertion.client_data_json,
-        signature: assertion.signature,
-    };
-    let signature = match ml_dsa_signature_hex {
-        Some(hex) => CompositeSignature::hybrid(classical, decode_hex(hex)?),
-        None => CompositeSignature::classical(classical),
-    };
-    Ok(PasskeySignature {
-        credential_id,
-        signature,
-    })
-}
 
 // =============================================================================
 // Custody authorization — proving control of an account before mutating it
 // =============================================================================
 //
 // Every handler below this point changes who can act for a wallet. The
-// account address is public (returned by `tenzro_enrollPasskey`, visible
+// account address is public (returned by `tenzro_enrollAccountKey`, visible
 // on-chain), so knowing it is not a credential. Every custody mutation runs
 // through one gate rather than a check per handler.
 //
 // # What counts as proof
 //
-// A WebAuthn assertion from a credential **already enrolled on that account**,
-// over a challenge the *node* issued, which binds:
+// The ML-DSA-65 signature of a key **already linked on that account**, over a
+// challenge the *node* issued, which binds:
 //
 //   domain-separator ‖ account ‖ operation ‖ operation-specific target ‖ nonce
 //
-// Binding the operation and its target is what stops an assertion collected for
+// Binding the operation and its target is what stops a signature collected for
 // "add my new phone" being replayed as "remove the owner's laptop". Issuing the
 // challenge server-side and consuming it single-use is what stops a captured
-// assertion being replayed at all.
+// signature being replayed at all.
 //
 // Verification reuses the validator's own bundle check through
-// `WebAuthnValidator::verify_approval` — the check consensus runs on a
-// keystore approval, including the post-quantum ML-DSA leg, without the
-// spending floor. A
+// `KeystoreValidator::verify_approval` — the check consensus runs on a
+// keystore approval, without the spending floor. A
 // second verification routine written specially for custody would be a second
 // thing to get wrong.
 //
 // # Risk classes
 //
-// Every operation here needs one user-verified passkey. Spending is judged in
+// Every operation here needs the signature of one linked key. Spending is judged in
 // consensus: the account must hold two independent roots of control, so one
 // compromised sync account or one lost device is never enough to move funds.
 // A device added while the account holds fewer
@@ -643,14 +586,13 @@ pub const MAX_OUTSTANDING_CHALLENGES: usize = 10_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CustodyOperation {
-    /// Create a passkey-bound account, proving possession of the keys being
-    /// enrolled.
+    /// Create an account, proving possession of the keys being enrolled.
     ///
     /// The one operation whose challenge is *not* answered by an
-    /// already-enrolled credential, because at first enrolment there is none.
-    /// It is answered by the keys being enrolled instead — see
+    /// already-linked key, because at first enrolment there is none. It is
+    /// answered by the keys being enrolled instead — see
     /// [`require_key_possession`].
-    EnrollPasskey,
+    EnrollKey,
     /// Bind a device to an identity. `account` is the identity DID and
     /// `target` the device label.
     BindDevice,
@@ -694,7 +636,7 @@ impl CustodyOperation {
     /// Stable byte tag bound into the challenge preimage.
     pub(crate) fn tag(self) -> &'static [u8] {
         match self {
-            Self::EnrollPasskey => b"enroll_passkey",
+            Self::EnrollKey => b"enroll_key",
             Self::BindDevice => b"bind_device",
             Self::RevokeDevice => b"revoke_device",
             Self::TransferMachineOwnership => b"transfer_machine_ownership",
@@ -709,7 +651,7 @@ impl CustodyOperation {
     }
 }
 
-/// The digest a passkey must sign to authorize one custody mutation.
+/// The digest a linked key must sign to authorize one custody mutation.
 ///
 /// `target` is the operation's own subject — the credential being added, the
 /// session key being granted — so an assertion is scoped to exactly the change
@@ -868,16 +810,16 @@ impl CustodyChallengeStore {
 pub struct CustodyAuthorization {
     /// The challenge id returned by `tenzro_createCustodyChallenge`.
     pub challenge_id: String,
-    /// Credential id of a passkey **already enrolled on this account**.
+    /// The keystore name (credential id) of a key **already linked on this
+    /// account**.
     pub credential_id_hex: String,
-    /// WebAuthn assertion from that credential over the challenge digest.
-    pub assertion: WebAuthnAssertion,
-    /// ML-DSA-65 signature over the same digest — the post-quantum leg.
-    #[serde(default)]
-    pub ml_dsa_signature_hex: Option<String>,
-    /// For an account with no keystore on chain yet: its first passkey,
-    /// which must derive the account. Its genesis record is then the
-    /// keystore the credential is checked against.
+    /// That key's signature over the challenge digest, context
+    /// [`CUSTODY_CONTEXT`]: ML-DSA-65, with the SLH-DSA leg when the key has
+    /// one enrolled.
+    pub signature: AccountSignature,
+    /// For an account with no keystore on chain yet: its first key, which
+    /// must derive the account. Its genesis record is then the keystore the
+    /// signature is checked against.
     #[serde(default)]
     pub anchor: Option<tenzro_types::keystore::KeystoreAnchor>,
 }
@@ -886,65 +828,45 @@ pub struct CustodyAuthorization {
 ///
 /// # Why this exists separately from [`require_account_control`]
 ///
-/// That gate asks an *already-enrolled* credential to authorise a change. At
-/// first enrolment there is none, so it cannot be the gate here — and without
-/// one, enrolment was open: anyone could present a P-256 public key they did
-/// not hold and have the node build an identity and a smart account around it.
+/// That gate asks an *already-linked* key to authorise a change. At first
+/// enrolment there is none, so it cannot be the gate here — and without one,
+/// enrolment would be open: the DID and the account address are pure
+/// functions of the public key, so anyone who has seen a public key could
+/// claim the identity it derives before its holder did.
 ///
-/// That is not a theoretical hole. The DID is derived from the passkey
-/// (`TenzroDid::from_passkey`) and the account address from
-/// `SHA-256(passkey || credential || did)`, so both are a pure function of the
-/// public key. An attacker who has seen someone's passkey public key — it is
-/// public, that is what a public key is — could claim their DID and their
-/// account address before they did, and the real holder would arrive to find
-/// their identity already taken by a record they cannot control.
+/// So enrolment proves possession of what is being enrolled: the
+/// authorization's signature must verify against the **keys in this
+/// request**, ML-DSA-65 and SLH-DSA both (an identity root is a long-lived
+/// object), over a challenge the node issued.
 ///
-/// So enrolment proves possession of what is being enrolled: the WebAuthn
-/// assertion must verify against the **P-256 key in this request**, not one
-/// looked up from anywhere.
-///
-/// The ML-DSA-65 key enrolled with the passkey is proved the same way: the
-/// authorization's ML-DSA-65 leg must verify over the same challenge digest
-/// against `ml_dsa_public_key`, so nobody enrols a post-quantum key they do
-/// not hold, and the passkey is never enrolled without one.
-///
-/// The challenge is issued against the P-256 key rather than an account,
+/// The challenge is issued against the ML-DSA-65 key rather than an account,
 /// because the account does not exist yet. `target` binds the credential id,
-/// so an assertion collected to enrol one credential cannot be replayed to
-/// enrol a different one.
-///
-/// Verification runs through the same primitives and the same relying party the
-/// [`tenzro_vm::aa_webauthn_validator::WebAuthnValidator`] uses, including its
-/// challenge derivation, so the enrolment gate and the signing gate cannot
-/// disagree about what a valid assertion is.
+/// so a signature collected to enrol under one name cannot be replayed to
+/// enrol under another.
 pub(crate) async fn require_key_possession(
     node: &Arc<TenzroNode>,
-    rp_id: &str,
-    p256_xy: &[u8; 64],
+    key: &AccountPublicKey,
     credential_id: &[u8],
-    ml_dsa_public_key: &[u8],
     auth: Option<CustodyAuthorization>,
 ) -> Result<(), JsonRpcError> {
     let auth = auth.ok_or_else(|| JsonRpcError {
         code: -32001,
-        message: "enrolling a passkey requires proof you hold it: call \
-                  tenzro_createCustodyChallenge with operation `enroll_passkey`, \
-                  account_address set to the 64-byte P-256 public key (x || y) you are \
-                  enrolling and target_hex set to its credential_id, then sign the returned \
-                  webauthn_challenge with that passkey and present it as `authorization`"
+        message: "enrolling a key requires proof you hold it: call \
+                  tenzro_createCustodyChallenge with operation `enroll_key`, \
+                  account_address set to the ML-DSA-65 public key you are enrolling and \
+                  target_hex set to its credential_id, then sign the returned challenge with \
+                  the ML-DSA-65 key and the SLH-DSA key and present it as `authorization`"
             .to_string(),
         data: None,
     })?;
 
-    // The credential the assertion claims to come from must be the one being
-    // enrolled. Without this the gate would verify a signature by some other
-    // credential of the caller's and then enrol a different one.
+    // The name the signature claims must be the one being enrolled.
     let claimed = decode_hex(&auth.credential_id_hex)?;
     if claimed != credential_id {
         return Err(JsonRpcError {
             code: -32001,
             message: format!(
-                "the authorization is from credential 0x{}, but the enrolment is for 0x{}",
+                "the authorization is for credential 0x{}, but the enrolment is for 0x{}",
                 hex::encode(&claimed),
                 hex::encode(credential_id)
             ),
@@ -952,17 +874,13 @@ pub(crate) async fn require_key_possession(
         });
     }
 
-    // Binds the credential into the challenge, so one enrolment's assertion
-    // cannot be lifted onto another credential.
-    let target = credential_id.to_vec();
-
     let digest = node
         .custody_challenges()
         .consume(
             &auth.challenge_id,
-            p256_xy.as_slice(),
-            CustodyOperation::EnrollPasskey,
-            &target,
+            key.ml_dsa.as_slice(),
+            CustodyOperation::EnrollKey,
+            credential_id,
         )
         .map_err(|message| JsonRpcError {
             code: -32001,
@@ -970,27 +888,18 @@ pub(crate) async fn require_key_possession(
             data: None,
         })?;
 
-    let expected_challenge = custody_webauthn_challenge(&digest);
-    require_user_verified(&auth.assertion.authenticator_data)?;
-    verify_possession(rp_id, p256_xy, &expected_challenge, &auth.assertion)?;
-
-    let pq_sig = auth
-        .ml_dsa_signature_hex
-        .as_deref()
-        .map(decode_hex)
-        .transpose()?;
-    tenzro_crypto::composite::verify_pq_component(
-        Some(ml_dsa_public_key),
+    tenzro_crypto::account_signature::verify_account_signature(
+        key,
         CUSTODY_CONTEXT,
         &digest,
-        pq_sig.as_deref(),
-        tenzro_crypto::composite::PqPolicy::Required,
+        &auth.signature,
+        SlhDsaPolicy::Required,
     )
     .map_err(|e| JsonRpcError {
         code: -32001,
         message: format!(
-            "enrolment authorization failed: the ML-DSA-65 leg did not verify against the \
-             ML-DSA-65 key being enrolled: {e}"
+            "enrolment authorization failed: the signature did not verify against the keys \
+             being enrolled (ML-DSA-65 and SLH-DSA are both required): {e}"
         ),
         data: None,
     })?;
@@ -998,81 +907,23 @@ pub(crate) async fn require_key_possession(
     Ok(())
 }
 
-/// The hardware ML-DSA-65 verifying key a passkey enrolment carries, hex.
-/// A passkey is never enrolled without one.
-pub(crate) fn required_ml_dsa_key(hex_key: Option<&str>) -> Result<Vec<u8>, JsonRpcError> {
-    let key = hex_key
-        .map(decode_hex)
-        .transpose()?
-        .ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "ml_dsa_public_key_hex is required: a passkey is enrolled together with the \
-                  ML-DSA-65 key of the hardware that holds it, and its signature over the \
-                  enrolment challenge goes in authorization.ml_dsa_signature_hex"
-                .to_string(),
-            data: None,
-        })?;
-    if key.len() != tenzro_crypto::ML_DSA_65_VK_LEN {
-        return Err(JsonRpcError {
-            code: -32602,
-            message: format!(
-                "ml_dsa_public_key_hex must be a {}-byte ML-DSA-65 verifying key, got {} bytes",
-                tenzro_crypto::ML_DSA_65_VK_LEN,
-                key.len()
-            ),
-            data: None,
-        });
-    }
-    Ok(key)
-}
-
-/// Authenticator-data flags.
-const AD_FLAG_UV: u8 = 0x04;
-const AD_FLAG_BE: u8 = 0x08;
-
-/// Refuse an assertion made without user verification: a touch is not the
-/// account holder.
-///
-/// Synced passkeys may approve. What a synced passkey shares with the others
-/// its provider syncs is counted where it matters, in the account's
-/// independent roots, which consensus checks before the account spends.
-///
-/// The flags are read from the signed authenticator data, so the check holds
-/// once the signature over it verifies.
-pub(crate) fn require_user_verified(authenticator_data: &[u8]) -> Result<(), JsonRpcError> {
-    let flags = *authenticator_data.get(32).ok_or_else(|| JsonRpcError {
-        code: -32602,
-        message: "authenticatorData is too short to carry flags".to_string(),
-        data: None,
-    })?;
-    if flags & AD_FLAG_UV == 0 {
-        return Err(JsonRpcError {
-            code: -32001,
-            message: "custody changes require user verification (biometric or PIN), not just \
-                      a touch"
-                .to_string(),
-            data: None,
-        });
-    }
-    Ok(())
-}
-
 // =============================================================================
 // Registration provenance
 // =============================================================================
 
-/// Where a passkey being enrolled keeps its key, read from its registration.
+/// Where the passkey that unlocks an enrolled key lives, read from its
+/// registration: evidence about the device, recorded in the keystore; it is
+/// not authority.
 ///
 /// `authenticator_data` is the registration's `authenticatorData` (the
-/// `authData` of the attestation object). It must be for this node's relying
-/// party and must carry, as its attested credential, exactly the credential id
-/// and P-256 key being enrolled; otherwise the AAGUID and flags it reports
-/// would describe some other credential.
+/// `authData` of the attestation object). It must be for the stated relying
+/// party and must carry, as its attested credential, the credential id being
+/// enrolled; otherwise the AAGUID and flags it reports would describe some
+/// other credential.
 pub(crate) fn registration_provenance(
     authenticator_data: &[u8],
     rp_id_hash: &[u8; 32],
     credential_id: &[u8],
-    p256_xy: &[u8; 64],
 ) -> Result<CredentialProvenance, JsonRpcError> {
     let parsed =
         tenzro_auth::read_authenticator_data(authenticator_data).map_err(|e| JsonRpcError {
@@ -1106,22 +957,6 @@ pub(crate) fn registration_provenance(
             data: None,
         });
     }
-    let tenzro_auth::CredentialKey::P256(sec1) = attested.credential_key else {
-        return Err(JsonRpcError {
-            code: -32602,
-            message: "the registered credential is not a P-256 key".to_string(),
-            data: None,
-        });
-    };
-    if sec1[1..] != p256_xy[..] {
-        return Err(JsonRpcError {
-            code: -32001,
-            message: "the registration authenticator_data carries a different public key from \
-                      the one being enrolled"
-                .to_string(),
-            data: None,
-        });
-    }
     Ok(CredentialProvenance {
         aaguid: attested.aaguid,
         backup_eligible: parsed.backup_eligible,
@@ -1129,43 +964,11 @@ pub(crate) fn registration_provenance(
     })
 }
 
-/// Refuse when a signed assertion from the credential disagrees with its
-/// registration about backup eligibility.
-///
-/// Backup eligibility is fixed for a credential's lifetime, and the
-/// assertion's flags are covered by the credential's own signature, so a
-/// registration that reports otherwise was not produced by this credential.
-pub(crate) fn require_matching_backup_eligibility(
-    registration: &CredentialProvenance,
-    assertion_authenticator_data: &[u8],
-) -> Result<(), JsonRpcError> {
-    let flags = *assertion_authenticator_data
-        .get(32)
-        .ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "authenticatorData is too short to carry flags".to_string(),
-            data: None,
-        })?;
-    let asserted = flags & AD_FLAG_BE != 0;
-    if asserted != registration.backup_eligible {
-        return Err(JsonRpcError {
-            code: -32001,
-            message: format!(
-                "the registration says backup_eligible={}, but the passkey's signed assertion \
-                 says backup_eligible={asserted}",
-                registration.backup_eligible
-            ),
-            data: None,
-        });
-    }
-    Ok(())
-}
-
 /// Refuse unless the caller proves they already control `account`.
 ///
 /// The single gate every custody mutation runs through. Returns `Ok(())` only
-/// when an already-enrolled credential has signed a node-issued challenge bound
-/// to this exact operation and target.
+/// when a key the account already links has signed a node-issued challenge
+/// bound to this exact operation and target.
 pub(crate) async fn require_account_control(
     node: &Arc<TenzroNode>,
     account: &[u8],
@@ -1179,7 +982,7 @@ pub(crate) async fn require_account_control(
 }
 
 /// [`require_account_control`], also returning the challenge digest the
-/// authorizing passkey signed, for an operation that needs a second signature
+/// authorizing key signed, for an operation that needs a second signature
 /// over the same challenge.
 pub(crate) async fn require_account_control_over(
     node: &Arc<TenzroNode>,
@@ -1195,18 +998,16 @@ pub(crate) async fn require_account_control_over(
 
 /// A verified custody approval, with what the chain needs to re-verify it.
 pub(crate) struct VerifiedApproval {
-    /// The authorizing credential, hex.
+    /// The keystore name (credential id) of the authorizing key, hex.
     pub credential_hex: String,
-    /// The challenge digest the passkey signed.
+    /// The challenge digest the key signed.
     pub digest: [u8; 32],
     /// The challenge nonce.
     pub nonce: [u8; 16],
-    /// The authorizing passkey, P-256 `x || y`.
-    pub passkey_xy: [u8; 64],
-    /// The WebAuthn assertion.
-    pub assertion: WebAuthnAssertion,
-    /// The hardware ML-DSA-65 leg over the same challenge, when supplied.
-    pub ml_dsa_signature: Option<Vec<u8>>,
+    /// The authorizing ML-DSA-65 key.
+    pub public_key: Vec<u8>,
+    /// Its signature over the challenge digest.
+    pub signature: AccountSignature,
 }
 
 /// [`require_account_control_over`], returning the full approval.
@@ -1221,26 +1022,25 @@ pub(crate) async fn require_account_control_detailed(
         code: -32001,
         message: format!(
             "changing an account's custody requires proof you already control it: call \
-             tenzro_createCustodyChallenge for {:?}, sign the returned digest with a passkey \
-             already enrolled on this account, and present it as `authorization`",
+             tenzro_createCustodyChallenge for {:?}, sign the returned digest with the ML-DSA-65 \
+             key of a credential already linked on this account, and present it as `authorization`",
             operation
         ),
         data: None,
     })?;
 
-    let webauthn_validator = node.webauthn_validator().ok_or_else(|| JsonRpcError {
+    let validator = node.keystore_validator().ok_or_else(|| JsonRpcError {
         code: -32603,
-        message: "WebAuthnValidator not initialized on this node".to_string(),
+        message: "KeystoreValidator not initialized on this node".to_string(),
         data: None,
     })?;
 
-    // The authorizing credential must already be enrolled here. Without this,
-    // a caller could sign the challenge with any key of their own choosing.
+    // The authorizing key must already be linked here. Without this, a
+    // caller could sign the challenge with any key of their own choosing.
     let credential_id = decode_hex(&auth.credential_id_hex)?;
-    // Kept before `credential_id` is moved into the signature bundle below.
-    let authorizing_credential_hex = hex::encode(&credential_id);
-    let keystore = webauthn_validator.keystore_or_genesis(account, auth.anchor.as_ref());
-    let Some(enrolled) = keystore
+    let credential_hex = hex::encode(&credential_id);
+    let keystore = validator.keystore_or_genesis(account, auth.anchor.as_ref());
+    let Some(linked) = keystore
         .as_ref()
         .and_then(|k| k.credential_by_id(&credential_id))
         .cloned()
@@ -1248,7 +1048,7 @@ pub(crate) async fn require_account_control_detailed(
         return Err(JsonRpcError {
             code: -32001,
             message: format!(
-                "credential 0x{} is not enrolled on account 0x{}, so it cannot authorize a \
+                "credential 0x{} is not linked on account 0x{}, so it cannot authorize a \
                  change to that account",
                 hex::encode(&credential_id),
                 hex::encode(account)
@@ -1256,14 +1056,6 @@ pub(crate) async fn require_account_control_detailed(
             data: None,
         });
     };
-    let mut passkey_xy = [0u8; 64];
-    passkey_xy.copy_from_slice(&enrolled.public_key);
-    let assertion = auth.assertion.clone();
-    let ml_dsa_signature = auth
-        .ml_dsa_signature_hex
-        .as_deref()
-        .map(decode_hex)
-        .transpose()?;
 
     // Consume the challenge, which checks it was issued for this account, this
     // operation, and this target — then yields the digest that must have been
@@ -1278,33 +1070,27 @@ pub(crate) async fn require_account_control_detailed(
         })?;
 
     // Verify through the validator's bundle check, so the custody gate and
-    // consensus cannot disagree about what a valid assertion is.
-    // The ML-DSA-65 leg is required only when the signing key has an
-    // ML-DSA-65 key enrolled; the node never holds or derives one, so the
-    // caller's hardware supplies it over the same digest the WebAuthn leg
-    // covers. A key with none enrolled signs with the WebAuthn leg alone.
-    require_user_verified(&auth.assertion.authenticator_data)?;
-    let legs = vec![passkey_leg(
-        auth.assertion,
+    // consensus cannot disagree about what a valid signature is.
+    let bundle = KeystoreSignature::encode_bundle(&[KeystoreSignature {
         credential_id,
-        auth.ml_dsa_signature_hex.as_deref(),
-    )?];
-    let sig_bytes = PasskeySignature::encode_bundle(&legs).map_err(|e| JsonRpcError {
+        signature: auth.signature.clone(),
+    }])
+    .map_err(|e| JsonRpcError {
         code: -32603,
-        message: format!("encode passkey signature: {}", e),
+        message: format!("encode keystore signature: {}", e),
         data: None,
     })?;
 
     // An approval, not a spend: the spending floor on independent roots does
     // not apply here; consensus applies it to the account's transactions.
-    let verified = keystore.as_ref().is_some_and(|k| {
-        webauthn_validator.verify_approval_by(k, &sig_bytes, CUSTODY_CONTEXT, &digest)
-    });
+    let verified = keystore
+        .as_ref()
+        .is_some_and(|k| validator.verify_approval_by(k, &bundle, CUSTODY_CONTEXT, &digest));
     if !verified {
         return Err(JsonRpcError {
             code: -32001,
-            message: "custody authorization failed: the assertion did not verify against an \
-                      enrolled credential"
+            message: "custody authorization failed: the signature did not verify against a \
+                      key the account links"
                 .to_string(),
             data: None,
         });
@@ -1313,23 +1099,22 @@ pub(crate) async fn require_account_control_detailed(
     // version to the credential that permitted it, so "someone was allowed"
     // is not enough — the caller needs the identity.
     Ok(VerifiedApproval {
-        credential_hex: authorizing_credential_hex,
+        credential_hex,
         digest,
         nonce,
-        passkey_xy,
-        assertion,
-        ml_dsa_signature,
+        public_key: linked.public_key,
+        signature: auth.signature,
     })
 }
 
-/// `tenzro_createCustodyChallenge` — issue the digest a passkey must sign to
+/// `tenzro_createCustodyChallenge` — issue the digest a linked key must sign to
 /// authorize one custody mutation.
 ///
 /// Params: `account_address`, `operation`, `target_hex`; or, for operation
 /// `machine_access`, `machine_access` naming the change (`action` `add` with the
 /// grant terms, `list`, or `revoke` with `grant_id`), from which the node
 /// derives the machine owner's account and the target itself. Open by design:
-/// a challenge is worthless without an enrolled credential to sign it, and
+/// a challenge is worthless without a linked key to sign it, and
 /// gating issuance would only mean a legitimate owner cannot start.
 #[derive(Debug, Deserialize)]
 pub struct CreateCustodyChallengeRequest {
@@ -1420,7 +1205,6 @@ pub(crate) async fn handle_create_custody_challenge(
     Ok(serde_json::json!({
         "challenge_id": challenge_id,
         "challenge_hex": format!("0x{}", hex::encode(digest)),
-        "webauthn_challenge": custody_webauthn_challenge(&digest),
         "account_address": format!("0x{}", hex::encode(&account)),
         "operation": req.operation,
         "target_hex": format!("0x{}", hex::encode(&target)),
@@ -1428,20 +1212,6 @@ pub(crate) async fn handle_create_custody_challenge(
         "chain_id": node.custody_challenges().chain_id(),
         "expires_in_secs": CUSTODY_CHALLENGE_TTL_SECS,
     }))
-}
-
-/// A key's part of a custody-challenge target: its P-256 key and the SHA-256
-/// of its ML-DSA-65 key (32 zero bytes without one).
-pub fn key_target(key: &CompositePublicKey) -> Vec<u8> {
-    use sha2::{Digest, Sha256};
-    let mut target = key.p256.clone();
-    target.extend_from_slice(
-        &key.pq
-            .as_deref()
-            .map(|pq| <[u8; 32]>::from(Sha256::digest(pq)))
-            .unwrap_or([0; 32]),
-    );
-    target
 }
 
 // =============================================================================
@@ -1465,8 +1235,9 @@ pub fn key_target(key: &CompositePublicKey) -> Vec<u8> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthSessionKind {
-    /// `navigator.credentials.create()` → new smart account via
-    /// `tenzro_enrollPasskey`.
+    /// `navigator.credentials.create()` registers the passkey that unlocks
+    /// the account key; the device then enrols that key through
+    /// `tenzro_enrollAccountKey`.
     Enroll,
 }
 
@@ -1839,7 +1610,7 @@ pub(crate) async fn complete_passkey_session(
     };
 
     let outcome = match session.kind {
-        AuthSessionKind::Enroll => handle_enroll_passkey(node, Some(handler_params)).await,
+        AuthSessionKind::Enroll => handle_enroll_account_key(node, Some(handler_params)).await,
     };
 
     match outcome {
@@ -1877,8 +1648,11 @@ fn build_completion_params(
     match session.kind {
         AuthSessionKind::Enroll => Ok(serde_json::json!({
             "display_name": session.params.get("display_name"),
-            "passkey_public_key_hex": str_field(&browser_payload, "passkey_public_key_hex")?,
+            "account_public_key_hex": str_field(&browser_payload, "account_public_key_hex")?,
+            "slh_dsa_public_key_hex": str_field(&browser_payload, "slh_dsa_public_key_hex")?,
             "credential_id_hex": str_field(&browser_payload, "credential_id_hex")?,
+            "authorization": browser_payload.get("authorization"),
+            "registration_proof": browser_payload.get("registration_proof"),
             "registration_authenticator_data_hex":
                 str_field(&browser_payload, "registration_authenticator_data_hex")?,
             "salt": session.params.get("salt"),
@@ -1886,67 +1660,8 @@ fn build_completion_params(
     }
 }
 
-/// Refuses unless `assertion` is the user-verified answer of the passkey
-/// `p256_xy` to `challenge`, made on `rp_id` or a subdomain of it. No related
-/// origin applies, so an app origin a node lists for sign-in proves nothing
-/// here.
-fn verify_possession(
-    rp_id: &str,
-    p256_xy: &[u8; 64],
-    challenge: &str,
-    assertion: &WebAuthnAssertion,
-) -> Result<(), JsonRpcError> {
-    tenzro_crypto::webauthn::verify_webauthn_assertion_require_uv(
-        assertion,
-        p256_xy,
-        challenge,
-        &tenzro_crypto::webauthn::WebAuthnRelyingParty::RegistrableDomain {
-            rp_id: rp_id.to_string(),
-            related_origins: Vec::new(),
-        },
-        tenzro_crypto::webauthn::WebAuthnCeremonyType::Get,
-    )
-    .map_err(|e| JsonRpcError {
-        code: -32001,
-        message: format!(
-            "enrolment authorization failed: the assertion did not verify against the \
-             passkey being enrolled: {e}"
-        ),
-        data: None,
-    })
-}
-
 #[cfg(test)]
 mod custody_challenge_tests {
-    use super::require_user_verified;
-
-    fn ad(flags: u8) -> Vec<u8> {
-        let mut a = vec![0u8; 37];
-        a[32] = flags;
-        a
-    }
-
-    /// Presence alone cannot change custody; a synced passkey that verified
-    /// its user can.
-    #[test]
-    fn custody_needs_user_verification_and_accepts_synced_passkeys() {
-        assert!(require_user_verified(&ad(0x01 | 0x04)).is_ok());
-        assert!(
-            require_user_verified(&ad(0x01 | 0x04 | 0x08)).is_ok(),
-            "BE with UV"
-        );
-        assert!(
-            require_user_verified(&ad(0x01 | 0x04 | 0x08 | 0x10)).is_ok(),
-            "BE+BS with UV"
-        );
-        assert!(require_user_verified(&ad(0x01)).is_err(), "UP without UV");
-        assert!(
-            require_user_verified(&ad(0x01 | 0x08 | 0x10)).is_err(),
-            "synced without UV"
-        );
-        assert!(require_user_verified(&[0u8; 10]).is_err());
-    }
-
     use super::*;
 
     const RP_ID: &str = "tenzro.com";
@@ -1954,45 +1669,6 @@ mod custody_challenge_tests {
     fn rp_hash(rp_id: &str) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         Sha256::digest(rp_id.as_bytes()).into()
-    }
-
-    /// A passkey's user-verified assertion over `challenge` for [`RP_ID`] as
-    /// a client at `origin` reports it, and the passkey's public key.
-    fn possession(origin: &str, challenge: &str) -> (super::WebAuthnAssertion, [u8; 64]) {
-        use tenzro_crypto::p256::{P256KeyPair, P256Signer};
-        let keypair = P256KeyPair::generate();
-        let client_data_json = serde_json::json!({
-            "type": "webauthn.get",
-            "challenge": challenge,
-            "origin": origin,
-        })
-        .to_string()
-        .into_bytes();
-        let mut authenticator_data = rp_hash(RP_ID).to_vec();
-        authenticator_data.extend_from_slice(&[0x05, 0, 0, 0, 1]);
-        let signed =
-            tenzro_crypto::webauthn::webauthn_signed_hash(&authenticator_data, &client_data_json);
-        let signature = P256Signer::from_keypair(&keypair)
-            .sign_prehash(&signed)
-            .as_bytes()
-            .to_vec();
-        let assertion = super::WebAuthnAssertion {
-            authenticator_data,
-            client_data_json,
-            signature,
-            user_handle: None,
-        };
-        (assertion, keypair.public_key_bytes())
-    }
-
-    #[test]
-    fn possession_is_proven_on_the_relying_party_and_in_no_android_app() {
-        let challenge = "Y2hhbGxlbmdlLTAx";
-        let (on_site, xy) = possession("https://tenzro.com", challenge);
-        assert!(super::verify_possession(RP_ID, &xy, challenge, &on_site).is_ok());
-        let app = format!("android:apk-key-hash:{}", "A".repeat(43));
-        let (in_app, xy) = possession(&app, challenge);
-        assert!(super::verify_possession(RP_ID, &xy, challenge, &in_app).is_err());
     }
 
     /// A registration `authenticatorData` for `rp_id` carrying `credential_id`
@@ -2018,18 +1694,53 @@ mod custody_challenge_tests {
         a
     }
 
+    /// The enrolment page's key module (`web-src/passkey-pq`) derives the keys
+    /// and signs the challenge as the device-key crate does: its vector is
+    /// reproduced here, and its signature verifies under the node's rule.
+    #[test]
+    fn the_browser_key_module_derives_and_signs_as_the_device_key_does() {
+        let v: Value = serde_json::from_str(include_str!("../web-src/passkey-pq/vector.json"))
+            .expect("vector");
+        let text = |k: &str| hex::decode(v[k].as_str().expect(k)).expect(k);
+        let label = v["label"].as_str().unwrap();
+        assert_eq!(label, tenzro_types::did_derivation::ACCOUNT_KEY_LABEL);
+        let prf: [u8; 32] = text("prf_hex").try_into().unwrap();
+        let root = tenzro_device_key::DerivationRoot::from_passkey_prf(
+            label,
+            zeroize::Zeroizing::new(prf),
+        )
+        .unwrap();
+        let ml_dsa = root.ml_dsa65_public(label).unwrap();
+        let slh_dsa = root.slh_dsa_public(label).unwrap();
+        assert_eq!(ml_dsa, text("ml_dsa_public_key_hex"));
+        assert_eq!(slh_dsa, text("slh_dsa_public_key_hex"));
+        let key = AccountPublicKey::new(ml_dsa, Some(slh_dsa)).unwrap();
+        let signature = AccountSignature::with_slh_dsa(
+            hex::decode(v["signature"]["ml_dsa"].as_str().unwrap()).unwrap(),
+            hex::decode(v["signature"]["slh_dsa"].as_str().unwrap()).unwrap(),
+        );
+        tenzro_crypto::account_signature::verify_account_signature(
+            &key,
+            CUSTODY_CONTEXT,
+            &text("challenge_hex"),
+            &signature,
+            SlhDsaPolicy::Required,
+        )
+        .expect("the page's signature verifies");
+    }
+
     const XY: [u8; 64] = [0x31; 64];
     const CRED: &[u8] = b"credential-1";
 
     #[test]
     fn provenance_is_read_from_the_registration() {
         let synced = registration(RP_ID, 0x01 | 0x04 | 0x08 | 0x10, [0xea; 16], CRED, &XY);
-        let p = registration_provenance(&synced, &rp_hash(RP_ID), CRED, &XY).unwrap();
+        let p = registration_provenance(&synced, &rp_hash(RP_ID), CRED).unwrap();
         assert_eq!(p.aaguid.0, [0xea; 16]);
         assert!(p.backup_eligible && p.backup_state);
 
         let bound = registration(RP_ID, 0x01 | 0x04, [0xcb; 16], CRED, &XY);
-        let p = registration_provenance(&bound, &rp_hash(RP_ID), CRED, &XY).unwrap();
+        let p = registration_provenance(&bound, &rp_hash(RP_ID), CRED).unwrap();
         assert_eq!(p.aaguid.0, [0xcb; 16]);
         assert!(!p.backup_eligible && !p.backup_state);
     }
@@ -2037,7 +1748,7 @@ mod custody_challenge_tests {
     #[test]
     fn a_registration_for_another_relying_party_is_refused() {
         let reg = registration("evil.example", 0x05, [0xea; 16], CRED, &XY);
-        let err = registration_provenance(&reg, &rp_hash(RP_ID), CRED, &XY).unwrap_err();
+        let err = registration_provenance(&reg, &rp_hash(RP_ID), CRED).unwrap_err();
         assert!(
             err.message.contains("different relying party"),
             "{}",
@@ -2046,19 +1757,39 @@ mod custody_challenge_tests {
     }
 
     /// The AAGUID and flags describe whichever credential the data carries, so
-    /// data carrying a different credential or key is refused rather than
-    /// recorded against this one.
+    /// data carrying a different credential is refused rather than recorded
+    /// against this one. The registration is provenance only: it carries no
+    /// key that could stand in for the enrolled ML-DSA-65 key.
     #[test]
     fn a_registration_that_disagrees_with_the_enrolment_is_refused() {
         let reg = registration(RP_ID, 0x05, [0xea; 16], CRED, &XY);
-        let err = registration_provenance(&reg, &rp_hash(RP_ID), b"credential-2", &XY).unwrap_err();
+        let err = registration_provenance(&reg, &rp_hash(RP_ID), b"credential-2").unwrap_err();
         assert!(err.message.contains("is for credential"), "{}", err.message);
-        let err = registration_provenance(&reg, &rp_hash(RP_ID), CRED, &[0x32; 64]).unwrap_err();
-        assert!(
-            err.message.contains("different public key"),
-            "{}",
-            err.message
-        );
+    }
+
+    /// A passkey assertion is not a custody authorization: the authorization
+    /// is the linked key's ML-DSA-65 signature over the challenge digest, so
+    /// a request carrying only an assertion does not parse.
+    #[test]
+    fn a_passkey_assertion_is_not_a_custody_authorization() {
+        let assertion = serde_json::json!({
+            "challenge_id": "c",
+            "credential_id_hex": "aa",
+            "assertion": {
+                "authenticator_data": vec![0u8; 37],
+                "client_data_json": [],
+                "signature": vec![0u8; 64],
+                "user_handle": null,
+            },
+        });
+        assert!(serde_json::from_value::<CustodyAuthorization>(assertion).is_err());
+        let signed = serde_json::json!({
+            "challenge_id": "c",
+            "credential_id_hex": "aa",
+            "signature": { "ml_dsa": "00" },
+        });
+        let parsed: CustodyAuthorization = serde_json::from_value(signed).unwrap();
+        assert!(parsed.signature.slh_dsa.is_none());
     }
 
     #[test]
@@ -2067,37 +1798,15 @@ mod custody_challenge_tests {
         let mut assertion = rp_hash(RP_ID).to_vec();
         assertion.push(0x05);
         assertion.extend_from_slice(&0u32.to_be_bytes());
-        let err = registration_provenance(&assertion, &rp_hash(RP_ID), CRED, &XY).unwrap_err();
+        let err = registration_provenance(&assertion, &rp_hash(RP_ID), CRED).unwrap_err();
         assert!(err.message.contains("AT flag"), "{}", err.message);
-        assert!(registration_provenance(&[0u8; 20], &rp_hash(RP_ID), CRED, &XY).is_err());
-    }
-
-    /// Backup eligibility is fixed for a credential's life, and the assertion
-    /// is signed by the credential, so a registration claiming otherwise did
-    /// not come from it.
-    #[test]
-    fn backup_eligibility_must_match_the_signed_assertion() {
-        let synced = CredentialProvenance {
-            aaguid: tenzro_types::device_binding::Aaguid([0xea; 16]),
-            backup_eligible: true,
-            backup_state: true,
-        };
-        assert!(require_matching_backup_eligibility(&synced, &ad(0x05 | 0x08)).is_ok());
-        let err = require_matching_backup_eligibility(&synced, &ad(0x05)).unwrap_err();
-        assert!(err.message.contains("backup_eligible"), "{}", err.message);
-        let bound = CredentialProvenance {
-            backup_eligible: false,
-            backup_state: false,
-            ..synced
-        };
-        assert!(require_matching_backup_eligibility(&bound, &ad(0x05)).is_ok());
-        assert!(require_matching_backup_eligibility(&bound, &ad(0x05 | 0x08)).is_err());
+        assert!(registration_provenance(&[0u8; 20], &rp_hash(RP_ID), CRED).is_err());
     }
 
     /// Every operation this enum can name, so a new one cannot be added
     /// without appearing here.
     const ALL: [CustodyOperation; 11] = [
-        CustodyOperation::EnrollPasskey,
+        CustodyOperation::EnrollKey,
         CustodyOperation::MachineAccess,
         CustodyOperation::BindDevice,
         CustodyOperation::RevokeDevice,
@@ -2164,19 +1873,19 @@ mod custody_challenge_tests {
         target_b.extend_from_slice(&pq_b);
 
         let (id, _, _) = store
-            .issue(&passkey, CustodyOperation::EnrollPasskey, &target_a)
+            .issue(&passkey, CustodyOperation::EnrollKey, &target_a)
             .unwrap();
         let err = store
-            .consume(&id, &passkey, CustodyOperation::EnrollPasskey, &target_b)
+            .consume(&id, &passkey, CustodyOperation::EnrollKey, &target_b)
             .unwrap_err();
         assert!(err.contains("different target"), "{err}");
 
         // A different passkey cannot use it either.
         let (id, _, _) = store
-            .issue(&passkey, CustodyOperation::EnrollPasskey, &target_a)
+            .issue(&passkey, CustodyOperation::EnrollKey, &target_a)
             .unwrap();
         let err = store
-            .consume(&id, &[2u8; 64], CustodyOperation::EnrollPasskey, &target_a)
+            .consume(&id, &[2u8; 64], CustodyOperation::EnrollKey, &target_a)
             .unwrap_err();
         assert!(err.contains("different account"), "{err}");
     }
@@ -2192,18 +1901,18 @@ mod custody_challenge_tests {
         let subject = [3u8; 64];
 
         let (id, _, _) = store
-            .issue(&subject, CustodyOperation::EnrollPasskey, b"t")
+            .issue(&subject, CustodyOperation::EnrollKey, b"t")
             .unwrap();
         let err = store
             .consume(&id, &subject, CustodyOperation::BindDevice, b"t")
             .unwrap_err();
-        assert!(err.contains("authorizes EnrollPasskey"), "{err}");
+        assert!(err.contains("authorizes EnrollKey"), "{err}");
 
         let (id, _, _) = store
             .issue(&subject, CustodyOperation::BindDevice, b"t")
             .unwrap();
         let err = store
-            .consume(&id, &subject, CustodyOperation::EnrollPasskey, b"t")
+            .consume(&id, &subject, CustodyOperation::EnrollKey, b"t")
             .unwrap_err();
         assert!(err.contains("authorizes BindDevice"), "{err}");
     }
@@ -2267,22 +1976,22 @@ mod custody_challenge_tests {
         let subject = [4u8; 64];
 
         let (id, _, _) = store
-            .issue(&subject, CustodyOperation::EnrollPasskey, b"t")
+            .issue(&subject, CustodyOperation::EnrollKey, b"t")
             .unwrap();
         store
-            .consume(&id, &subject, CustodyOperation::EnrollPasskey, b"t")
+            .consume(&id, &subject, CustodyOperation::EnrollKey, b"t")
             .expect("the first use is the real one");
         let err = store
-            .consume(&id, &subject, CustodyOperation::EnrollPasskey, b"t")
+            .consume(&id, &subject, CustodyOperation::EnrollKey, b"t")
             .unwrap_err();
         assert!(err.contains("already used"), "{err}");
 
         let (id, _, _) = store
-            .issue(&subject, CustodyOperation::EnrollPasskey, b"t")
+            .issue(&subject, CustodyOperation::EnrollKey, b"t")
             .unwrap();
-        let _ = store.consume(&id, &subject, CustodyOperation::EnrollPasskey, b"wrong");
+        let _ = store.consume(&id, &subject, CustodyOperation::EnrollKey, b"wrong");
         let err = store
-            .consume(&id, &subject, CustodyOperation::EnrollPasskey, b"t")
+            .consume(&id, &subject, CustodyOperation::EnrollKey, b"t")
             .unwrap_err();
         assert!(
             err.contains("already used"),
@@ -2296,8 +2005,8 @@ mod custody_challenge_tests {
     fn the_digest_preimage_is_unambiguous() {
         let nonce = [0u8; 16];
         assert_ne!(
-            custody_challenge_digest(1337, b"AB", CustodyOperation::EnrollPasskey, b"C", &nonce),
-            custody_challenge_digest(1337, b"A", CustodyOperation::EnrollPasskey, b"BC", &nonce),
+            custody_challenge_digest(1337, b"AB", CustodyOperation::EnrollKey, b"C", &nonce),
+            custody_challenge_digest(1337, b"A", CustodyOperation::EnrollKey, b"BC", &nonce),
         );
     }
 

@@ -2,19 +2,20 @@
 provider credential the gateway attaches, and the signed records of what the Tenzro
 extensions decided, verified offline.
 
-Terms are held by Tenzro and approved by the controller's passkey. The policy's ``tenzro``
+Terms are held by Tenzro and approved by the controller's ML-DSA-65 key (a passkey may unlock it). The policy's ``tenzro``
 network middleware takes no config: it only routes the sandbox's traffic through the
 extensions, which read the agent's Terms from Tenzro on every decision.
 
-Every decision is a tenzro-types agent audit entry, signed by a session key that the serving
-node's hardware identity certified. An entry is ``{"body": <hex of the entry JSON>,
-"signature": <hex of the SessionSignature JSON>}``; entries of one session are numbered from
-0, each chained to the leaf hash of the one before, and the session's root is the MMR root of
-their leaf hashes. A session is named by SHA-256("tenzro/openshell/session/v1" || 0x00 ||
-gateway || 0x00 || name), the name being a sandbox, or the agent's DID for its model calls.
+Every decision is a tenzro-types agent audit entry, signed by the serving node's hardware
+identity key in a batch: the identity signs the Merkle root of the batch, and each entry carries
+its path to that root. An entry is ``{"body": <hex of the entry JSON>, "signature": <hex of the
+RecordSignature JSON>}``; entries of one session are numbered from 0, each chained to the leaf
+hash of the one before, and the session's root is the MMR root of their leaf hashes. A session
+is named by SHA-256("tenzro/openshell/session/v1" || 0x00 || gateway || 0x00 || name), the name
+being a sandbox, or the agent's DID for its model calls.
 
-Verifying signatures needs the ``cryptography`` package, 50 or later for ML-DSA-65
-(``pip install tenzro[verify]``).
+Verifying signatures needs the ``cryptography`` package, 50 or later, for ML-DSA-65 and the
+``slh-dsa`` package for SLH-DSA-SHAKE-192s (``pip install tenzro[verify]``).
 """
 
 from __future__ import annotations
@@ -25,18 +26,26 @@ import json
 import re
 import struct
 import time
+from functools import lru_cache
 from typing import Any
 
 from ..rpc import RpcClient
-from ..wallet import COMPOSITE_LABEL_MLDSA65_P256, composite_message_representative
+from ..wallet import (
+    LABEL_MLDSA65,
+    LABEL_SLH_DSA,
+    ML_DSA_65_PUBLIC_KEY_LEN,
+    ML_DSA_65_SIGNATURE_LEN,
+    SLH_DSA_PUBLIC_KEY_LEN,
+    SLH_DSA_SIGNATURE_LEN,
+    message_representative,
+)
 from .terms import AgentTerms, Authorize, delegate_agent
 
 SESSION_DOMAIN = b"tenzro/openshell/session/v1\x00"
-_CERTIFICATE_CONTEXT = b"tenzro/session/certificate"
-_HYBRID_SESSION_CONTEXT = b"tenzro/session/ml-dsa-65"
-_ML_DSA_65_VK_LEN = 1952
-_ML_DSA_65_SIG_LEN = 3309
-_KEY_TYPE_TAGS = {"Ed25519": 0, "Secp256k1": 1, "Ed25519MlDsa65": 2}
+_BATCH_ROOT_CONTEXT = b"tenzro/session/batch-root"
+_MAX_BATCH_PATH = 40
+#: How far a batch's signing time may differ from the time of a record in it, ms.
+_BATCH_SKEW_MS = 60_000
 
 #: The middleware name the Tenzro supervisor middleware registers under.
 OPENSHELL_TENZRO_MIDDLEWARE = "tenzro"
@@ -154,7 +163,7 @@ def mint_openshell_credential(
     authorize: Authorize,
 ) -> dict[str, Any]:
     """Delegate the sandbox's agent under the Terms ``grant`` asks for, approved by the
-    controller's passkey (``authorize``), and return the provider record and annotation its
+    controller's key (``authorize``), and return the provider record and annotation its
     sandbox is created with. The provider's one credential, ``TENZRO_AGENT_TOKEN``, is the
     agent's DID: the Tenzro credential driver mints a short-lived token from it on every
     resolve, and neither reaches the sandbox's environment."""
@@ -200,26 +209,15 @@ def _bag(peaks: list[bytes]) -> bytes:
     return acc
 
 
-def _crypto():
-    try:
-        from cryptography.exceptions import InvalidSignature
-        from cryptography.hazmat.primitives import hashes
-        from cryptography.hazmat.primitives.asymmetric import ec, ed25519
-    except ImportError as e:  # pragma: no cover - depends on the environment
-        raise RuntimeError("verifying OpenShell records needs the cryptography package: pip install tenzro[verify]") from e
-    return InvalidSignature, hashes, ec, ed25519
-
-
 def _ml_dsa_verify(vk: bytes, ctx: bytes, msg: bytes, sig: bytes) -> bool:
-    if len(vk) != _ML_DSA_65_VK_LEN or len(sig) != _ML_DSA_65_SIG_LEN:
+    if len(vk) != ML_DSA_65_PUBLIC_KEY_LEN or len(sig) != ML_DSA_65_SIGNATURE_LEN:
         return False
     try:
         from cryptography.exceptions import InvalidSignature
         from cryptography.hazmat.primitives.asymmetric import mldsa
     except ImportError as e:
         raise RuntimeError(
-            "this record carries an ML-DSA-65 signature, and verifying it needs cryptography 50 or later: "
-            "pip install tenzro[verify]"
+            "verifying OpenShell records needs cryptography 50 or later for ML-DSA-65: pip install tenzro[verify]"
         ) from e
     try:
         mldsa.MLDSA65PublicKey.from_public_bytes(vk).verify(sig, msg, ctx)
@@ -228,114 +226,127 @@ def _ml_dsa_verify(vk: bytes, ctx: bytes, msg: bytes, sig: bytes) -> bool:
         return False
 
 
+def _slh_dsa_verify(vk: bytes, ctx: bytes, msg: bytes, sig: bytes) -> bool:
+    if len(vk) != SLH_DSA_PUBLIC_KEY_LEN or len(sig) != SLH_DSA_SIGNATURE_LEN:
+        return False
+    try:
+        import slhdsa
+    except ImportError as e:
+        raise RuntimeError(
+            "this identity has an SLH-DSA key, and verifying its records needs the slh-dsa package: pip install tenzro[verify]"
+        ) from e
+    return slhdsa.PublicKey.from_digest(vk, slhdsa.shake_192s).verify_pure(msg, sig, ctx)
+
+
 def _bytes(v: Any, what: str) -> bytes:
     if not isinstance(v, list) or any(not isinstance(x, int) or isinstance(x, bool) or not 0 <= x <= 255 for x in v):
         raise ValueError(f"{what} is not a byte array")
     return bytes(v)
 
 
-def _raw_p256(sig: bytes) -> tuple[int, int]:
-    if len(sig) == 64:
-        return int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:], "big")
-    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+def _batch_leaf(body: bytes) -> bytes:
+    return hashlib.sha256(b"\x00" + b"tenzro/batch/leaf/v1" + struct.pack(">Q", len(body)) + body).digest()
 
+
+def _batch_split(n: int) -> int:
+    """The largest power of two below ``n`` (``n >= 2``): where a batch tree splits."""
+    return 1 << ((n - 1).bit_length() - 1)
+
+
+def _batch_fold(index: int, count: int, leaf: bytes, path: list[bytes]) -> bytes | None:
+    """The batch root a leaf at ``index`` of ``count`` folds to along ``path``, or None for a malformed proof."""
+    if count == 1:
+        return leaf if not path else None
+    if not path:
+        return None
+    top, rest = path[-1], path[:-1]
+    k = _batch_split(count)
+    if index < k:
+        left = _batch_fold(index, k, leaf, rest)
+        return None if left is None else _node(left, top)
+    right = _batch_fold(index - k, count - k, leaf, rest)
+    return None if right is None else _node(top, right)
+
+
+def _batch_root_message(ml_dsa: bytes, slh_dsa: bytes | None, signed_at_ms: int, count: int, root: bytes) -> bytes:
+    """What the identity key signs for a batch: the identity, the time, the count and the root."""
+    m = struct.pack("<I", len(ml_dsa)) + ml_dsa
+    m += (b"\x01" + struct.pack("<I", len(slh_dsa)) + slh_dsa) if slh_dsa is not None else b"\x00"
+    return m + struct.pack("<Q", signed_at_ms) + struct.pack("<I", count) + root
+
+
+def _hex_field(v: Any, what: str) -> bytes:
+    if not isinstance(v, str):
+        raise ValueError(f"{what} is not hex")
     try:
-        return decode_dss_signature(sig)
+        return bytes.fromhex(_strip(v))
     except ValueError as e:
-        raise ValueError("the P-256 leg is neither raw r || s nor DER") from e
+        raise ValueError(f"{what} is not hex") from e
 
 
-def _verify_composite(identity: dict[str, Any], message: bytes, sig: dict[str, Any]) -> bool:
-    InvalidSignature, hashes, ec, _ = _crypto()
-    from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
-
-    classical = (sig or {}).get("classical") or {}
-    if classical.get("form") != "raw" or not isinstance(classical.get("signature"), str):
-        raise ValueError("the certificate's P-256 leg is not a raw hardware signature")
-    m = composite_message_representative(_CERTIFICATE_CONTEXT, message)
-    xy = bytes.fromhex(_strip(identity["p256"]))
-    if len(xy) != 64:
-        raise ValueError("the identity's P-256 key is not x || y")
-    key = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), b"\x04" + xy)
-    r, s = _raw_p256(bytes.fromhex(_strip(classical["signature"])))
-    try:
-        key.verify(encode_dss_signature(r, s), m, ec.ECDSA(hashes.SHA256()))
-    except InvalidSignature:
-        return False
-    pq = bytes.fromhex(_strip(sig["pq"])) if sig.get("pq") is not None else None
-    enrolled = bytes.fromhex(_strip(identity["pq"])) if identity.get("pq") else None
-    if pq is not None and enrolled is None:
-        raise ValueError("ML-DSA-65 leg present for an identity with no ML-DSA-65 key")
-    if enrolled is not None and pq is None:
-        return False
-    if pq is not None and enrolled is not None:
-        return _ml_dsa_verify(enrolled, COMPOSITE_LABEL_MLDSA65_P256, m, pq)
-    return True
+@lru_cache(maxsize=256)
+def _ml_dsa_root_verifies(ml_dsa: bytes, m: bytes, sig: bytes) -> bool:
+    return _ml_dsa_verify(ml_dsa, LABEL_MLDSA65, message_representative(_BATCH_ROOT_CONTEXT, m), sig)
 
 
-def _verify_session_key(key: dict[str, Any], message: bytes, sig: dict[str, Any]) -> bool:
-    InvalidSignature, _, _, ed25519 = _crypto()
-    k = _bytes(key.get("bytes"), "the session key")
-    s = _bytes((sig or {}).get("bytes"), "the session signature")
-
-    def ed(pk: bytes, sg: bytes) -> bool:
-        if len(pk) != 32 or len(sg) != 64:
-            return False
-        try:
-            ed25519.Ed25519PublicKey.from_public_bytes(pk).verify(sg, message)
-            return True
-        except InvalidSignature:
-            return False
-
-    if key.get("key_type") == "Ed25519":
-        return sig.get("key_type") == "Ed25519" and ed(k, s)
-    if key.get("key_type") == "Ed25519MlDsa65":
-        if sig.get("key_type") != "Ed25519MlDsa65" or len(k) != 32 + _ML_DSA_65_VK_LEN or len(s) <= 64:
-            return False
-        return ed(k[:32], s[:64]) and _ml_dsa_verify(k[32:], _HYBRID_SESSION_CONTEXT, message, s[64:])
-    return False
+@lru_cache(maxsize=256)
+def _slh_dsa_root_verifies(slh_dsa: bytes, m: bytes, sig: bytes) -> bool:
+    return _slh_dsa_verify(slh_dsa, LABEL_SLH_DSA, message_representative(_BATCH_ROOT_CONTEXT, m), sig)
 
 
-def verify_openshell_signature(
-    body: bytes,
-    signature: bytes,
-    at_ms: int,
-    identity: dict[str, Any],
-    hybrid_records_from_ms: int | None = None,
-) -> bool:
-    """Check one session signature over ``body`` made at ``at_ms``: ``identity`` (``{"p256":
-    x||y hex, "pq": ML-DSA-65 hex}``) certified the session key, the certificate was valid at
-    ``at_ms``, the session key signed ``body``, and a record made once hybrid records are in
-    force (``hybrid_records_from_ms``, from chain state; not in force when None) carries a
-    hybrid session key. Returns whether the session key is hybrid."""
+def verify_openshell_signature(body: bytes, signature: bytes, at_ms: int, identity: dict[str, Any]) -> None:
+    """Check one record signature over ``body`` made at ``at_ms``: ``identity`` (``{"ml_dsa": hex}``
+    with ``"slh_dsa": hex`` when it has an SLH-DSA key) signed the Merkle root of a batch that holds
+    ``body`` at the path the signature carries, with ML-DSA-65 and, for an identity with an SLH-DSA
+    key, the SLH-DSA leg too, and the batch was signed within the clock skew of the record.
+    Raises ``ValueError`` when anything fails."""
     try:
         s = json.loads(signature)
     except ValueError as e:
-        raise ValueError("the signature is not a session signature") from e
-    cert = (s or {}).get("certificate") or {}
-    key = cert.get("session_key") or {}
-    key_type = key.get("key_type")
-    if key_type not in ("Ed25519", "Ed25519MlDsa65"):
-        raise ValueError("a session key must be Ed25519 or Ed25519 with ML-DSA-65")
-    hybrid = key_type == "Ed25519MlDsa65"
-    if hybrid_records_from_ms is not None and at_ms >= hybrid_records_from_ms and not hybrid:
-        raise ValueError(f"a record made at {at_ms} ms needs a hybrid session signature")
-    not_after = cert.get("not_after_ms")
-    if not isinstance(not_after, int) or isinstance(not_after, bool):
-        raise ValueError("the certificate names no expiry")
-    if at_ms > not_after:
-        raise ValueError(f"the session certificate expired at {not_after} ms, before {at_ms} ms")
-    p256 = bytes.fromhex(_strip(identity["p256"]))
-    pq = bytes.fromhex(_strip(identity["pq"])) if identity.get("pq") else None
-    sk = _bytes(key.get("bytes"), "the session key")
-    message = struct.pack("<I", len(p256)) + p256
-    message += (b"\x01" + struct.pack("<I", len(pq)) + pq) if pq is not None else b"\x00"
-    message += bytes([_KEY_TYPE_TAGS[key_type]]) + struct.pack("<I", len(sk)) + sk + struct.pack("<Q", not_after)
-    if not _verify_composite(identity, message, cert.get("signature") or {}):
-        raise ValueError("the session certificate does not verify under the identity")
-    if not _verify_session_key(key, body, s.get("signature") or {}):
-        raise ValueError("the session signature does not verify")
-    return hybrid
+        raise ValueError("the signature is not a record signature") from e
+    batched = (s or {}).get("batched") if isinstance(s, dict) else None
+    proof = (batched or {}).get("proof")
+    root = (batched or {}).get("root")
+    if not isinstance(proof, dict) or not isinstance(root, dict):
+        raise ValueError("the signature is not a record signature")
+    index, count, raw_path = proof.get("index"), proof.get("count"), proof.get("path")
+    if (
+        not isinstance(raw_path, list)
+        or len(raw_path) > _MAX_BATCH_PATH
+        or not all(isinstance(n, int) and not isinstance(n, bool) for n in (index, count))
+        or count < 1
+        or not 0 <= index < count
+    ):
+        raise ValueError("the batch proof is malformed")
+    path = [_bytes(n, "a batch proof node") for n in raw_path]
+    if any(len(n) != 32 for n in path):
+        raise ValueError("the batch proof is malformed")
+    signed_root = _bytes(root.get("root"), "the batch root")
+    folded = _batch_fold(index, count, _batch_leaf(body), path)
+    if folded is None or folded != signed_root or count != root.get("count"):
+        raise ValueError("the batch proof does not verify")
+    signed_at = root.get("signed_at_ms")
+    if not isinstance(signed_at, int) or isinstance(signed_at, bool):
+        raise ValueError("the batch names no signing time")
+    if signed_at > at_ms + _BATCH_SKEW_MS:
+        raise ValueError("the batch was signed in the future")
+    if signed_at + _BATCH_SKEW_MS < at_ms:
+        raise ValueError("the batch was signed before the record was made")
+    sig = root.get("signature")
+    if not isinstance(sig, dict) or not isinstance(sig.get("ml_dsa"), str):
+        raise ValueError("the batch root carries no ML-DSA-65 signature")
+    ml_dsa = _hex_field(identity.get("ml_dsa"), "the identity's ML-DSA-65 key")
+    slh_dsa = _hex_field(identity["slh_dsa"], "the identity's SLH-DSA key") if identity.get("slh_dsa") else None
+    sig_slh = _hex_field(sig["slh_dsa"], "the SLH-DSA leg") if sig.get("slh_dsa") is not None else None
+    m = _batch_root_message(ml_dsa, slh_dsa, signed_at, count, signed_root)
+    if not _ml_dsa_root_verifies(ml_dsa, m, _hex_field(sig["ml_dsa"], "the ML-DSA-65 signature")):
+        raise ValueError("the record signature does not verify under the identity")
+    if sig_slh is not None and slh_dsa is None:
+        raise ValueError("an SLH-DSA leg is present for an identity with no SLH-DSA key")
+    if slh_dsa is not None and sig_slh is None:
+        raise ValueError("the identity has an SLH-DSA key, so the record signature must carry the SLH-DSA leg")
+    if slh_dsa is not None and not _slh_dsa_root_verifies(slh_dsa, m, sig_slh):
+        raise ValueError("the record signature does not verify under the identity")
 
 
 def _decode(body: bytes, i: int) -> dict[str, Any]:
@@ -349,7 +360,7 @@ def _leaf(body: bytes, signature: bytes) -> bytes:
     return hashlib.sha256(b"\x00" + struct.pack("<Q", len(body)) + body + signature).digest()
 
 
-def _record(e: dict[str, Any], leaf: str, hybrid: bool) -> dict[str, Any]:
+def _record(e: dict[str, Any], leaf: str) -> dict[str, Any]:
     r = {
         "session_id": _strip(str(e["session_id"])).lower(),
         "seq": e["seq"],
@@ -360,7 +371,6 @@ def _record(e: dict[str, Any], leaf: str, hybrid: bool) -> dict[str, Any]:
         "outcome": e["outcome"],
         "detail": e["detail"],
         "leaf": leaf,
-        "hybrid": hybrid,
     }
     for k in ("linked_tx", "image", "call"):
         if k in e:
@@ -371,11 +381,10 @@ def _record(e: dict[str, Any], leaf: str, hybrid: bool) -> dict[str, Any]:
 def verify_openshell_session(
     entries: list[dict[str, str]],
     identity: dict[str, Any],
-    hybrid_records_from_ms: int | None = None,
     session_id: str | None = None,
 ) -> dict[str, Any]:
     """Verify a session from its entries alone, as the extensions' own verifier does: every
-    entry signed under a session key ``identity`` certified, numbered from 0 with no gap, of one
+    entry signed in a batch ``identity`` signed, numbered from 0 with no gap, of one
     session and one agent, each chained to the leaf hash of the entry before it. Returns
     ``{session_id, agent, count, root, entries}``."""
     if not entries:
@@ -390,7 +399,7 @@ def verify_openshell_session(
         signature = bytes.fromhex(_strip(entry["signature"]))
         e = _decode(body, i)
         try:
-            hybrid = verify_openshell_signature(body, signature, e["at_ms"], identity, hybrid_records_from_ms)
+            verify_openshell_signature(body, signature, e["at_ms"], identity)
         except ValueError as err:
             raise ValueError(f"entry {i}: {err}") from err
         if e.get("seq") != i:
@@ -411,7 +420,7 @@ def verify_openshell_session(
             node = _node(peaks.pop()[1], node)
             h += 1
         peaks.append((h, node))
-        out.append(_record(e, prev, hybrid))
+        out.append(_record(e, prev))
     return {
         "session_id": session,
         "agent": agent,
@@ -421,9 +430,7 @@ def verify_openshell_session(
     }
 
 
-def verify_openshell_receipt(
-    header: str, identity: dict[str, Any], hybrid_records_from_ms: int | None = None
-) -> dict[str, Any]:
+def verify_openshell_receipt(header: str, identity: dict[str, Any]) -> dict[str, Any]:
     """Verify the signed record a model call returns in ``x-tenzro-receipt`` (base64url of the
     signed entry's JSON): its signature only, as one entry of the agent's session."""
     h = header.strip()
@@ -432,8 +439,8 @@ def verify_openshell_receipt(
     body = bytes.fromhex(_strip(entry["body"]))
     signature = bytes.fromhex(_strip(entry["signature"]))
     e = _decode(body, 0)
-    hybrid = verify_openshell_signature(body, signature, e["at_ms"], identity, hybrid_records_from_ms)
-    return _record(e, _leaf(body, signature).hex(), hybrid)
+    verify_openshell_signature(body, signature, e["at_ms"], identity)
+    return _record(e, _leaf(body, signature).hex())
 
 
 def openshell_payments(session: dict[str, Any]) -> list[dict[str, Any]]:

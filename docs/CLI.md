@@ -2,7 +2,7 @@
 
 Every command `tenzro` accepts, generated from the binary.
 
-Generated from `tenzro 0.2.2` by `scripts/gen-cli-docs.sh`. Do not edit by
+Generated from `tenzro 0.2.4` by `scripts/gen-cli-docs.sh`. Do not edit by
 hand — `cargo test -p tenzro-cli` fails when this file and the binary
 disagree, and a hand edit is how they start to.
 
@@ -83,7 +83,7 @@ Commands:
   iroh            Iroh content-addressed transport: info, endpoint-id, alpns, publish, fetch
   adaptive-burn   Adaptive-burn governance dial: config, metrics, recommendation, proposals
   settle          Settlement plans: legs on several networks, one Commit-or-Abort decision, the split fixed by the quote
-  pq-hybrid       PQ-hybrid signing helper commands
+  account-keys    An account's keys and the signature legs of its transactions
   access          Node access: sign in for an access token; administer who may use a node
   permit2         Permit2 SignatureTransfer: domain-separator / digest / verify-and-consume / nonce-used
   urwa            ERC-7943 (uRWA) tokenized RWA compliance: kill-switch / freeze / forced-transfer
@@ -293,6 +293,57 @@ Options:
       --format <FORMAT>  Output format (text, json) [default: text]
   -q, --quiet            Hide the notice about a newer release (and other optional lines)
   -h, --help             Print help
+```
+
+## `tenzro account-keys`
+
+```
+An account's keys and the signature legs of its transactions
+
+Usage: tenzro account-keys [OPTIONS] <COMMAND>
+
+Commands:
+  inspect  Inspect a finalized transaction's signature legs
+  enroll   Enrol an SLH-DSA key as the client account's optional second key
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -v, --verbose          Enable verbose logging
+      --format <FORMAT>  Output format (text, json) [default: text]
+  -q, --quiet            Hide the notice about a newer release (and other optional lines)
+  -h, --help             Print help
+```
+
+### `tenzro account-keys enroll`
+
+```
+Enrol an SLH-DSA key as the client account's optional second key
+
+Usage: tenzro account-keys enroll [OPTIONS]
+
+Options:
+      --key-namespace <KEY_NAMESPACE>  The client account's hardware key namespace [default: client]
+  -v, --verbose                        Enable verbose logging
+      --format <FORMAT>                Output format (text, json) [default: text]
+      --rpc <RPC>                      RPC endpoint [default: http://127.0.0.1:8545]
+  -q, --quiet                          Hide the notice about a newer release (and other optional lines)
+  -h, --help                           Print help
+```
+
+### `tenzro account-keys inspect`
+
+```
+Inspect a finalized transaction's signature legs
+
+Usage: tenzro account-keys inspect [OPTIONS] --tx-hash <TX_HASH>
+
+Options:
+      --tx-hash <TX_HASH>  Transaction hash
+  -v, --verbose            Enable verbose logging
+      --format <FORMAT>    Output format (text, json) [default: text]
+      --rpc <RPC>          RPC endpoint [default: http://127.0.0.1:8545]
+  -q, --quiet              Hide the notice about a newer release (and other optional lines)
+  -h, --help               Print help
 ```
 
 ## `tenzro adaptive-burn`
@@ -1760,8 +1811,8 @@ Options:
       --request-in <REQUEST_IN>
           A delivery written by the first step, to add a signature to
       --signature <SIGNATURE>
-          A verifier's 65-byte signature over the digest (hex)
-      --pq-signature <PQ_SIGNATURE>
+          A verifier's 65-byte secp256k1 signature over the digest (hex), for an outbound record or a handover: the external chain's format
+      --ml-dsa-signature <ML_DSA_SIGNATURE>
           A verifier's 3309-byte ML-DSA-65 signature over the digest (hex), for a delivery
       --rpc <RPC>
           Tenzro RPC endpoint [default: http://127.0.0.1:8545]
@@ -5153,7 +5204,7 @@ Commands:
   update                 Add a resource to a DID (tenzro_updateIdentity, operator only)
   service                Publish or remove a service entry of a machine DID's document, approved by the machine's identity key (an IdentityServices transaction)
   services               Show the service entries of a DID's document from consensus state (tenzro_getDidServices)
-  rotate-to-pq           Hand the identity to a hardware ML-DSA-65 key (tenzro_rotateIdentityToPq)
+  rotate-key             Replace the key of an identity root (tenzro_rotateIdentityKey)
   register               Register a new TDIP identity
   resolve                Resolve a DID to its identity or W3C DID Document
   list                   List locally known identities
@@ -5463,22 +5514,32 @@ Options:
   -h, --help                           Print help
 ```
 
-### `tenzro identity rotate-to-pq`
+### `tenzro identity rotate-key`
 
 ```
-Hand the identity to a hardware ML-DSA-65 key (tenzro_rotateIdentityToPq)
+Replace the key of an identity root (tenzro_rotateIdentityKey)
 
-Usage: tenzro identity rotate-to-pq [OPTIONS] --did <DID>
+Usage: tenzro identity rotate-key [OPTIONS] --did <DID> --new-key-namespace <NEW_KEY_NAMESPACE>
 
 Options:
-      --did <DID>                      The DID to rotate
-  -v, --verbose                        Enable verbose logging
-      --format <FORMAT>                Output format (text, json) [default: text]
-      --sequence <SEQUENCE>            The rotation's sequence number: one more than the last rotation (1 for the first) [default: 1]
-      --key-namespace <KEY_NAMESPACE>  The hardware key namespace of the signing account [default: client]
-  -q, --quiet                          Hide the notice about a newer release (and other optional lines)
-      --rpc <RPC>                      RPC endpoint [default: http://127.0.0.1:8545]
-  -h, --help                           Print help
+      --did <DID>
+          The DID to rotate
+  -v, --verbose
+          Enable verbose logging
+      --format <FORMAT>
+          Output format (text, json) [default: text]
+      --sequence <SEQUENCE>
+          The rotation's sequence number: one more than the last rotation (1 for the first) [default: 1]
+      --key-namespace <KEY_NAMESPACE>
+          The hardware key namespace of the key in force, the one being replaced [default: client]
+  -q, --quiet
+          Hide the notice about a newer release (and other optional lines)
+      --new-key-namespace <NEW_KEY_NAMESPACE>
+          The hardware key namespace of the new key
+      --rpc <RPC>
+          RPC endpoint [default: http://127.0.0.1:8545]
+  -h, --help
+          Print help
 ```
 
 ### `tenzro identity service`
@@ -7135,7 +7196,9 @@ Options:
           Never form a cluster — load the whole model on this node even if it is too large for one machine (the load will fail if it does not fit)
 
       --public
-          Announce the model; any caller may invoke it by paying your per-use price (free at 0), with no key, even on a node whose service-key gate is on. Overrides the node's visibility for this model
+          Announce the model; any caller may invoke it by paying your per-use price (free at 0), with no key, even on a node whose service-key gate is on. Overrides the node's visibility for this model.
+          
+          Refused for a model whose licence is non-commercial or research-only: use --gated or --private for those.
 
       --gated
           Announce the model as access-required: only callers your access policy names may invoke it. There is no pay-per-use path. Overrides the node's visibility for this model
@@ -8374,21 +8437,6 @@ Options:
   -h, --help                           Print help
 ```
 
-### `tenzro node syncing`
-
-```
-Show sync status
-
-Usage: tenzro node syncing [OPTIONS]
-
-Options:
-      --rpc <RPC>        RPC endpoint [default: http://127.0.0.1:8545]
-  -v, --verbose          Enable verbose logging
-      --format <FORMAT>  Output format (text, json) [default: text]
-  -q, --quiet            Hide the notice about a newer release (and other optional lines)
-  -h, --help             Print help
-```
-
 ### `tenzro node sync-range`
 
 ```
@@ -8404,6 +8452,21 @@ Options:
   -q, --quiet            Hide the notice about a newer release (and other optional lines)
       --max <MAX>        Maximum number of blocks to return in this batch (1..=256, default 64)
       --format <FORMAT>  Output format (text, json) [default: text]
+  -h, --help             Print help
+```
+
+### `tenzro node syncing`
+
+```
+Show sync status
+
+Usage: tenzro node syncing [OPTIONS]
+
+Options:
+      --rpc <RPC>        RPC endpoint [default: http://127.0.0.1:8545]
+  -v, --verbose          Enable verbose logging
+      --format <FORMAT>  Output format (text, json) [default: text]
+  -q, --quiet            Hide the notice about a newer release (and other optional lines)
   -h, --help             Print help
 ```
 
@@ -8599,9 +8662,9 @@ Usage: tenzro passkey [OPTIONS] <COMMAND>
 
 Commands:
   login        Create a passkey account via the browser (gcloud-style login)
-  enroll       Enroll a passkey-bound smart account from pre-acquired ceremony output
+  enroll       Enroll the account key a passkey unlocks, from pre-acquired ceremony output
   keystore     Show an account's keystore from consensus state
-  signing-key  Show the keys a P-256 key signs with for an account, as a block judges a signature by it
+  signing-key  Show the key an account key signs with for an account, as a block judges a signature by it
   resolve      Find the accounts whose keystore links a passkey credential id
   update       Send a keystore change (link or unlink a passkey, policy, recovery signers, recovery) approved by the account's passkeys, paying its fee from this machine's client account
   help         Print this message or the help of the given subcommand(s)
@@ -8616,29 +8679,29 @@ Options:
 ### `tenzro passkey enroll`
 
 ```
-Enroll a passkey-bound smart account from pre-acquired ceremony output
+Enroll the account key a passkey unlocks, from pre-acquired ceremony output
 
-Usage: tenzro passkey enroll [OPTIONS] --passkey-pubkey-hex <PASSKEY_PUBKEY_HEX> --credential-id-hex <CREDENTIAL_ID_HEX> --ml-dsa-public-key-hex <ML_DSA_PUBLIC_KEY_HEX>
+Usage: tenzro passkey enroll [OPTIONS] --account-public-key-hex <ACCOUNT_PUBLIC_KEY_HEX> --slh-dsa-public-key-hex <SLH_DSA_PUBLIC_KEY_HEX> --credential-id-hex <CREDENTIAL_ID_HEX>
 
 Options:
-      --passkey-pubkey-hex <PASSKEY_PUBKEY_HEX>
-          Raw or SEC1 P-256 public key hex
+      --account-public-key-hex <ACCOUNT_PUBLIC_KEY_HEX>
+          The account key: the ML-DSA-65 verifying key derived from the passkey's PRF output, hex (1952 bytes)
   -v, --verbose
           Enable verbose logging
-      --credential-id-hex <CREDENTIAL_ID_HEX>
-          Opaque credential ID returned by the platform authenticator
       --format <FORMAT>
           Output format (text, json) [default: text]
-      --ml-dsa-public-key-hex <ML_DSA_PUBLIC_KEY_HEX>
-          The ML-DSA-65 verifying key of the hardware that holds the passkey, hex; the authorization carries its signature over the same challenge
+      --slh-dsa-public-key-hex <SLH_DSA_PUBLIC_KEY_HEX>
+          The SLH-DSA-SHAKE-192s verifying key enrolled with it, hex (48 bytes)
+      --credential-id-hex <CREDENTIAL_ID_HEX>
+          The id of the passkey credential that unlocks the key, as the platform authenticator returned it
   -q, --quiet
           Hide the notice about a newer release (and other optional lines)
       --registration-authenticator-data-hex <REGISTRATION_AUTHENTICATOR_DATA_HEX>
-          The registration's `authenticatorData`, hex, as `navigator.credentials.create()` returned it; required for a first wallet (salt 0)
+          The registration's `authenticatorData`, hex, as `navigator.credentials.create()` returned it: provenance of the passkey, required for a first wallet (salt 0)
       --rp-id <RP_ID>
           The relying party the passkey is registered on (the wallet provider's domain); the node's own when omitted
       --authorization <AUTHORIZATION>
-          Proof of possession (JSON), `{challenge_id, credential_id_hex, assertion, ml_dsa_signature_hex}` for an `enroll_passkey` custody challenge: the assertion signing its `webauthn_challenge` and the ML-DSA-65 key signing the same challenge
+          Proof of possession (JSON), `{challenge_id, credential_id_hex, signature}`: the signature of the keys being enrolled over the custody challenge, ML-DSA-65 and SLH-DSA
       --display-name <DISPLAY_NAME>
           Optional display name
       --salt <SALT>
@@ -8658,7 +8721,7 @@ Arguments:
   <ACCOUNT>  The account, 20-byte hex
 
 Options:
-      --anchor <ANCHOR>  For an account with no keystore on chain: its anchor (the JSON `tenzro_enrollPasskey` returned, or a file holding it)
+      --anchor <ANCHOR>  For an account with no keystore on chain: its anchor (the JSON `tenzro_enrollAccountKey` returned, or a file holding it)
   -v, --verbose          Enable verbose logging
       --format <FORMAT>  Output format (text, json) [default: text]
   -q, --quiet            Hide the notice about a newer release (and other optional lines)
@@ -8703,12 +8766,12 @@ Options:
 ### `tenzro passkey signing-key`
 
 ```
-Show the keys a P-256 key signs with for an account, as a block judges a signature by it
+Show the key an account key signs with for an account, as a block judges a signature by it
 
 Usage: tenzro passkey signing-key [OPTIONS] <PUBLIC_KEY> <ACCOUNT>
 
 Arguments:
-  <PUBLIC_KEY>  The P-256 public key, `x || y`, hex
+  <PUBLIC_KEY>  The ML-DSA-65 public key, hex
   <ACCOUNT>     The account it would sign for, hex
 
 Options:
@@ -9227,57 +9290,6 @@ Options:
       --format <FORMAT>  Output format (text, json) [default: text]
   -q, --quiet            Hide the notice about a newer release (and other optional lines)
   -h, --help             Print help
-```
-
-## `tenzro pq-hybrid`
-
-```
-PQ-hybrid signing helper commands
-
-Usage: tenzro pq-hybrid [OPTIONS] <COMMAND>
-
-Commands:
-  inspect  Inspect a finalized transaction's signature legs
-  enroll   Enroll the hardware ML-DSA-65 key as the client account's post-quantum key
-  help     Print this message or the help of the given subcommand(s)
-
-Options:
-  -v, --verbose          Enable verbose logging
-      --format <FORMAT>  Output format (text, json) [default: text]
-  -q, --quiet            Hide the notice about a newer release (and other optional lines)
-  -h, --help             Print help
-```
-
-### `tenzro pq-hybrid enroll`
-
-```
-Enroll the hardware ML-DSA-65 key as the client account's post-quantum key
-
-Usage: tenzro pq-hybrid enroll [OPTIONS]
-
-Options:
-      --key-namespace <KEY_NAMESPACE>  The client account's hardware key namespace [default: client]
-  -v, --verbose                        Enable verbose logging
-      --format <FORMAT>                Output format (text, json) [default: text]
-      --rpc <RPC>                      RPC endpoint [default: http://127.0.0.1:8545]
-  -q, --quiet                          Hide the notice about a newer release (and other optional lines)
-  -h, --help                           Print help
-```
-
-### `tenzro pq-hybrid inspect`
-
-```
-Inspect a finalized transaction's signature legs
-
-Usage: tenzro pq-hybrid inspect [OPTIONS] --tx-hash <TX_HASH>
-
-Options:
-      --tx-hash <TX_HASH>  Transaction hash
-  -v, --verbose            Enable verbose logging
-      --format <FORMAT>    Output format (text, json) [default: text]
-      --rpc <RPC>          RPC endpoint [default: http://127.0.0.1:8545]
-  -q, --quiet              Hide the notice about a newer release (and other optional lines)
-  -h, --help               Print help
 ```
 
 ## `tenzro provenance`
@@ -10182,7 +10194,230 @@ The release process: sign, check and publish the notice that tells nodes a relea
 Usage: tenzro release [OPTIONS] <COMMAND>
 
 Commands:
-  notice  Release notices: the signed message that tells nodes a release exists
+  notice   Release notices: the signed message that tells nodes a release exists
+  ml-dsa   The ML-DSA-65 signature every update document carries
+  slh-dsa  The SLH-DSA signature every targets, libraries and root document carries beside its ML-DSA-65 one
+  log      The release log: the public, append-only list of releases, as static files with signed checkpoints
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -v, --verbose          Enable verbose logging
+      --format <FORMAT>  Output format (text, json) [default: text]
+  -q, --quiet            Hide the notice about a newer release (and other optional lines)
+  -h, --help             Print help
+```
+
+### `tenzro release log`
+
+```
+The release log: the public, append-only list of releases, as static files with signed checkpoints
+
+Usage: tenzro release log [OPTIONS] <COMMAND>
+
+Commands:
+  keygen      Make the key the release log's checkpoints are signed with, in a file (ML-DSA-65)
+  append      Add a release's record to the log's files (version, commit, SHA256SUMS and metadata digests)
+  checkpoint  Sign the log's tree head: the checkpoint that machines, mirrors and auditors read
+  prove       Write the proof that a release is in the log (an RFC 6962 inclusion proof)
+  verify      Check a log directory, or one proof, against the log's public key
+  help        Print this message or the help of the given subcommand(s)
+
+Options:
+  -v, --verbose          Enable verbose logging
+      --format <FORMAT>  Output format (text, json) [default: text]
+  -q, --quiet            Hide the notice about a newer release (and other optional lines)
+  -h, --help             Print help
+```
+
+#### `tenzro release log append`
+
+```
+Add a release's record to the log's files (version, commit, SHA256SUMS and metadata digests)
+
+Run it once the release's `targets.json` (and `libraries.json`) carry every signature they will carry. The record is added to the entry bundles and hash tiles under the log directory (the C2SP tlog-tiles layout); nothing already written is changed. Sign the new tree head with `tenzro release log checkpoint` afterwards.
+
+Usage: tenzro release log append [OPTIONS] --log <LOG> --release <RELEASE> --commit <COMMIT> --sha256sums <SHA256SUMS> --targets <TARGETS>
+
+Options:
+      --log <LOG>
+          The log directory: the folder published as `log/` in the update channel
+
+  -v, --verbose
+          Enable verbose logging
+
+      --format <FORMAT>
+          Output format (text, json)
+          
+          [default: text]
+
+      --release <RELEASE>
+          The release, `major.minor.patch`
+
+      --commit <COMMIT>
+          The source commit the release was built from: its full hex id
+
+  -q, --quiet
+          Hide the notice about a newer release (and other optional lines)
+
+      --sha256sums <SHA256SUMS>
+          The release's SHA256SUMS file
+
+      --targets <TARGETS>
+          The release's targets.json, with all its signatures
+
+      --libraries <LIBRARIES>
+          The release's libraries.json, when it has one
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+#### `tenzro release log checkpoint`
+
+```
+Sign the log's tree head: the checkpoint that machines, mirrors and auditors read
+
+Refused when the files are not an extension of the log the checkpoint already in the directory was signed for: a log only grows.
+
+Usage: tenzro release log checkpoint [OPTIONS] --log <LOG> --key <KEY>
+
+Options:
+      --log <LOG>
+          The log directory
+
+  -v, --verbose
+          Enable verbose logging
+
+      --format <FORMAT>
+          Output format (text, json)
+          
+          [default: text]
+
+      --key <KEY>
+          The signing key file `tenzro release log keygen` wrote
+
+  -q, --quiet
+          Hide the notice about a newer release (and other optional lines)
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+#### `tenzro release log keygen`
+
+```
+Make the key the release log's checkpoints are signed with, in a file (ML-DSA-65)
+
+The release log is the public, append-only list of releases (`docs/UPDATE-MANIFEST.md`). Its checkpoints are C2SP signed notes; this writes the note signing key as one line, readable by its owner only, and prints the public key in the form a trusted keys file takes in `release_log`. Whoever holds the file can sign a tree head, and nothing else: a release still needs the release keys' signatures.
+
+Usage: tenzro release log keygen [OPTIONS] --out <OUT> --origin <ORIGIN>
+
+Options:
+      --out <OUT>
+          Write the signing key here: one line, owner-only. A key file is written once; an existing file is refused
+
+  -v, --verbose
+          Enable verbose logging
+
+      --format <FORMAT>
+          Output format (text, json)
+          
+          [default: text]
+
+      --origin <ORIGIN>
+          The log's name, which is the first line of its checkpoints: a URL without the scheme, like `example.org/release-log`
+
+  -q, --quiet
+          Hide the notice about a newer release (and other optional lines)
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+#### `tenzro release log prove`
+
+```
+Write the proof that a release is in the log (an RFC 6962 inclusion proof)
+
+The proof is a small JSON file anybody can check with `tenzro release log verify --proof` and the log's public key, without the log. With `--since` it also carries the proof that the log of an older checkpoint is a prefix of this one.
+
+Usage: tenzro release log prove [OPTIONS] --log <LOG> --release <RELEASE>
+
+Options:
+      --log <LOG>
+          The log directory, with its signed checkpoint
+
+  -v, --verbose
+          Enable verbose logging
+
+      --format <FORMAT>
+          Output format (text, json)
+          
+          [default: text]
+
+      --release <RELEASE>
+          The release to prove; its newest record under the checkpoint is taken
+
+  -q, --quiet
+          Hide the notice about a newer release (and other optional lines)
+
+      --since <SINCE>
+          An older checkpoint of the log: the proof then also shows that log to be a prefix of this one
+
+      --out <OUT>
+          Write the proof here. Default: print it
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+#### `tenzro release log verify`
+
+```
+Check a log directory, or one proof, against the log's public key
+
+With `--log`: the checkpoint is signed by the key, the records add up to its tree head, and every tile on disk is the one of those records. With `--proof`: the record is in the log of the proof's checkpoint. With `--since`, an older checkpoint: the log it was signed for is a prefix of this one.
+
+Usage: tenzro release log verify [OPTIONS] --key <KEY>
+
+Options:
+      --key <KEY>
+          The log's public key: the `release_log` entry of a trusted keys file, as `tenzro release log keygen` prints it
+
+  -v, --verbose
+          Enable verbose logging
+
+      --format <FORMAT>
+          Output format (text, json)
+          
+          [default: text]
+
+      --log <LOG>
+          A log directory to check whole
+
+      --proof <PROOF>
+          A proof file `tenzro release log prove` wrote
+
+  -q, --quiet
+          Hide the notice about a newer release (and other optional lines)
+
+      --since <SINCE>
+          An older checkpoint of the log, kept from an earlier look: the log must be an extension of it
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+### `tenzro release ml-dsa`
+
+```
+The ML-DSA-65 signature every update document carries
+
+Usage: tenzro release ml-dsa [OPTIONS] <COMMAND>
+
+Commands:
+  keygen  Make an ML-DSA-65 key in a file: a release holder's, or the timestamp role's
+  sign    Add the ML-DSA-65 signature to a targets.json, libraries.json, root document or timestamp.json
   help    Print this message or the help of the given subcommand(s)
 
 Options:
@@ -10190,6 +10425,78 @@ Options:
       --format <FORMAT>  Output format (text, json) [default: text]
   -q, --quiet            Hide the notice about a newer release (and other optional lines)
   -h, --help             Print help
+```
+
+#### `tenzro release ml-dsa keygen`
+
+```
+Make an ML-DSA-65 key in a file: a release holder's, or the timestamp role's
+
+ML-DSA-65 (FIPS 204) signs every update document. The 32-byte seed is written as one line of hex, readable by its owner only. A release holder keeps the file offline. Prints the public key in the form a trusted keys file takes in `targets_ml_dsa`, or in `timestamp_ml_dsa` for the key that signs timestamps.
+
+Usage: tenzro release ml-dsa keygen [OPTIONS] --out <OUT>
+
+Options:
+      --out <OUT>
+          Write the seed here: one line of hex, owner-only. A key file is written once; an existing file is refused
+
+  -v, --verbose
+          Enable verbose logging
+
+      --format <FORMAT>
+          Output format (text, json)
+          
+          [default: text]
+
+  -q, --quiet
+          Hide the notice about a newer release (and other optional lines)
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+#### `tenzro release ml-dsa sign`
+
+```
+Add the ML-DSA-65 signature to a targets.json, libraries.json, root document or timestamp.json
+
+Run it on the unsigned document `update-channel.py` wrote. Sign `targets` with every key, ML-DSA-65 and SLH-DSA, before `update-channel.py timestamp`: the timestamp pins the bytes of targets.json. A timestamp is complete with this signature alone.
+
+Usage: tenzro release ml-dsa sign [OPTIONS] --key <KEY> --doc <DOC> <FILE>
+
+Arguments:
+  <FILE>
+          The document: targets.json, libraries.json, a root document or timestamp.json
+
+Options:
+      --key <KEY>
+          The seed file `tenzro release ml-dsa keygen` wrote
+
+  -v, --verbose
+          Enable verbose logging
+
+      --doc <DOC>
+          Which document the file is
+
+          Possible values:
+          - targets
+          - libraries
+          - root:      A change of the trusted keys (`<n>.root.json`)
+          - timestamp: Signed with ML-DSA-65 alone, by the timestamp role's key
+
+      --format <FORMAT>
+          Output format (text, json)
+          
+          [default: text]
+
+      --out <OUT>
+          Write the document with the signature added here. Default: replace the file
+
+  -q, --quiet
+          Hide the notice about a newer release (and other optional lines)
+
+  -h, --help
+          Print help (see a summary with '-h')
 ```
 
 ### `tenzro release notice`
@@ -10217,7 +10524,7 @@ Options:
 ```
 Put a verified notice into a release directory as notice.json
 
-Usage: tenzro release notice publish [OPTIONS] --dir <DIR> <SIGNED>
+Usage: tenzro release notice publish [OPTIONS] --dir <DIR> --public-key <PUBLIC_KEY> <SIGNED>
 
 Arguments:
   <SIGNED>  The signed notice
@@ -10226,7 +10533,7 @@ Options:
       --dir <DIR>                The release directory (the channel's files); the notice becomes `notice.json` in it
   -v, --verbose                  Enable verbose logging
       --format <FORMAT>          Output format (text, json) [default: text]
-      --public-key <PUBLIC_KEY>  The public key to verify against, PEM. Default: the embedded release key
+      --public-key <PUBLIC_KEY>  The ML-DSA-65 release public key to verify against, a file holding its hex
       --channel <CHANNEL>        The channel the notice must be for [default: stable]
   -q, --quiet                    Hide the notice about a newer release (and other optional lines)
   -h, --help                     Print help
@@ -10249,8 +10556,8 @@ Options:
       --prepare <PREPARE>              Release signing run, step 1: write `payload.json` and `notice.msg` (the bytes the release key signs) into this directory
       --finish <FINISH>                Release signing run, step 2: the directory `--prepare` wrote; attach `--signature`
   -q, --quiet                          Hide the notice about a newer release (and other optional lines)
-      --signature <SIGNATURE>          The signature the release signing run made over `notice.msg`: a file holding hex or base64 of an ECDSA P-256 signature (raw or DER)
-      --public-key <PUBLIC_KEY>        The release public key, PEM (`tenzro-release.pub`)
+      --signature <SIGNATURE>          The signature the release signing run made over `notice.msg`: a file holding hex or base64 of an ML-DSA-65 signature
+      --public-key <PUBLIC_KEY>        The ML-DSA-65 release public key, a file holding its hex
       --artifact <PLATFORM:NAME=PATH>  Something the release ships, as `<platform>:<name>=<path>`; its digest goes into the notice so that what is installed can check itself. `<name>` is `tenzro`, `tenzro-node` or `tenzro-tui`; `<platform>` is `<arch>-<os>`, or `any` for what every platform shares. A file's digest is its SHA-256; a directory's is the hash of its sorted file list. Repeatable. It replaces any `artifacts` the notice file names: the digests are of the files given here
   -h, --help                           Print help
 ```
@@ -10260,13 +10567,13 @@ Options:
 ```
 Check a signed notice the way a node does
 
-Usage: tenzro release notice verify [OPTIONS] <SIGNED>
+Usage: tenzro release notice verify [OPTIONS] --public-key <PUBLIC_KEY> <SIGNED>
 
 Arguments:
   <SIGNED>  The signed notice
 
 Options:
-      --public-key <PUBLIC_KEY>  The public key to verify against, PEM. Default: the embedded release key
+      --public-key <PUBLIC_KEY>  The ML-DSA-65 release public key to verify against, a file holding its hex
   -v, --verbose                  Enable verbose logging
       --channel <CHANNEL>        The channel the notice must be for [default: stable]
       --format <FORMAT>          Output format (text, json) [default: text]
@@ -10274,6 +10581,99 @@ Options:
       --running <RUNNING>        The release to treat as running, for the downgrade check [default: 0.0.0]
       --now-ms <NOW_MS>          The clock to check expiry against, Unix milliseconds; default now
   -h, --help                     Print help
+```
+
+### `tenzro release slh-dsa`
+
+```
+The SLH-DSA signature every targets, libraries and root document carries beside its ML-DSA-65 one
+
+Usage: tenzro release slh-dsa [OPTIONS] <COMMAND>
+
+Commands:
+  keygen  Make the release holder's SLH-DSA-SHAKE-192s key in a file
+  sign    Add the SLH-DSA signature to a targets.json, libraries.json or root document
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -v, --verbose          Enable verbose logging
+      --format <FORMAT>  Output format (text, json) [default: text]
+  -q, --quiet            Hide the notice about a newer release (and other optional lines)
+  -h, --help             Print help
+```
+
+#### `tenzro release slh-dsa keygen`
+
+```
+Make the release holder's SLH-DSA-SHAKE-192s key in a file
+
+SLH-DSA-SHAKE-192s (FIPS 205) is the hash-based signature every `targets`, `libraries` and root document carries beside the ML-DSA-65 one; both are always required. The secret key is written to a file as one line of hex, readable by its owner only (mode 0600; on Windows the file takes the access list of its folder). Keep the file offline with the release holder.
+
+Prints the public key in the form a trusted keys file takes in `targets_slh_dsa`.
+
+Usage: tenzro release slh-dsa keygen [OPTIONS] --out <OUT>
+
+Options:
+      --out <OUT>
+          Write the secret key here: one line of hex, owner-only. A key file is written once; an existing file is refused
+
+  -v, --verbose
+          Enable verbose logging
+
+      --format <FORMAT>
+          Output format (text, json)
+          
+          [default: text]
+
+  -q, --quiet
+          Hide the notice about a newer release (and other optional lines)
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+#### `tenzro release slh-dsa sign`
+
+```
+Add the SLH-DSA signature to a targets.json, libraries.json or root document
+
+Run it on the document `update-channel.py` wrote, before or after `ml-dsa sign`, and for `targets` before `update-channel.py timestamp`: the timestamp pins the bytes of targets.json. The signing key is the file `tenzro release slh-dsa keygen` wrote. A signature takes a few seconds. A timestamp takes no SLH-DSA signature.
+
+Usage: tenzro release slh-dsa sign [OPTIONS] --key <KEY> --doc <DOC> <FILE>
+
+Arguments:
+  <FILE>
+          The document: targets.json, libraries.json or a root document
+
+Options:
+      --key <KEY>
+          The SLH-DSA secret key file `tenzro release slh-dsa keygen` wrote
+
+  -v, --verbose
+          Enable verbose logging
+
+      --doc <DOC>
+          Which document the file is
+
+          Possible values:
+          - targets
+          - libraries
+          - root:      A change of the trusted keys (`<n>.root.json`)
+          - timestamp: Signed with ML-DSA-65 alone, by the timestamp role's key
+
+      --format <FORMAT>
+          Output format (text, json)
+          
+          [default: text]
+
+      --out <OUT>
+          Write the document with the signature added here. Default: replace the file
+
+  -q, --quiet
+          Hide the notice about a newer release (and other optional lines)
+
+  -h, --help
+          Print help (see a summary with '-h')
 ```
 
 ## `tenzro rerank`
@@ -11195,25 +11595,48 @@ Bond stake for a role
 Usage: tenzro stake bond [OPTIONS] --role <ROLE> --amount <AMOUNT>
 
 Options:
-      --role <ROLE>                    Role: rpc, tee, ai, compute, storage, attestor, wallet, catalog or edge (relay)
-  -v, --verbose                        Enable verbose logging
-      --amount <AMOUNT>                Amount: whole or fractional TNZO (`10000`, `10000 TNZO`, `0.5tnzo`) or wei with its suffix (`250000000000000000wei`)
-      --format <FORMAT>                Output format (text, json) [default: text]
-      --domain <DOMAIN>                The relying-party domain your passkeys are bound to, for wallet. The domain must serve /.well-known/tenzro-provider naming the bonding account
-  -q, --quiet                          Hide the notice about a newer release (and other optional lines)
-      --bridge-signer <BRIDGE_SIGNER>  For attestor: the 20-byte secp256k1 address (hex) you sign bridge deliveries with, which makes you eligible for bridge route committees
-      --rpc-provider <RPC_PROVIDER>    For attestor with a bridge signer: the RPC provider you read source chains from
-      --signer-proof <SIGNER_PROOF>    For attestor with a bridge signer: that key's 65-byte recoverable signature (hex) over the bridge signer digest of the bonding account
-      --pq-public-key <PQ_PUBLIC_KEY>  For attestor with a bridge signer: the ML-DSA-65 verifying key (hex, 1952 bytes) of the signer's second leg. Both legs are mandatory
-      --pq-proof <PQ_PROOF>            For attestor with a bridge signer: the ML-DSA-65 key's signature (hex) over the same bridge signer digest, context `tenzro/bridge/signer/ml-dsa-65`
-      --accelerators <ACCELERATORS>    Accelerator classes pledged, for compute (integrated, consumer, workstation, datacentre)
-      --terabytes <TERABYTES>          Whole terabytes pledged, for storage
-      --key-namespace <KEY_NAMESPACE>  Hardware key namespace of the signing client account (default `client`); with `--node-account`, the node's `hardware_key_namespace` (default: the machine's default node)
-      --node-account                   Sign and pay as this machine's node account (the account a node earns into and is bonded under) instead of a client account
-      --tpm-key-holder <SOCKET>        The node's key holder socket (`tenzro-node tpm key-holder`), when the node's keys are in another machine's TPM [env: TENZRO_TPM_KEY_HOLDER=]
-      --tpm-label <LABEL>              The key label the provider enrolled for this machine [env: TENZRO_TPM_LABEL=]
-      --rpc <RPC>                      RPC endpoint [default: http://127.0.0.1:8545]
-  -h, --help                           Print help
+      --role <ROLE>
+          Role: rpc, tee, ai, compute, storage, attestor, wallet, catalog or edge (relay)
+  -v, --verbose
+          Enable verbose logging
+      --amount <AMOUNT>
+          Amount: whole or fractional TNZO (`10000`, `10000 TNZO`, `0.5tnzo`) or wei with its suffix (`250000000000000000wei`)
+      --format <FORMAT>
+          Output format (text, json) [default: text]
+      --domain <DOMAIN>
+          The relying-party domain your passkeys are bound to, for wallet. The domain must serve /.well-known/tenzro-provider naming the bonding account
+  -q, --quiet
+          Hide the notice about a newer release (and other optional lines)
+      --bridge-signer <BRIDGE_SIGNER>
+          For attestor: the 20-byte secp256k1 address (hex) you sign bridge deliveries with, which makes you eligible for bridge route committees
+      --rpc-provider <RPC_PROVIDER>
+          For attestor with a bridge signer: the RPC provider you read source chains from
+      --signer-proof <SIGNER_PROOF>
+          For attestor with a bridge signer: that key's 65-byte recoverable signature (hex) over the bridge signer digest of the bonding account
+      --pq-public-key <PQ_PUBLIC_KEY>
+          For attestor with a bridge signer: the ML-DSA-65 verifying key (hex, 1952 bytes) the signer attests with
+      --pq-proof <PQ_PROOF>
+          For attestor with a bridge signer: the ML-DSA-65 key's signature (hex) over the same bridge signer digest, context `tenzro/bridge/signer/ml-dsa-65`
+      --slh-dsa-public-key <SLH_DSA_PUBLIC_KEY>
+          For attestor with a bridge signer: the SLH-DSA-SHAKE-192s verifying key (hex, 48 bytes) the registration also carries
+      --slh-dsa-proof <SLH_DSA_PROOF>
+          For attestor with a bridge signer: the SLH-DSA key's signature (hex) over the same bridge signer digest, context `tenzro/bridge/signer/slh-dsa-shake-192s`
+      --accelerators <ACCELERATORS>
+          Accelerator classes pledged, for compute (integrated, consumer, workstation, datacentre)
+      --terabytes <TERABYTES>
+          Whole terabytes pledged, for storage
+      --key-namespace <KEY_NAMESPACE>
+          Hardware key namespace of the signing client account (default `client`); with `--node-account`, the node's `hardware_key_namespace` (default: the machine's default node)
+      --node-account
+          Sign and pay as this machine's node account (the account a node earns into and is bonded under) instead of a client account
+      --tpm-key-holder <SOCKET>
+          The node's key holder socket (`tenzro-node tpm key-holder`), when the node's keys are in another machine's TPM [env: TENZRO_TPM_KEY_HOLDER=]
+      --tpm-label <LABEL>
+          The key label the provider enrolled for this machine [env: TENZRO_TPM_LABEL=]
+      --rpc <RPC>
+          RPC endpoint [default: http://127.0.0.1:8545]
+  -h, --help
+          Print help
 ```
 
 ### `tenzro stake endpoint`
@@ -13086,7 +13509,7 @@ Options:
 ```
 Register a new validator candidate (signed RegisterValidator transaction)
 
-Usage: tenzro validator register [OPTIONS] --ml-dsa-public-key <ML_DSA_PUBLIC_KEY> --p256-public-key <P256_PUBLIC_KEY> --node-key <NODE_KEY> --proof-of-possession <PROOF_OF_POSSESSION> --node-key-proof <NODE_KEY_PROOF> --vrf-key <VRF_KEY> --vrf-key-proof <VRF_KEY_PROOF> --withdrawal-address <WITHDRAWAL_ADDRESS> --self-stake <SELF_STAKE>
+Usage: tenzro validator register [OPTIONS] --ml-dsa-public-key <ML_DSA_PUBLIC_KEY> --slh-dsa-public-key <SLH_DSA_PUBLIC_KEY> --slh-dsa-proof <SLH_DSA_PROOF> --node-key <NODE_KEY> --proof-of-possession <PROOF_OF_POSSESSION> --node-key-proof <NODE_KEY_PROOF> --vrf-key <VRF_KEY> --vrf-key-proof <VRF_KEY_PROOF> --withdrawal-address <WITHDRAWAL_ADDRESS> --self-stake <SELF_STAKE>
 
 Options:
       --key-namespace <KEY_NAMESPACE>
@@ -13105,8 +13528,10 @@ Options:
           The key label the provider enrolled for this machine [env: TENZRO_TPM_LABEL=]
       --ml-dsa-public-key <ML_DSA_PUBLIC_KEY>
           1952-byte ML-DSA-65 verifying key of the hardware consensus key (hex), as printed by `tenzro validator keys`
-      --p256-public-key <P256_PUBLIC_KEY>
-          65-byte uncompressed P-256 key, the classical half of the same composite key (hex)
+      --slh-dsa-public-key <SLH_DSA_PUBLIC_KEY>
+          48-byte SLH-DSA-SHAKE-192s verifying key of the validator (hex). It signs the registration and a change of the consensus key, never a vote
+      --slh-dsa-proof <SLH_DSA_PROOF>
+          The SLH-DSA key's 16224-byte signature over the registration (hex)
       --node-key <NODE_KEY>
           32-byte Ed25519 node key of the node that runs the validator (hex), as printed by `tenzro validator keys`
       --proof-of-possession <PROOF_OF_POSSESSION>
@@ -13741,22 +14166,6 @@ Options:
   -h, --help             Print help
 ```
 
-### `tenzro zk attestation`
-
-```
-Whether a commitment is attested on chain
-
-Usage: tenzro zk attestation [OPTIONS] --commitment <COMMITMENT>
-
-Options:
-      --commitment <COMMITMENT>  Hex-encoded 32-byte commitment hash (with or without 0x prefix)
-  -v, --verbose                  Enable verbose logging
-      --format <FORMAT>          Output format (text, json) [default: text]
-      --rpc <RPC>                RPC endpoint [default: http://127.0.0.1:8545]
-  -q, --quiet                    Hide the notice about a newer release (and other optional lines)
-  -h, --help                     Print help
-```
-
 ### `tenzro zk attest-finality-proof`
 
 ```
@@ -13772,6 +14181,22 @@ Options:
   -q, --quiet            Hide the notice about a newer release (and other optional lines)
       --rpc <RPC>        RPC endpoint [default: http://127.0.0.1:8545]
   -h, --help             Print help
+```
+
+### `tenzro zk attestation`
+
+```
+Whether a commitment is attested on chain
+
+Usage: tenzro zk attestation [OPTIONS] --commitment <COMMITMENT>
+
+Options:
+      --commitment <COMMITMENT>  Hex-encoded 32-byte commitment hash (with or without 0x prefix)
+  -v, --verbose                  Enable verbose logging
+      --format <FORMAT>          Output format (text, json) [default: text]
+      --rpc <RPC>                RPC endpoint [default: http://127.0.0.1:8545]
+  -q, --quiet                    Hide the notice about a newer release (and other optional lines)
+  -h, --help                     Print help
 ```
 
 ### `tenzro zk circuits`

@@ -34,11 +34,12 @@ pub struct VmTransaction {
     /// Chain ID
     pub chain_id: u64,
 
-    /// The sender's signature: the P-256 leg and, for an account with an
-    /// ML-DSA-65 key enrolled in state, the ML-DSA-65 leg.
-    pub signature: Option<tenzro_crypto::composite::CompositeSignature>,
+    /// The sender's signature: ML-DSA-65 and, for a key with an SLH-DSA key
+    /// enrolled in state, the SLH-DSA leg.
+    pub signature: Option<tenzro_crypto::account_signature::AccountSignature>,
 
-    /// The sender's P-256 public key (`x || y`); it names the sender account.
+    /// The sender's ML-DSA-65 public key; it names the sender account, or is
+    /// a key the sender's keystore links.
     pub public_key: Option<Vec<u8>>,
 
     /// Canonical signing digest carried from the parent `SignedTransaction`.
@@ -105,16 +106,17 @@ pub struct VmTransaction {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum VmFeePayer {
     /// The memo carries the consent of `account`: `public_key` names the
-    /// account, and the P-256 leg of `signature` verified over `digest`, the
-    /// consent digest of this transaction, under the fee-payer context.
-    /// Execution owes the ML-DSA-65 leg against the key the account enrolled.
+    /// account, and the ML-DSA-65 signature in `signature` verified over
+    /// `digest`, the consent digest of this transaction, under the fee-payer
+    /// context. Execution owes the SLH-DSA leg against the key the account
+    /// enrolled.
     Consented {
         /// The fee payer's account.
         account: Vec<u8>,
-        /// The fee payer's P-256 public key (`x || y`).
+        /// The fee payer's ML-DSA-65 public key.
         public_key: Vec<u8>,
         /// The fee payer's signature.
-        signature: tenzro_crypto::composite::CompositeSignature,
+        signature: tenzro_crypto::account_signature::AccountSignature,
         /// The digest it signed.
         digest: Vec<u8>,
     },
@@ -228,7 +230,7 @@ impl VmTransaction {
     /// txs constructed directly that wouldn't otherwise carry a digest.
     pub fn with_signature(
         mut self,
-        signature: tenzro_crypto::composite::CompositeSignature,
+        signature: tenzro_crypto::account_signature::AccountSignature,
     ) -> Self {
         self.signature = Some(signature);
         if self.signing_digest.is_none() {
@@ -635,12 +637,7 @@ mod tests {
             nonce: 1,
             signature: vec![6; 65],
         }]);
-        tx.signature = Some(tenzro_crypto::composite::CompositeSignature::hybrid(
-            tenzro_crypto::composite::ClassicalProof::Raw {
-                signature: vec![3; 64],
-            },
-            vec![7; 3309],
-        ));
+        tx.signature = Some(tenzro_crypto::account_signature::AccountSignature::new(vec![7; 3309]));
         tx.public_key = Some(vec![4; 64]);
         tx.signing_digest = Some(vec![5; 32]);
         tx.block_timestamp_ms = Some(1_700_000_000_000);

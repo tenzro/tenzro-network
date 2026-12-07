@@ -2,24 +2,24 @@
 //!
 //! An [`UpdateAdvert`] states the machine's binary version, the SHA-256 of
 //! the binary it runs (the platform digest, for P0 the file's own hash) and
-//! its update state. The machine's hardware key signs it
+//! its update state. The machine's ML-DSA-65 key signs it
 //! ([`EndpointRecord::attach_update`]), bound to the record's own signature, so
 //! a relay cannot move an advert onto another record or another machine.
 //!
-//! The advert is not part of the P-256 signed record message, like the ML-DSA
-//! binding in [`crate::pq_endpoint`]: a node that does not read it still
-//! verifies the record, so a fleet can roll out the advert one node at a
-//! time without any node refusing another's record.
+//! The advert is not part of the signed record message, like the binding in
+//! [`crate::pq_endpoint`]: a record is the same with or without it.
 
 use serde::{Deserialize, Serialize};
-use tenzro_device_key::signer::{HardwareSigner, verify_p256};
 pub use tenzro_onboarding_types::update_state::UpdateState;
 
 use crate::error::{IrohError, IrohResult};
 use crate::identity_record::{EndpointRecord, RecordError};
 
 /// Domain separator of an update advert signature.
-pub const UPDATE_ADVERT_DOMAIN: &[u8] = b"tenzro/transport/update-advert";
+pub const UPDATE_ADVERT_DOMAIN: &[u8] = b"tenzro/transport/update-advert/v2";
+
+/// FIPS 204 context of an update advert signature.
+pub const UPDATE_ADVERT_CONTEXT: &[u8] = b"tenzro/transport/update-advert";
 
 /// Longest binary version string a record may carry.
 pub const MAX_VERSION_LEN: usize = 64;
@@ -40,7 +40,8 @@ pub struct UpdateAdvert {
 pub struct SignedUpdateAdvert {
     /// The advertisement that was signed.
     pub advert: UpdateAdvert,
-    /// ECDSA P-256 over SHA-256 of [`advert_message`], hex `r || s`.
+    /// The machine key's ML-DSA-65 signature over [`advert_message`] under
+    /// [`UPDATE_ADVERT_CONTEXT`], hex.
     pub signature: String,
 }
 
@@ -82,18 +83,20 @@ fn advert_message(record: &EndpointRecord, advert: &UpdateAdvert) -> Vec<u8> {
 }
 
 impl EndpointRecord {
-    /// States `advert` in this record, signed by the machine's hardware key.
+    /// States `advert` in this record, signed by the machine's ML-DSA-65 key.
     /// Call it after [`EndpointRecord::sign`]; the record's own signature is
     /// left as it is.
     pub fn attach_update(
         &mut self,
-        signer: &dyn HardwareSigner,
+        signer: &dyn crate::identity_record::MachineKey,
         advert: UpdateAdvert,
     ) -> IrohResult<()> {
         advert
             .check_shape()
             .map_err(|e| IrohError::Backend(e.to_string()))?;
-        let signature = signer.sign(&advert_message(self, &advert)).map_err(|e| {
+        let signature = signer
+            .sign(UPDATE_ADVERT_CONTEXT, &advert_message(self, &advert))
+            .map_err(|e| {
             IrohError::Backend(format!(
                 "machine key refused to sign the update advert: {e}"
             ))
@@ -114,9 +117,13 @@ impl EndpointRecord {
         s.advert.check_shape()?;
         let sig = hex::decode(&s.signature)
             .map_err(|_| RecordError::Malformed("update advert signature"))?;
-        if !verify_p256(&self.machine_key, &advert_message(self, &s.advert), &sig) {
-            return Err(RecordError::BadUpdateAdvert);
-        }
+        tenzro_crypto::pq::ml_dsa_verify(
+            &self.machine_key,
+            UPDATE_ADVERT_CONTEXT,
+            &advert_message(self, &s.advert),
+            &sig,
+        )
+        .map_err(|_| RecordError::BadUpdateAdvert)?;
         Ok(Some(&s.advert))
     }
 }

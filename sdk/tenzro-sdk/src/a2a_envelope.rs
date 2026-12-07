@@ -3,9 +3,9 @@
 //! A node answers `SendMessage`, `SendStreamingMessage`, `CancelTask`,
 //! `GetTask` and `ListTasks` only when the request names its sender and the
 //! sender signed it, and it shows a task only to the DID that opened it. The
-//! envelope is five metadata fields, six for an account with an ML-DSA-65
-//! key: for the two message methods in `params.message.metadata`, for the
-//! others in `params.metadata`.
+//! envelope is five metadata fields, six for an account with an SLH-DSA key:
+//! for the two message methods in `params.message.metadata`, for the others
+//! in `params.metadata`.
 //!
 //! The sender signs the UTF-8 bytes of
 //!
@@ -17,28 +17,27 @@
 //! signed agent card names), so an envelope made for one node does not verify
 //! on another, and `params_sha256_hex` is the SHA-256 of the RFC 8785 canonical form
 //! of `params` without the envelope fields. Here the signature is made by the
-//! account's hardware P-256 key ([`HybridSigner::sign_p256`]): the public key
-//! goes out as `x || y` and the signature as `r || s`.
-//!
-//! An account that enrolled an ML-DSA-65 key also signs the preimage with
-//! it, as the ML-DSA-65 leg of a composite under the context
-//! [`A2A_ENVELOPE_SIGNATURE_CONTEXT`], sent as a sixth field. The node
-//! requires that leg from such an account and refuses it from any other.
+//! account's ML-DSA-65 key ([`AccountSigner::sign_ml_dsa`]) over the message
+//! representative of that text under the context
+//! [`A2A_ENVELOPE_SIGNATURE_CONTEXT`]: the public key goes out as the 1952-byte
+//! key and the signature as the 3309-byte signature. An account that enrolled
+//! an SLH-DSA key also signs the same representative with it and sends that
+//! leg as a sixth field; the node requires the leg from such an account and
+//! refuses it from any other.
 //!
 //! A passkey cannot sign an envelope: it signs WebAuthn client data, never a
-//! message of the caller's choosing. An identity whose only key is a passkey
-//! makes these calls from a device bound to it whose key is in a TPM or
-//! Secure Enclave, with that device's account as the sender.
+//! message of the caller's choosing. It unlocks the account's ML-DSA-65 key on
+//! the device, and that key signs.
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::error::{SdkError, SdkResult};
-use crate::wallet::{HybridSigner, composite_message_representative};
+use crate::wallet::{AccountSigner, checked_ml_dsa_key, sign_legs};
 
 /// Metadata key of the sender DID.
 pub const KEY_SENDER: &str = "tenzro.a2a.envelope.sender";
-/// Metadata key of the signing public key, hex.
+/// Metadata key of the signing ML-DSA-65 public key, hex.
 pub const KEY_PUBLIC_KEY: &str = "tenzro.a2a.envelope.public_key";
 /// Metadata key of the signature, hex.
 pub const KEY_SIGNATURE: &str = "tenzro.a2a.envelope.signature";
@@ -46,10 +45,10 @@ pub const KEY_SIGNATURE: &str = "tenzro.a2a.envelope.signature";
 pub const KEY_NONCE: &str = "tenzro.a2a.envelope.nonce";
 /// Metadata key of the signing time, unix milliseconds.
 pub const KEY_TIMESTAMP: &str = "tenzro.a2a.envelope.timestamp";
-/// Metadata key of the ML-DSA-65 leg, hex.
-pub const KEY_PQ_SIGNATURE: &str = "tenzro.a2a.envelope.pq_signature";
+/// Metadata key of the SLH-DSA leg, hex.
+pub const KEY_SLH_DSA_SIGNATURE: &str = "tenzro.a2a.envelope.pq_signature";
 
-/// Signature context of the ML-DSA-65 leg.
+/// Signature context of the envelope signature.
 pub const A2A_ENVELOPE_SIGNATURE_CONTEXT: &[u8] = b"tenzro/a2a/envelope";
 
 const ENVELOPE_KEYS: [&str; 6] = [
@@ -58,7 +57,7 @@ const ENVELOPE_KEYS: [&str; 6] = [
     KEY_SIGNATURE,
     KEY_NONCE,
     KEY_TIMESTAMP,
-    KEY_PQ_SIGNATURE,
+    KEY_SLH_DSA_SIGNATURE,
 ];
 
 fn is_message_method(method: &str) -> bool {
@@ -196,7 +195,7 @@ pub async fn sign(
     method: &str,
     params: &mut Value,
     sender_did: &str,
-    signer: &dyn HybridSigner,
+    signer: &dyn AccountSigner,
 ) -> SdkResult<()> {
     let mut nonce = [0u8; 16];
     getrandom::getrandom(&mut nonce)
@@ -218,7 +217,7 @@ async fn sign_at(
     method: &str,
     params: &mut Value,
     sender_did: &str,
-    signer: &dyn HybridSigner,
+    signer: &dyn AccountSigner,
     nonce_hex: &str,
     timestamp_ms: i64,
 ) -> SdkResult<()> {
@@ -232,15 +231,9 @@ async fn sign_at(
         timestamp_ms,
         &digest,
     );
-    let signature = signer.sign_p256(text.as_bytes()).await?;
-    let pq_leg = match signer.ml_dsa_public_key() {
-        Some(_) => {
-            let m_prime =
-                composite_message_representative(A2A_ENVELOPE_SIGNATURE_CONTEXT, text.as_bytes());
-            Some(signer.sign_ml_dsa_leg(&m_prime).await?)
-        }
-        None => None,
-    };
+    let public_key = checked_ml_dsa_key(signer)?;
+    let (signature, slh_dsa) =
+        sign_legs(signer, A2A_ENVELOPE_SIGNATURE_CONTEXT, text.as_bytes()).await?;
     let holder = if is_message_method(method) {
         params.get_mut("message")
     } else {
@@ -260,15 +253,12 @@ async fn sign_at(
         ));
     };
     metadata.insert(KEY_SENDER.into(), sender_did.into());
-    metadata.insert(
-        KEY_PUBLIC_KEY.into(),
-        hex::encode(signer.p256_public_key()).into(),
-    );
+    metadata.insert(KEY_PUBLIC_KEY.into(), hex::encode(public_key).into());
     metadata.insert(KEY_SIGNATURE.into(), hex::encode(signature).into());
     metadata.insert(KEY_NONCE.into(), nonce_hex.into());
     metadata.insert(KEY_TIMESTAMP.into(), timestamp_ms.into());
-    if let Some(leg) = pq_leg {
-        metadata.insert(KEY_PQ_SIGNATURE.into(), hex::encode(leg).into());
+    if let Some(leg) = slh_dsa {
+        metadata.insert(KEY_SLH_DSA_SIGNATURE.into(), hex::encode(leg).into());
     }
     Ok(())
 }
@@ -279,42 +269,12 @@ pub(crate) mod tests {
 
     /// The machine DID of the node test envelopes are addressed to.
     pub(crate) const AUDIENCE: &str = "did:tenzro:machine:node";
-    use async_trait::async_trait;
-    use p256::ecdsa::signature::{Signer as _, Verifier as _};
-
-    /// A signer over a software P-256 key, standing in for the hardware.
-    pub(crate) struct SoftSigner(p256::ecdsa::SigningKey);
-
-    impl SoftSigner {
-        pub(crate) fn new(seed: u8) -> Self {
-            Self(p256::ecdsa::SigningKey::from_slice(&[seed; 32]).expect("key"))
-        }
-    }
-
-    #[async_trait]
-    impl HybridSigner for SoftSigner {
-        fn p256_public_key(&self) -> [u8; 64] {
-            let point = self.0.verifying_key().to_encoded_point(false);
-            point.as_bytes()[1..].try_into().expect("x || y")
-        }
-        fn ml_dsa_public_key(&self) -> Option<Vec<u8>> {
-            None
-        }
-        async fn sign_composite(&self, _m_prime: &[u8]) -> SdkResult<([u8; 64], Option<Vec<u8>>)> {
-            unreachable!("a signer with no ML-DSA-65 key makes no ML-DSA-65 leg")
-        }
-        async fn sign_ml_dsa_leg(&self, _m_prime: &[u8]) -> SdkResult<Vec<u8>> {
-            unreachable!("this signer holds no ML-DSA-65 key")
-        }
-        async fn sign_p256(&self, message: &[u8]) -> SdkResult<[u8; 64]> {
-            let sig: p256::ecdsa::Signature = self.0.sign(message);
-            Ok(sig.to_bytes().into())
-        }
-    }
+    pub(crate) use crate::wallet::testing::SoftSigner;
+    use crate::wallet::{message_representative, testing::ml_dsa_verifies};
 
     /// Check an envelope the way the node does: the fields are present, the
-    /// signature is by the key sent, over the preimage rebuilt from the
-    /// request as received.
+    /// ML-DSA-65 signature is by the key sent, over the preimage rebuilt from
+    /// the request as received.
     pub(crate) fn verified_sender(
         audience_did: &str,
         method: &str,
@@ -330,9 +290,6 @@ pub(crate) mod tests {
         let key = hex::decode(text(KEY_PUBLIC_KEY)?).ok()?;
         let signature = hex::decode(text(KEY_SIGNATURE)?).ok()?;
         let at = metadata.get(KEY_TIMESTAMP)?.as_i64()?;
-        let mut sec1 = vec![0x04];
-        sec1.extend_from_slice(&key);
-        let vk = p256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1).ok()?;
         let signed = preimage(
             audience_did,
             method,
@@ -342,9 +299,8 @@ pub(crate) mod tests {
             at,
             &params_digest_hex(method, params).ok()?,
         );
-        let sig = p256::ecdsa::Signature::from_slice(&signature).ok()?;
-        vk.verify(signed.as_bytes(), &sig).ok()?;
-        Some(sender)
+        let m_prime = message_representative(A2A_ENVELOPE_SIGNATURE_CONTEXT, signed.as_bytes());
+        ml_dsa_verifies(&key, &m_prime, &signature).then_some(sender)
     }
 
     #[test]
@@ -483,58 +439,22 @@ pub(crate) mod tests {
         assert_eq!(a["metadata"][KEY_NONCE].as_str().unwrap().len(), 32);
     }
 
-    /// [`SoftSigner`] with an ML-DSA-65 key: records the message it was asked
-    /// to sign and returns a fixed leg.
-    struct PqSigner(SoftSigner, std::sync::Mutex<Vec<u8>>);
-
-    #[async_trait]
-    impl HybridSigner for PqSigner {
-        fn p256_public_key(&self) -> [u8; 64] {
-            self.0.p256_public_key()
-        }
-        fn ml_dsa_public_key(&self) -> Option<Vec<u8>> {
-            Some(vec![1; 1952])
-        }
-        async fn sign_composite(&self, _m_prime: &[u8]) -> SdkResult<([u8; 64], Option<Vec<u8>>)> {
-            unreachable!("an envelope's P-256 leg is made over its own text, not the composite's")
-        }
-        async fn sign_ml_dsa_leg(&self, m_prime: &[u8]) -> SdkResult<Vec<u8>> {
-            *self.1.lock().unwrap() = m_prime.to_vec();
-            Ok(vec![7; 3309])
-        }
-        async fn sign_p256(&self, message: &[u8]) -> SdkResult<[u8; 64]> {
-            self.0.sign_p256(message).await
-        }
-    }
-
     #[tokio::test]
-    async fn an_account_with_an_ml_dsa_key_adds_its_leg_over_the_preimage() {
-        let signer = PqSigner(SoftSigner::new(7), Default::default());
+    async fn an_account_with_an_slh_dsa_key_adds_its_leg() {
         let mut get = serde_json::json!({"id": "t-1"});
         sign(
             AUDIENCE,
             "GetTask",
             &mut get,
             "did:tenzro:machine:a",
-            &signer,
+            &SoftSigner::with_slh_dsa(7),
         )
         .await
         .unwrap();
         assert!(verified_sender(AUDIENCE, "GetTask", &get).is_some());
-        let metadata = &get["metadata"];
-        assert_eq!(metadata[KEY_PQ_SIGNATURE], hex::encode(vec![7u8; 3309]));
-        let signed = preimage(
-            AUDIENCE,
-            "GetTask",
-            "t-1",
-            "did:tenzro:machine:a",
-            metadata[KEY_NONCE].as_str().unwrap(),
-            metadata[KEY_TIMESTAMP].as_i64().unwrap(),
-            &params_digest_hex("GetTask", &get).unwrap(),
-        );
         assert_eq!(
-            *signer.1.lock().unwrap(),
-            composite_message_representative(A2A_ENVELOPE_SIGNATURE_CONTEXT, signed.as_bytes())
+            get["metadata"][KEY_SLH_DSA_SIGNATURE],
+            hex::encode(vec![6u8; crate::wallet::SLH_DSA_SIG_LEN])
         );
 
         let mut plain = serde_json::json!({"id": "t-1"});
@@ -547,6 +467,8 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        assert!(plain["metadata"].get(KEY_PQ_SIGNATURE).is_none());
+        assert!(plain["metadata"].get(KEY_SLH_DSA_SIGNATURE).is_none());
+        let key = plain["metadata"][KEY_PUBLIC_KEY].as_str().unwrap();
+        assert_eq!(key.len(), 2 * crate::wallet::ML_DSA_65_VK_LEN);
     }
 }

@@ -275,8 +275,8 @@ async fn e2e_wallet_state_sync_round_trip() {
     assert_eq!(cached.available, 0);
 }
 
-/// Provision a real wallet, build a transfer transaction, sign with hybrid
-/// (Ed25519 + ML-DSA-65), submit via `submit_signed_transaction` against the
+/// Provision a real wallet, build a transfer transaction, sign with
+/// ML-DSA-65, submit via `submit_signed_transaction` against the
 /// live `tenzro-node`, and assert the wire format is accepted past parsing
 /// and signature verification.
 ///
@@ -287,11 +287,7 @@ async fn e2e_wallet_state_sync_round_trip() {
 ///   1. Every required field (`from`, `to`, `value`, `nonce`, `chain_id`,
 ///      `timestamp`, `tx_type`, `public_key`, `signature`) is present and
 ///      well-formed at the wire.
-///   2. The classical Ed25519 signature verifies against `Transaction::hash()`
-///      server-side. Mismatch returns -32003 with "Classical Ed25519
-///      signature verification failed" — this test asserts the failure
-///      message does NOT contain that string.
-///   3. The ML-DSA-65 signature verifies against `Transaction::hash()`
+///   2. The ML-DSA-65 signature verifies against `Transaction::hash()`
 ///      server-side. Mismatch returns -32003 with "ML-DSA-65 signature
 ///      verification failed" — this test asserts the failure message does
 ///      NOT contain that string.
@@ -303,14 +299,14 @@ async fn e2e_wallet_state_sync_round_trip() {
 async fn e2e_signed_transaction_wire_format() {
     let node = TenzroNode::spawn().await.expect("node spawn");
 
-    // Provision a real wallet with hybrid PQ keys.
+    // Provision a real wallet.
     let wallet_dir = TempDir::new().expect("wallet tempdir");
     let cfg = WalletServiceConfig::new(wallet_dir.path().to_path_buf());
     let wallet_service = TenzroWalletService::with_config(cfg).expect("wallet service");
     // An autonomous machine roots in a secure-element key. The in-memory test
     // signer stands in for that hardware; the wallet sees only its public keys.
-    use tenzro_crypto::HybridSigner;
-    let device = std::sync::Arc::new(tenzro_crypto::composite::testing::TestHybridSigner::hybrid(
+    use tenzro_crypto::AccountSigner;
+    let device = std::sync::Arc::new(tenzro_crypto::account_signature::testing::TestAccountSigner::new(
         0x42,
     ));
     let identity =
@@ -320,7 +316,7 @@ async fn e2e_signed_transaction_wire_format() {
         .provision_wallet(identity)
         .await
         .expect("provision");
-    wallet_service.set_hybrid_signer(wallet.wallet_id.clone(), device.clone());
+    wallet_service.set_signer(wallet.wallet_id.clone(), device.clone());
 
     // Build a transfer transaction from the wallet to an arbitrary address.
     // Nonce = 0 because the wallet is fresh; chain_id falls back to 1337
@@ -338,13 +334,13 @@ async fn e2e_signed_transaction_wire_format() {
         .sign_transaction(&wallet.wallet_id, &tx)
         .await
         .expect("sign tx");
-    assert_eq!(signature.pq.as_ref().map(Vec::len), Some(3309));
+    assert_eq!(signature.ml_dsa.len(), 3309);
 
     let provider = TenzroRpcChainProvider::new(node.rpc_url()).expect("rpc provider");
     let result = ChainStateProvider::submit_signed_transaction(
         &provider,
         &tx,
-        &wallet.public_key.p256,
+        &wallet.public_key.ml_dsa,
         &signature,
     )
     .await;
@@ -377,7 +373,7 @@ async fn e2e_signed_transaction_wire_format() {
                 msg
             );
             assert!(
-                !msg.contains("must be 64 bytes"),
+                !msg.contains("bytes, expected"),
                 "wire format produced a length error: {}",
                 msg
             );

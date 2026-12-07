@@ -281,7 +281,7 @@ impl LightClient {
                 "identity_type": id.identity_type,
                 "key_type": id.key_type,
                 "controller_key": hex::encode(&id.controller_key),
-                "ml_dsa_key": hex::encode(&id.ml_dsa_key),
+                "slh_dsa_key": hex::encode(&id.slh_dsa_key),
                 "revoked": id.revoked,
                 "checkpoint_index": id.checkpoint_index,
                 "checkpoint_time_ms": id.checkpoint_time_ms,
@@ -293,7 +293,7 @@ impl LightClient {
 
     /// `did`'s key history and the head of its logs, proven against the
     /// newest certified checkpoint, as JSON: `epochs` oldest first, each with
-    /// `version`, `ed25519`, `ml_dsa`, `effective_from_ms`,
+    /// `version`, `ml_dsa`, `effective_from_ms`,
     /// `compromised_from_ms` and `next_commitment`. A record made at time t
     /// was signed with the newest key in force at t, unless that key was
     /// declared compromised at or before t.

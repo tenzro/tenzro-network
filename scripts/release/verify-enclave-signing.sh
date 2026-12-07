@@ -2,7 +2,7 @@
 # Real-Mac check of the promise operators rely on: the node's Secure Enclave key works unsigned and works signed,
 # and signing it (or changing how it is signed) never silently changes the machine identity.
 #
-#   scripts/release/verify-enclave-signing.sh            # unsigned, and signed with the Praecise Developer ID if this Mac holds it
+#   SIGNING_IDENTITY_NAME=<name part> scripts/release/verify-enclave-signing.sh   # unsigned, and signed with the Developer ID whose name contains $SIGNING_IDENTITY_NAME, if this Mac holds it
 #   scripts/release/verify-enclave-signing.sh "Developer ID Application: Example (TEAMID)"   # a named identity instead
 #
 # Needs a Mac with a Secure Enclave (not a VM), logged in at the desktop. The unsigned build is the ad-hoc signature
@@ -20,8 +20,11 @@ export ENCLAVE_PROBE_TARGET=${ENCLAVE_PROBE_TARGET:-$HOME/.cache/tenzro-enclave-
 [ -n "${SSH_CONNECTION:-}" ] && echo "NOTE: this is an ssh session; run it in Terminal on the Mac itself, or the signed pairs cannot sign."
 dev=${1:-}
 if [ -z "$dev" ]; then
-    # No identity given: use the Developer ID Application identity of Praecise that this Mac holds, if there is one.
-    dev=$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | grep -i praecise | head -n 1 || true)
+    # No identity given: use the Developer ID Application identity whose name contains $SIGNING_IDENTITY_NAME that this Mac holds, if any.
+    dev=
+    if [ -n "${SIGNING_IDENTITY_NAME:-}" ]; then
+        dev=$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | grep -iF -- "$SIGNING_IDENTITY_NAME" | head -n 1 || true)
+    fi
 fi
 echo "== signing identity for the signed pairs: ${dev:-none found (unsigned pair only)}"
 echo "== machine"

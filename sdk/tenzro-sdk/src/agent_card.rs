@@ -26,7 +26,10 @@ fn refused(why: impl std::fmt::Display) -> SdkError {
 }
 
 /// The machine DID of a hardware P-256 key `x || y`: the key's uncompressed
-/// SEC1 form, length-prefixed, hashed under the machine DID domain.
+/// SEC1 form, length-prefixed, hashed under the machine DID domain. An agent
+/// card is a JWS (ES256) by the machine's device key, the external format
+/// the A2A card specification fixes; it names the machine, it grants no
+/// account authority.
 pub fn machine_did(p256_xy: &[u8; 64]) -> String {
     let mut h = Sha256::new();
     h.update(MACHINE_DEVICE_DOMAIN);

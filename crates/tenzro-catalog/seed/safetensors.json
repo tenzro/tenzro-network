@@ -1,0 +1,543 @@
+[
+  {
+    "capabilities": [],
+    "capability_priors": {},
+    "components": [
+      {
+        "path": "LICENSE.md",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "8d5d4e7df1df6709a71c014875ea1b773ca4f896ac485f1c82ea2a26f7354fb9",
+        "size": 6416
+      },
+      {
+        "path": "chat_template.jinja",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "e97f1384e4a5379843a16a329a5eb049e1ee51d4018525bd96685cfe389e871a",
+        "size": 5978
+      },
+      {
+        "path": "config.json",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "898f80bc1fd903ea427308eba3c1f0a67bc30f6e58cf31455ccbdf76ec9538f5",
+        "size": 1065
+      },
+      {
+        "path": "generation_config.json",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "7d7096774bbf2ee16b5b4ed86703a2a5baa982dd18e7301eca438123da2ffe36",
+        "size": 173
+      },
+      {
+        "path": "model-00001-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "26ba9f876dca26f015a5899f0cc4ae6e56bcda80379d4b715f6176dcaf130711",
+        "size": 12885983240
+      },
+      {
+        "path": "model-00002-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "d5570345637384892ff08be15b0fb5cc9a15acccb4846a54f844bc09edc58719",
+        "size": 1376977928
+      },
+      {
+        "path": "model-00003-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "9420f98fc352b18fba6f41684ad1286e483f291dc83058353be47cc76ce11f2b",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00004-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "4dae5f90a6879f85589ff1c1405d427f2083dec22fac0c7436fce7663f224cc8",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00005-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "530ca20b1099d4cf86ddd41cf80827db69fd0159f9d648e7d0c707a0c6766520",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00006-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "884009679f35c6e32bd9a270ca1309cfdb77c2154e0ed5ee69d64b768dd2aab2",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00007-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "3f28c4c1b8cd4e6cc557041912e611a67f3221bd6846681bc6c8fd4050c5a550",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00008-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "34a877b8732fb40c387c85281f9124b3accfefcc6c5dfc06236cb76748f9da64",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00009-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "530fe45931c1ea5ea3e92bac897cb1a68ec4542257832da4caf96e815aa653d1",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00010-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "ebc1f040319ccbc09c80da8c616f31457338eeb9b01ad668aeb6ce573eb55619",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00011-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "3b453c1c891bc317db4754d0dc854ead5d6b7cc7592fdcf28a701ff1c456905a",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00012-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "bca39fdae5e631d66727ce165149117436844c145518f8a649ab144d8b9f7cb6",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00013-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "e9bfaa7616b42801e1292c4e23a39ab6e57a2c81486e084bdf8c414ec4e7af8d",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00014-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "24d5f3c4f3d7baa1ef45384602aebb733596faa382fb228a6d52a9b88a4634b1",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00015-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "66963a310cce4e35f603ca9714c5491d86f85ae02a09f56668c536cf2a244fd6",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00016-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "52da5170ac0a65525af70f34467cc8beada9d453c95bb243e19f80b5ee97e516",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00017-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "1f32c65f53e64caf0ca59c09ed8234f8f41636c2f5485b746d3b34dcd9c67503",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00018-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "eb04394a8832b5f2a709de033a5806bc67e102a2f268e561a4ababf8e8377ab5",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00019-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "fe5a5578ffce9a7e6cb7731f5265b06f9c8e7b02ee56c4e57fdf3252b291f863",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00020-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "408f302d47a111bb030e3fb5e1a96f8924934022e7fd1e329733573eacd80be9",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00021-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "e284e8fe96313fb5331e18143ff94c4f87b2fbcdd81deda82fe67bd52b8b709c",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00022-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "61af8691291bf433212772d87b832ed9c3fea2010d069d90490d2c3f1fc22ce4",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00023-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "809539e8af99974e65245b94932d353bd81d096776bda380e3d0a7cec64a9c47",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00024-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "37c0649323b65e0b8b64aa730033b6f98d287e88bfefb6cbb0028a07d9a566b4",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00025-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "1b5199d9970783c36ced4161f57a30b1421b40ad743e80accf15538b293fc3c6",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00026-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "efcf25245a7219b2127afd9aa87b67a58b2029bad556a13c49780916e5e82f3a",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00027-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "5abe5dacb780c907a23bcb8f6fbd1ede53c24541e2a0992e6b7b19713da921ff",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00028-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "873eb51770212e1762324100c520af241c5aefdb89f9bd6f4000d452f0295f3f",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00029-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "b4c492e1bc6d728b76ed33061b869b7814a05ae046c45bdc7ce53971d0f4f445",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00030-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "2a236ac9aea636f89900c8e607a29d69e48bb564ccde77d9ad20beea1c357f28",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00031-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "aeb9dd24bf94aa67cc4e2492b219cffbdc0e7031f3caada5afae6b6e833b1931",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00032-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "c096494190bc5d1a6a7bffff4e451ff3b84b104976ba78957cc27ac72f99face",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00033-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "9cea858f7d420d1d929060c774a3f98e542c62ad9228ff5fce43e121693641a4",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00034-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "5fe5396b018e21f4f4432a95ed4da1268ae6f3a1a34751d9fa97afafe10773da",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00035-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "03c4ee5dcf4cc9f7367ef75b4036fa06c2f22db929e6f8758847d0e9442a49f5",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00036-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "566340dcd83bb3f4df7442cd44652f4933aaa93b20b6b101b990ee14fe715a54",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00037-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "90d570c8f48ad3c1bd1de8d3a9a8586008ee091749dd02424a8ba09166e4719d",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00038-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "742767a13d4571d9b91c477c91f5ca7dcdc156ab134e7ee4c26bfa512fa4802f",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00039-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "f1791fd0124f00b946c12cd95bb870a8c8802394dcbfaab94ca532eeb38cc26e",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00040-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "a7b9983b56fdc96e87c33a5f94d9271be77a597ef2791cb7449a064ff51ff2dc",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00041-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "67f3cf91b1e5bfb7ff98b342dd6d1c228ed14083551c3cbda64950e1c873aeee",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00042-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "fe77807a3fc0f14551d7ed61def1c8f82ffe6ae5695601ef78965052b63f885e",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00043-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "5e055cbf9fb52dd7c82d64e62d2849d73bb33c539396231f5a2dc876331ccf32",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00044-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "5cbe51ecdec20388a8e060406159ae936b5048e24c78db272418621a3602da9c",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00045-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "ac1d8a0ef71057b54b37876cf8613ccfd762080a0c45875b7b8ad19308ab5b8f",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00046-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "d20deb8735a95faccd8e755e3508d9fc5cdbf56e68747f627c932fe7d33cff68",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00047-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "4224f8422503fa97240fb4807e5385d9216f4db9036ead21316b037ebc7d5374",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00048-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "673c83439c37bc5ecf71aa38bcfd613cb0ed26277a9196d6108b18eb53af145d",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00049-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "a3bf7351528542cb7644084e84a0f1fa40a4771a24791e867dacce71d4af4071",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00050-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "b826f80b7337533f7799c6e1542fe371458339ec2d7fd9813f80dcce976a7441",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00051-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "884eefee5351ca0a52de217f26f2b7f5b2484d6957a4b74f389dba43fe4584f6",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00052-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "6d20c9fafd55a2a9e25acd6f30ed92ed1b730e566d9693e55b2638fdc5deb2ed",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00053-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "713a151e6083ac56f3661d9b10d9acc8b5d2ce43aec3d72b3631042f238e7046",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00054-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "cc5791325daf99301bb294915a7d81c869ce9d17c53622373dce488e35e400b8",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00055-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "6c887786daac81531eb60728aa0d27b923b174788c684186bb1452eaaec57833",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00056-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "d659287b823fe1d40a60ec8df5440d69ab25878d6a7e7353a2beb61900eb2e78",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00057-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "9bbea409c158af2fe91e434c9513c5774d4aed7abf2780483b78b6eb82e6abc9",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00058-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "95699cdf416721fbd5c87ef632689f2643b9621730176e71bd7a1f43285ddfa2",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00059-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "e01906958b470277d0755362f99889f1e33086a52013e7d935541b57244b44ab",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00060-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "ff4bef8e7d3d2e9242ec21d88c59543ccd6f34c64614fb2c98fb56042160492e",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00061-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "69bfe7f8820dbfbdf1f38f3b4d09417cd636c54daec075b7bb3a23249488e60f",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00062-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "162fd8551e55c282caa96561c22bdbafb9a876879332bf7926ee1026765ae28d",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00063-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "4d598f644de453cb9aa17b39fde3c79aa70a5c90f0393e9257c93dbb4e4b790d",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00064-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "3186332d3f9a693f0d902f1ddd7202bf684c506575d528c8eda6e43f5acd1b5e",
+        "size": 9711093768
+      },
+      {
+        "path": "model-00065-of-00065.safetensors",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "8d64517fa56e8c8aa8f18029cf13059539bba4238148f74540c735c4c4dead7d",
+        "size": 9711093768
+      },
+      {
+        "path": "model.safetensors.index.json",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "0765a4df079ca7441a5663f8a9e3949aa51041e1d5f063ae6da95a5d73a500ba",
+        "size": 100579
+      },
+      {
+        "path": "tokenizer.json",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "c93b11a3d64e1cd925d2264178fce1741f31bf44d20ee1f2259ea2bdd01f8282",
+        "size": 33604895
+      },
+      {
+        "path": "tokenizer.model",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "8146667a1240dd1078cb744fed064230b0d86fdfeda5321d749cb9109a9e5431",
+        "size": 4584257
+      },
+      {
+        "path": "tokenizer_config.json",
+        "repo": "Amazon-FMR/Ergo",
+        "revision": "6c3135eb42c8ef2ae46eb693e1a503f57432ff26",
+        "sha256": "de4a4da1aa15630d853359abaae977b0dc5c1566b97b0925eacdc03942e2b627",
+        "size": 1089
+      }
+    ],
+    "gated": false,
+    "licence": {
+      "conditions": "A licensee or affiliate that runs a Model as a Service business with aggregate gross revenue above US$20M over any 12 consecutive months must sign a separate agreement with Amazon before offering the model (or customised versions) as part of that business. The Acceptable Use Policy (Exhibit A of the licence) applies to every use. Licence text: https://huggingface.co/antirez/ergo-gguf/blob/6d4d3445d2d0a91250a5c898e1a4fbe05584ef16/LICENSE.md",
+      "id": "amazon-ergo-open-weights",
+      "name": "Amazon Ergo Open-Weights License",
+      "tier": "commercial_custom"
+    },
+    "model": {
+      "engine": "safetensors",
+      "spec": {
+        "architecture": "ergo",
+        "context_length": 1048576,
+        "description": "Amazon Ergo at its original MXFP4 precision, the official safetensors checkpoint (65 shards, 626,061,868,552 bytes of weights; 64 layers, 256 experts with 8 active per token; trained context 1,048,576 tokens). It needs about 640 GB of accelerator memory. No node on this release loads safetensors language models: it is listed and pinned so an external vLLM or SGLang operator can serve it through the connector, and a node refuses to serve it. Untested by the Tenzro team.",
+        "family": "ergo",
+        "hf_repo": "Amazon-FMR/Ergo",
+        "id": "amazon-ergo-mxfp4",
+        "min_accelerator_gb": 640,
+        "name": "Amazon Ergo (MXFP4, original weights)",
+        "parameters": "MoE",
+        "quantization": "MXFP4",
+        "served_by": "no engine on this release loads safetensors LLMs; served by an external vLLM or SGLang operator through the connector",
+        "size_bytes": 626061868552
+      }
+    }
+  }
+]

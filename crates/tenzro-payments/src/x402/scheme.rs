@@ -4,8 +4,8 @@
 //!
 //! | scheme id          | how the payer authorizes                                   |
 //! |--------------------|------------------------------------------------------------|
-//! | `tenzro-hybrid`    | Ed25519 + ML-DSA-65 hybrid signature over the credential   |
-//! | `upto`             | Ed25519 + ML-DSA-65 hybrid over a MAXIMUM; settle actual  |
+//! | `tenzro-mldsa65`    | ML-DSA-65 account signature over the credential            |
+//! | `upto`             | ML-DSA-65 account signature over a MAXIMUM; settle actual |
 //! | `exact-eip3009`    | EIP-3009 `transferWithAuthorization` (USDC-style meta-tx)  |
 //! | `permit2`          | Uniswap Permit2 `PermitTransferFrom` signature             |
 //! | `erc7710`          | ERC-7710 redeem of a pre-issued delegation                 |
@@ -31,7 +31,7 @@
 //! The default registry registered by [`X402PaymentServer::new`](super::server::X402PaymentServer::new)
 //! contains:
 //!
-//! - [`TenzroHybridBackend`] under `"tenzro-hybrid"` ([`DEFAULT_SCHEME`]).
+//! - [`TenzroAccountBackend`] under `"tenzro-mldsa65"` ([`DEFAULT_SCHEME`]).
 //! - [`UptoBackend`] under `"upto"`.
 //! - [`Eip3009Backend`] under `"exact-eip3009"` and `"eip3009"`.
 //! - [`Permit2Backend`] under `"permit2"`.
@@ -61,7 +61,7 @@ use crate::x402::payment_required::X402PaymentRequirement;
 use crate::x402::wire;
 
 /// Scheme identifier used when a challenge does not pin one explicitly.
-pub const DEFAULT_SCHEME: &str = "tenzro-hybrid";
+pub const DEFAULT_SCHEME: &str = "tenzro-mldsa65";
 
 /// Usage-metered scheme: buyer signs a maximum, seller settles the actual.
 pub const UPTO_SCHEME: &str = "upto";
@@ -150,8 +150,8 @@ impl SchemeRegistry {
     /// the operator's own EVM RPC: no hosted facilitator is consulted.
     pub fn with_defaults(keys: Arc<dyn EnrolledKeys>) -> Self {
         let mut r = Self::empty();
-        let hybrid: Arc<dyn SchemeBackend> = Arc::new(TenzroHybridBackend::new(keys.clone()));
-        r.register(DEFAULT_SCHEME, hybrid);
+        let account: Arc<dyn SchemeBackend> = Arc::new(TenzroAccountBackend::new(keys.clone()));
+        r.register(DEFAULT_SCHEME, account);
 
         let upto: Arc<dyn SchemeBackend> = Arc::new(UptoBackend::new(keys.clone()));
         r.register(UPTO_SCHEME, upto);
@@ -307,35 +307,35 @@ impl SchemeRegistry {
     }
 }
 
-// ─── Tenzro hybrid backend (default) ──────────────────────────────────────
+// ─── Tenzro account backend (default) ──────────────────────────────────────
 
-/// Internal Tenzro x402 scheme: Ed25519 + ML-DSA-65 hybrid signature over the
+/// Internal Tenzro x402 scheme: the payer's ML-DSA-65 account signature over the
 /// canonical payment authorization
 /// ([`tenzro_types::payment_authorization::payment_authorization_preimage`]),
 /// which binds chain, challenge, payer, payee, amount and asset. The payer is
 /// the account the signing key controls.
-pub struct TenzroHybridBackend {
+pub struct TenzroAccountBackend {
     keys: Arc<dyn EnrolledKeys>,
 }
 
-impl TenzroHybridBackend {
+impl TenzroAccountBackend {
     /// A backend verifying payers against the keys their accounts enrolled.
     pub fn new(keys: Arc<dyn EnrolledKeys>) -> Self {
         Self { keys }
     }
 }
 
-impl std::fmt::Debug for TenzroHybridBackend {
+impl std::fmt::Debug for TenzroAccountBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TenzroHybridBackend")
+        f.debug_struct("TenzroAccountBackend")
             .finish_non_exhaustive()
     }
 }
 
 #[async_trait]
-impl SchemeBackend for TenzroHybridBackend {
+impl SchemeBackend for TenzroAccountBackend {
     fn name(&self) -> &'static str {
-        "tenzro-hybrid"
+        "tenzro-mldsa65"
     }
 
     async fn verify(
@@ -359,7 +359,7 @@ impl SchemeBackend for TenzroHybridBackend {
         }
         let payer = verify_payer(self.keys.as_ref(), challenge, credential)?;
         debug!(
-            "tenzro-hybrid verified credential {} for challenge {}",
+            "tenzro-mldsa65 verified credential {} for challenge {}",
             credential.credential_id, challenge.challenge_id
         );
         Ok(SettlementLeg::Payer(payer))
@@ -451,8 +451,8 @@ impl SchemeBackend for UptoBackend {
 /// - `credential.extra["escrow_id"]` — hex of the escrow the voucher draws on.
 ///   Must equal the challenge's `extra["escrow_id"]` when the challenge pins one.
 /// - `credential.extra["cumulative_amount"]` — the running total, decimal.
-/// - `credential.extra["public_key"]` — the payer's Ed25519 key.
-/// - `credential.signature` — Ed25519 over
+/// - `credential.extra["public_key"]` — the payer's ML-DSA-65 key.
+/// - `credential.signature` — ML-DSA-65 over
 ///   [`tenzro_types::payment_authorization::escrow_voucher_preimage`].
 pub struct BatchSettlementBackend {
     keys: Arc<dyn EnrolledKeys>,
@@ -844,7 +844,7 @@ mod tests {
     fn registry_defaults_contain_all_built_in_schemes() {
         let r = SchemeRegistry::with_defaults(Arc::new(crate::test_support::SeedKeys));
         let ids = r.ids();
-        for expected in ["tenzro-hybrid", "erc7710"] {
+        for expected in ["tenzro-mldsa65", "erc7710"] {
             assert!(
                 ids.iter().any(|id| id == expected),
                 "missing default scheme: {} (got {:?})",
@@ -855,8 +855,8 @@ mod tests {
     }
 
     #[test]
-    fn registry_does_not_alias_exact_to_hybrid() {
-        // The internal Tenzro path is `tenzro-hybrid` only; `"exact"` is reserved for
+    fn registry_does_not_alias_exact_to_the_default_scheme() {
+        // The internal Tenzro path is `tenzro-mldsa65` only; `"exact"` is reserved for
         // future schemes that match the upstream x402 V2 naming.
         let r = SchemeRegistry::with_defaults(Arc::new(crate::test_support::SeedKeys));
         assert!(r.get("exact").is_none());
@@ -878,7 +878,7 @@ mod tests {
         let r = SchemeRegistry::with_defaults(Arc::new(crate::test_support::SeedKeys));
         let ch = make_challenge(""); // no scheme key at all
         let backend = r.lookup_for_challenge(&ch).unwrap();
-        assert_eq!(backend.name(), "tenzro-hybrid");
+        assert_eq!(backend.name(), "tenzro-mldsa65");
     }
 
     #[test]
@@ -1072,9 +1072,9 @@ mod tests {
 
     // ── Tenzro-native backends ─────────────────────────────────────────
 
-    fn hybrid_signer() -> tenzro_crypto::composite::testing::TestHybridSigner {
+    fn account_signer() -> tenzro_crypto::account_signature::testing::TestAccountSigner {
         static SEED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
-        tenzro_crypto::composite::testing::TestHybridSigner::hybrid(
+        tenzro_crypto::account_signature::testing::TestAccountSigner::new(
             SEED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         )
     }
@@ -1144,11 +1144,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hybrid_accepts_an_exact_signed_payment_and_names_the_payer() {
-        let s = hybrid_signer();
-        let ch = tenzro_challenge("tenzro-hybrid", 1_000);
+    async fn the_default_scheme_accepts_an_exact_signed_payment_and_names_the_payer() {
+        let s = account_signer();
+        let ch = tenzro_challenge("tenzro-mldsa65", 1_000);
         let cred = crate::payer_auth::sign_credential(&ch, "x402", "", &s, 1_000, 1_000).unwrap();
-        match TenzroHybridBackend::new(Arc::new(crate::test_support::SeedKeys))
+        match TenzroAccountBackend::new(Arc::new(crate::test_support::SeedKeys))
             .verify(&ch, &cred)
             .await
             .unwrap()
@@ -1159,19 +1159,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hybrid_refuses_a_metered_ceiling_and_a_short_amount() {
-        let s = hybrid_signer();
-        let ch = tenzro_challenge("tenzro-hybrid", 1_000);
+    async fn the_default_scheme_refuses_a_metered_ceiling_and_a_short_amount() {
+        let s = account_signer();
+        let ch = tenzro_challenge("tenzro-mldsa65", 1_000);
         let metered = crate::payer_auth::sign_credential(&ch, "x402", "", &s, 10, 1_000).unwrap();
         assert!(
-            TenzroHybridBackend::new(Arc::new(crate::test_support::SeedKeys))
+            TenzroAccountBackend::new(Arc::new(crate::test_support::SeedKeys))
                 .verify(&ch, &metered)
                 .await
                 .is_err()
         );
         let short = crate::payer_auth::sign_credential(&ch, "x402", "", &s, 999, 999).unwrap();
         assert!(
-            TenzroHybridBackend::new(Arc::new(crate::test_support::SeedKeys))
+            TenzroAccountBackend::new(Arc::new(crate::test_support::SeedKeys))
                 .verify(&ch, &short)
                 .await
                 .is_err()
@@ -1180,7 +1180,7 @@ mod tests {
 
     #[tokio::test]
     async fn upto_accepts_a_charge_under_the_signed_ceiling() {
-        let s = hybrid_signer();
+        let s = account_signer();
         let ch = tenzro_challenge(UPTO_SCHEME, 1_000);
         let cred = crate::payer_auth::sign_credential(&ch, "x402", "", &s, 250, 800).unwrap();
         assert!(
@@ -1193,7 +1193,7 @@ mod tests {
 
     #[tokio::test]
     async fn upto_refuses_a_charge_raised_after_signing() {
-        let s = hybrid_signer();
+        let s = account_signer();
         let ch = tenzro_challenge(UPTO_SCHEME, 1_000);
         let mut cred = crate::payer_auth::sign_credential(&ch, "x402", "", &s, 250, 800).unwrap();
         cred.amount = 801;
@@ -1228,7 +1228,7 @@ mod tests {
             "exact-eip3009",
             "eip3009",
             "permit2",
-            "tenzro-hybrid",
+            "tenzro-mldsa65",
             "upto",
         ] {
             assert!(r.get(id).is_some(), "missing {id}");
@@ -1238,13 +1238,13 @@ mod tests {
     #[tokio::test]
     async fn a_metered_upto_charge_needs_the_meters_signed_record() {
         use crate::metering::{METER_KEY, MeterRecord as _, UsageLine, UsageRecord, attach};
-        let buyer = hybrid_signer();
-        let meter = hybrid_signer();
+        let buyer = account_signer();
+        let meter = account_signer();
         let mut ch = tenzro_challenge(UPTO_SCHEME, 1_000);
         ch.extra.insert(
             METER_KEY.to_string(),
             serde_json::json!(hex::encode(
-                &tenzro_crypto::composite::HybridSigner::public_key(&meter).p256
+                &tenzro_crypto::account_signature::AccountSigner::public_key(&meter).ml_dsa
             )),
         );
         let cred = crate::payer_auth::sign_credential(&ch, "x402", "", &buyer, 1, 1_000).unwrap();
@@ -1257,7 +1257,7 @@ mod tests {
         );
 
         let payer = tenzro_types::Address::new(
-            tenzro_crypto::composite::HybridSigner::public_key(&buyer).account_slot(),
+            tenzro_crypto::account_signature::AccountSigner::public_key(&buyer).account_slot(),
         );
         let lines = vec![UsageLine {
             unit: "output_tokens".into(),
@@ -1299,15 +1299,15 @@ mod tests {
         cumulative: u128,
         charge: u128,
     ) -> PaymentCredential {
-        use tenzro_crypto::composite::HybridSigner;
-        let signer = tenzro_crypto::composite::testing::TestHybridSigner::hybrid(0x77);
-        let pk = signer.public_key().p256.clone();
+        use tenzro_crypto::account_signature::AccountSigner;
+        let signer = tenzro_crypto::account_signature::testing::TestAccountSigner::new(0x77);
+        let pk = signer.public_key().ml_dsa.clone();
         let msg = tenzro_types::payment_authorization::escrow_voucher_preimage(
             1337, &escrow, cumulative, &[0u8; 32],
         );
         let sig = signer
             .sign(
-                tenzro_crypto::composite::SignatureContext::EscrowVoucher,
+                tenzro_crypto::account_signature::SignatureContext::EscrowVoucher,
                 &msg,
             )
             .unwrap();

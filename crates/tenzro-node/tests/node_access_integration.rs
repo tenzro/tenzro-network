@@ -312,8 +312,8 @@ async fn an_unknown_settlement_asset_is_refused() {
 /// against it refused every legitimate payee, and every unit test still passed.
 #[tokio::test]
 async fn a_real_payee_can_set_their_own_settlement_asset() {
-    use tenzro_crypto::composite::testing::TestHybridSigner;
-    use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
+    use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
 
     let n = TestNode::boot().await;
     let registry = n
@@ -323,17 +323,17 @@ async fn a_real_payee_can_set_their_own_settlement_asset() {
         .clone();
 
     // A payee with a real P-256 identity key, registered the ordinary way.
-    let keypair = TestHybridSigner::hybrid(7);
-    let public_key = keypair.public_key().p256.clone();
+    let keypair = TestAccountSigner::with_slh_dsa(7);
+    let public_key = keypair.public_key().ml_dsa.clone();
     {
-        // The payee's ML-DSA-65 key is enrolled in chain state, which the
+        // The payee's SLH-DSA key is enrolled in chain state, which the
         // node reads to check the second leg.
         let mut state =
             tenzro_vm::StateAdapter::with_storage(n.node.storage().expect("node storage").clone());
-        tenzro_vm::account_keys::set_enrolled_pq_key(
+        tenzro_vm::account_keys::set_enrolled_slh_dsa_key(
             &mut state,
             &public_key,
-            keypair.public_key().pq.clone().expect("hybrid"),
+            keypair.public_key().slh_dsa.clone().expect("an SLH-DSA key"),
             &mut Vec::new(),
         );
         state.commit().expect("commit enrolled key");
@@ -341,7 +341,7 @@ async fn a_real_payee_can_set_their_own_settlement_asset() {
     let registered = registry
         .register_human_via_binder(
             b"test-credential".to_vec(),
-            public_key.clone(),
+            keypair.public_key().clone(),
             "integration payee".to_string(),
         )
         .await
@@ -401,8 +401,8 @@ async fn a_real_payee_can_set_their_own_settlement_asset() {
 /// redirect any payee's earnings.
 #[tokio::test]
 async fn another_partys_key_cannot_change_a_payees_settlement_asset() {
-    use tenzro_crypto::composite::testing::TestHybridSigner;
-    use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
+    use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
 
     let n = TestNode::boot().await;
     let registry = n
@@ -411,11 +411,11 @@ async fn another_partys_key_cannot_change_a_payees_settlement_asset() {
         .expect("identity registry")
         .clone();
 
-    let victim = TestHybridSigner::random();
+    let victim = TestAccountSigner::with_slh_dsa(8);
     let registered = registry
         .register_human_via_binder(
             b"test-credential".to_vec(),
-            victim.public_key().p256.clone(),
+            victim.public_key().clone(),
             "victim".to_string(),
         )
         .await
@@ -423,8 +423,8 @@ async fn another_partys_key_cannot_change_a_payees_settlement_asset() {
     let payee_did = registered.identity.did.to_string();
 
     // An attacker signs a perfectly valid signature — with their own key.
-    let attacker = TestHybridSigner::random();
-    let attacker_public_key = attacker.public_key().p256.clone();
+    let attacker = TestAccountSigner::random();
+    let attacker_public_key = attacker.public_key().ml_dsa.clone();
     let timestamp_ms = chrono::Utc::now().timestamp_millis();
     let mut preimage = b"tenzro/settlement-preference/v1".to_vec();
     for field in [
@@ -454,7 +454,7 @@ async fn another_partys_key_cannot_change_a_payees_settlement_asset() {
 
     assert_eq!(resp["error"]["code"], -32001, "got: {resp}");
     assert!(
-        error_message(&resp).contains("authentication keys"),
+        error_message(&resp).contains("is not the identity key"),
         "the refusal should name why: {resp}"
     );
 
@@ -476,8 +476,8 @@ async fn another_partys_key_cannot_change_a_payees_settlement_asset() {
 /// change could be replayed to undo a later one.
 #[tokio::test]
 async fn a_stale_signed_preference_change_is_refused() {
-    use tenzro_crypto::composite::testing::TestHybridSigner;
-    use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
+    use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
 
     let n = TestNode::boot().await;
     let registry = n
@@ -486,17 +486,17 @@ async fn a_stale_signed_preference_change_is_refused() {
         .expect("identity registry")
         .clone();
 
-    let keypair = TestHybridSigner::hybrid(7);
-    let public_key = keypair.public_key().p256.clone();
+    let keypair = TestAccountSigner::with_slh_dsa(7);
+    let public_key = keypair.public_key().ml_dsa.clone();
     {
-        // The payee's ML-DSA-65 key is enrolled in chain state, which the
+        // The payee's SLH-DSA key is enrolled in chain state, which the
         // node reads to check the second leg.
         let mut state =
             tenzro_vm::StateAdapter::with_storage(n.node.storage().expect("node storage").clone());
-        tenzro_vm::account_keys::set_enrolled_pq_key(
+        tenzro_vm::account_keys::set_enrolled_slh_dsa_key(
             &mut state,
             &public_key,
-            keypair.public_key().pq.clone().expect("hybrid"),
+            keypair.public_key().slh_dsa.clone().expect("an SLH-DSA key"),
             &mut Vec::new(),
         );
         state.commit().expect("commit enrolled key");
@@ -504,7 +504,7 @@ async fn a_stale_signed_preference_change_is_refused() {
     let registered = registry
         .register_human_via_binder(
             b"test-credential".to_vec(),
-            public_key.clone(),
+            keypair.public_key().clone(),
             "payee".to_string(),
         )
         .await

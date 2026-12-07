@@ -2,11 +2,11 @@
 
 use std::collections::HashMap;
 
-use k256::ecdsa::{RecoveryId, Signature as K256Sig, SigningKey};
+use k256::ecdsa::SigningKey;
 use sha3::{Digest, Keccak256};
 
-use super::attestation::testing::{pq_key, sign_pq};
-use super::attestation::{Delivery, MemberSignature, PqMemberSignature, attestation_digest};
+use super::attestation::testing::{ml_dsa_key, sign_with};
+use super::attestation::{Delivery, MemberSignature, attestation_digest};
 use super::state::RouteState;
 use super::{
     BridgeRoute, BridgeRouteAdapter, BridgeRouteMode, MintRateLimit, NetworkMintLimits,
@@ -104,6 +104,8 @@ impl RouteState for MemState {
     }
 }
 
+/// A test member's secp256k1 key: the key the bridge contracts on external
+/// chains know the member by. Its ML-DSA-65 committee key derives from it.
 pub fn member_key(seed: u8) -> SigningKey {
     let mut bytes = [0u8; 32];
     bytes[31] = seed.max(1);
@@ -119,18 +121,9 @@ pub fn member_address(sk: &SigningKey) -> [u8; 20] {
     out
 }
 
+/// The ML-DSA-65 committee signature over `prehash` of the member `sk` names.
 pub fn sign(sk: &SigningKey, prehash: &[u8; 32]) -> MemberSignature {
-    use k256::ecdsa::signature::hazmat::PrehashSigner;
-    let (sig, rec): (K256Sig, RecoveryId) = sk.sign_prehash(prehash).expect("sign");
-    let mut out = [0u8; 65];
-    out[..64].copy_from_slice(&sig.to_bytes());
-    out[64] = rec.to_byte();
-    (member_address(sk), out)
-}
-
-/// `sk`'s ML-DSA-65 signature over `prehash`.
-pub fn sign_pq_leg(sk: &SigningKey, prehash: &[u8; 32]) -> PqMemberSignature {
-    sign_pq(&pq_key(&sk.to_bytes()), member_address(sk), prehash)
+    sign_with(&ml_dsa_key(&sk.to_bytes()), member_address(sk), prehash)
 }
 
 pub fn committee(seed_base: u8, n: u8, threshold: u32) -> (Vec<SigningKey>, VerifierQuorum) {
@@ -143,7 +136,7 @@ pub fn committee(seed_base: u8, n: u8, threshold: u32) -> (Vec<SigningKey>, Veri
             .enumerate()
             .map(|(i, k)| VerifierMember {
                 address: member_address(k),
-                pq_public_key: pq_key(&k.to_bytes()).verifying_key_bytes().to_vec(),
+                pq_public_key: ml_dsa_key(&k.to_bytes()).verifying_key_bytes().to_vec(),
                 operator: format!("operator-{seed_base}-{i}"),
                 rpc_provider: format!("rpc-{seed_base}-{i}"),
             })
@@ -177,9 +170,7 @@ pub fn deliver(
         body: body.to_vec(),
         proof: proof.to_vec(),
         committee: vec![],
-        committee_pq: vec![],
         blessing: vec![],
-        blessing_pq: vec![],
     };
     let digest = attestation_digest(route, &d);
     d.committee = keys
@@ -188,24 +179,12 @@ pub fn deliver(
         .take(signers)
         .map(|k| sign(k, &digest))
         .collect();
-    d.committee_pq = keys
-        .committee
-        .iter()
-        .take(signers)
-        .map(|k| sign_pq_leg(k, &digest))
-        .collect();
     if route.blessing.is_some() {
         d.blessing = keys
             .blessing
             .iter()
             .take(signers)
             .map(|k| sign(k, &digest))
-            .collect();
-        d.blessing_pq = keys
-            .blessing
-            .iter()
-            .take(signers)
-            .map(|k| sign_pq_leg(k, &digest))
             .collect();
     }
     d.encode()

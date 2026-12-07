@@ -105,7 +105,7 @@ impl Seller for Shop {
     }
     fn requirement(&self, session_id: &str, total: u128, asset: &str) -> X402PaymentRequirement {
         let mut r = X402PaymentRequirement::new(
-            "tenzro-hybrid",
+            "tenzro-mldsa65",
             "tenzro:1337",
             total.to_string(),
             PAYEE,

@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 #: The default scheme order: a voucher on a channel, then a signed one-off payment.
-DEFAULT_SCHEMES: tuple[str, ...] = ("batch-settlement", "tenzro-hybrid")
+DEFAULT_SCHEMES: tuple[str, ...] = ("batch-settlement", "tenzro-mldsa65")
 
 
 @dataclass(frozen=True)
@@ -67,7 +67,7 @@ class PublisherPolicy:
 
     #: The Tenzro chain payments settle on.
     chain_id: int
-    #: The Tenzro account paid (hex). Payouts reach whatever the account's passkey controls.
+    #: The Tenzro account paid (hex). Payouts reach whatever the account's keys control.
     pay_to: str
     #: Base URL of the x402 facilitator that verifies and settles, such as one
     #: a harness runs beside the publisher.

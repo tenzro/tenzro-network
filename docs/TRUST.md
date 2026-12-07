@@ -17,15 +17,14 @@ own TPM 2.0, Apple Secure Enclave or passkey, and every node re-verifies every r
 
 ## Signed documents
 
-Every trust document carries a W3C Data Integrity proof with cryptosuite `ecdsa-jcs-2019` over P-256:
+Every trust document carries a W3C Data Integrity proof with cryptosuite `mldsa65-jcs-2024` (ML-DSA-65):
 
 - the document without `proof`, and the proof options, are each canonicalised (RFC 8785 JSON Canonicalization) and hashed with SHA-256;
   the signer signs `SHA-256(SHA-256(options) || SHA-256(document))`;
 - the proof options carry the signer's public key as `publicKeyJwk`, and `verificationMethod` is `<signer DID>#hardware-key`; the signer
   DID must be the one that key derives, so no directory lookup is needed;
-- a TPM or Secure Enclave signs that digest directly (`proofValue` = multibase base58btc raw `r||s`);
-- a passkey signs a WebAuthn assertion whose challenge is that digest: the proof adds `authenticatorData`, `clientDataJSON` and `rpId`.
-  User verification is required and synced (backup-eligible) passkeys are refused.
+- the signer signs that digest with its ML-DSA-65 key under the credential signature context (`proofValue` = multibase base58btc ML-DSA-65 signature); a machine's key is held by, or sealed to, its TPM or Secure Enclave, and a person's key is the one their passkey unlocks;
+- the key in `publicKeyJwk` is an `AKP` key with `alg` `ML-DSA-65`. A passkey assertion or any P-256 signature is not a proof, and a document carrying WebAuthn fields is refused.
 
 ## Credentials
 
@@ -49,7 +48,7 @@ its key (or had its identity revoked).
 - `tenzro_getStatusList(issuer)` returns the list as a `BitstringStatusListCredential` (`encodedList` = multibase base64url of the
   GZIP-compressed bitstring, at least 131,072 entries) together with the signed revocations it was computed from.
 
-A network provider is linked to its operator DID by the operator's own policy (below), which lists the P-256 point of the provider machine's hardware identity key
+A network provider is linked to its operator DID by the operator's own policy (below), which lists the ML-DSA-65 key of the provider machine's identity
 (the key registered for the machine DID its announcements are signed as) as a
 receipt key.
 
@@ -61,7 +60,7 @@ An operator publishes what it serves and refuses, signed by its hardware key:
 {
   "type": ["TenzroOperatorPolicy"], "operator": "<DID>", "sequence": 1,
   "validFrom": "...", "validUntil": "...",
-  "receiptKeys": [{ "algorithm": "p256", "publicKey": "<hex x || y>", "pqPublicKey": "<hex ML-DSA-65, when present>", "binding": "<hex composite signature>" }],
+  "receiptKeys": [{ "algorithm": "ml-dsa-65", "publicKey": "<hex ML-DSA-65>", "slhDsaPublicKey": "<hex SLH-DSA-SHAKE-192s, when present>", "binding": "<hex account signature>" }],
   "serves": { "models": ["model-id", "..."], "trust": { "issuers": [...], "require": [...] } },
   "jurisdictions": ["EU", "CH"],
   "refuses": { "categories": ["..."], "unsafeFormats": true },
@@ -70,8 +69,8 @@ An operator publishes what it serves and refuses, signed by its hardware key:
 }
 ```
 
-- A receipt key is a serving node's hardware identity key (P-256, with its ML-DSA-65 leg when the hardware holds one). It signs the
-  operator DID under the `tenzro/trust/receipt-key-binding` signature context (`binding`, both legs when it has two), so only the holder
+- A receipt key is a serving node's identity key (ML-DSA-65, with its SLH-DSA-SHAKE-192s key when the identity has one). It signs the
+  operator DID under the receipt-key-binding signature context (`binding`, both legs when it has two), so only the holder
   of a key can bind it to an operator.
 - A policy takes effect no earlier than it was signed, and a node accepts a newly submitted policy only when its signature is fresh (within
   15 minutes of the node's clock). A policy is in force from its `validFrom` until the next sequence's `validFrom`, and never after its
@@ -84,7 +83,7 @@ An operator publishes what it serves and refuses, signed by its hardware key:
 ### Violations and slashing
 
 `TenzroPolicyViolation { policy, receipt: { kind: "jurisdiction", body }, clause }` is verified by anyone the same way: the policy verifies
-and was published; the receipt is signed by a session key that a hardware identity key the policy binds certified (a composite signature under the
+and was published; the receipt is signed by a session key that an identity key the policy binds certified (an account signature under the
 `tenzro/session/certificate` context) for a period covering the receipt; it was signed while that policy was in force (a later policy does not
 excuse it); and it contradicts the clause (`serves.models`: a model the policy does not list; `jurisdictions`: served outside the declared
 ones). A proven violation is recorded once and fails the operator in every trust verdict that reads it. The same receipt proves one

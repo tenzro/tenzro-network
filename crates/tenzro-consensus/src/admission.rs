@@ -568,8 +568,8 @@ impl AdmissionController {
 mod tests {
     use super::*;
     use std::time::Duration;
-    use tenzro_crypto::HybridSigner;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::AccountSigner;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
     use tenzro_types::primitives::{Address, ChainId, Nonce, Timestamp};
     use tenzro_types::transaction::{SignedTransaction, Transaction, TransactionType};
 
@@ -590,14 +590,14 @@ mod tests {
             ),
             memo: None,
         };
-        let signer = TestHybridSigner::p256_only(from_byte);
+        let signer = TestAccountSigner::new(from_byte);
         let signature = signer
             .sign(
                 tenzro_crypto::SignatureContext::Transaction,
                 tx.hash().as_bytes(),
             )
             .unwrap();
-        SignedTransaction::new(tx, signer.public_key().p256.clone(), signature)
+        SignedTransaction::new(tx, signer.public_key().ml_dsa.clone(), signature)
     }
 
     #[test]

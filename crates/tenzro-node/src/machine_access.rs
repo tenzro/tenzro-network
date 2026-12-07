@@ -56,7 +56,7 @@ use tracing::{info, warn};
 
 use crate::egress_guard::Cidr;
 use crate::node::TenzroNode;
-use crate::passkey_rpc::{CustodyAuthorization, CustodyOperation};
+use crate::custody_rpc::{CustodyAuthorization, CustodyOperation};
 use crate::rpc::JsonRpcError;
 
 /// Key prefix of persisted grants in `CF_METADATA`.
@@ -580,7 +580,7 @@ fn machine_owner(node: &TenzroNode) -> Result<MachineOwner, JsonRpcError> {
 
 /// Refuse unless the machine owner signed a custody challenge for exactly
 /// `target`: the passkey assertion and the ML-DSA-65 leg, both verified by
-/// [`crate::passkey_rpc::require_account_control`].
+/// [`crate::custody_rpc::require_account_control`].
 async fn require_machine_owner(
     node: &Arc<TenzroNode>,
     target: &[u8],
@@ -602,7 +602,7 @@ async fn require_machine_owner(
             })),
         });
     };
-    crate::passkey_rpc::require_account_control(
+    crate::custody_rpc::require_account_control(
         node,
         &owner.account,
         CustodyOperation::MachineAccess,
@@ -740,7 +740,7 @@ pub(crate) async fn handle_add_machine_access(
     node: &Arc<TenzroNode>,
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
-    let req: AddRequest = crate::passkey_rpc::parse_params(params)?;
+    let req: AddRequest = crate::custody_rpc::parse_params(params)?;
     let store = grants(node);
     validate_terms(&req.terms, now_ms())?;
     crate::agent_guardrails::check_new_grant(node, &req.terms.grantee_did, &req.terms.resources)
@@ -786,7 +786,7 @@ pub(crate) async fn handle_list_machine_access(
     node: &Arc<TenzroNode>,
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
-    let req: ListRequest = crate::passkey_rpc::parse_params(params)?;
+    let req: ListRequest = crate::custody_rpc::parse_params(params)?;
     require_machine_owner(node, LIST_TARGET, req.authorization).await?;
     Ok(json!({ "grants": grants(node).list() }))
 }
@@ -796,7 +796,7 @@ pub(crate) async fn handle_revoke_machine_access(
     node: &Arc<TenzroNode>,
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
-    let req: RevokeRequest = crate::passkey_rpc::parse_params(params)?;
+    let req: RevokeRequest = crate::custody_rpc::parse_params(params)?;
     require_machine_owner(node, &revoke_target(&req.grant_id), req.authorization).await?;
     let entry = grants(node)
         .revoke(&req.grant_id)

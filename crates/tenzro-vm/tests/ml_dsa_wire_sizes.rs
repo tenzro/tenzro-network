@@ -7,7 +7,7 @@
 //! signature 3309 bytes, ML-DSA-87 key 2592 and signature 4627 bytes, the
 //! non-default scheme's leg tagged with two more bytes.
 
-use tenzro_types::account_signature::{ClassicalProof, CompositeSignature};
+use tenzro_types::account_signature::AccountSignature;
 use tenzro_types::signature_scheme::SignatureScheme;
 
 const ML_DSA_65: (usize, usize) = (1952, 3309);
@@ -22,8 +22,8 @@ fn scheme_sizes(scheme: SignatureScheme) -> (usize, usize) {
 
 #[test]
 fn the_schemes_carry_the_fips_204_sizes() {
-    assert_eq!(scheme_sizes(SignatureScheme::MlDsa65P256), ML_DSA_65);
-    assert_eq!(scheme_sizes(SignatureScheme::MlDsa87P384), ML_DSA_87);
+    assert_eq!(scheme_sizes(SignatureScheme::MlDsa65), ML_DSA_65);
+    assert_eq!(scheme_sizes(SignatureScheme::MlDsa87), ML_DSA_87);
     assert_eq!(ML_DSA_65.0, tenzro_crypto::pq::ML_DSA_65_VK_LEN);
     assert_eq!(ML_DSA_65.1, tenzro_crypto::pq::ML_DSA_65_SIG_LEN);
 }
@@ -58,25 +58,22 @@ fn a_leg_of_either_scheme_splits_back_into_its_scheme_and_bare_bytes() {
 }
 
 #[test]
-fn a_hybrid_signature_of_either_scheme_round_trips_in_both_encodings() {
+fn an_account_signature_of_either_scheme_round_trips_in_both_encodings() {
     for scheme in SignatureScheme::ALL {
-        let pq = scheme.tag(&vec![0xa5; scheme.ml_dsa_signature_len()]);
-        let sig = CompositeSignature::hybrid(
-            ClassicalProof::Raw {
-                signature: vec![0x11; 64],
-            },
-            pq.clone(),
-        );
+        let ml_dsa = scheme.tag(&vec![0xa5; scheme.ml_dsa_signature_len()]);
+        let slh_dsa = vec![0x3c; tenzro_crypto::slh_dsa::SLH_DSA_SIG_LEN];
+        let sig = AccountSignature::with_slh_dsa(ml_dsa.clone(), slh_dsa.clone());
 
         // Binary: inside a block or a consensus vertex.
         let bin = bincode::serialize(&sig).unwrap();
-        let back: CompositeSignature = bincode::deserialize(&bin).unwrap();
+        let back: AccountSignature = bincode::deserialize(&bin).unwrap();
         assert_eq!(back, sig);
-        assert_eq!(back.pq.as_deref(), Some(pq.as_slice()));
+        assert_eq!(back.ml_dsa, ml_dsa);
+        assert_eq!(back.slh_dsa.as_deref(), Some(slh_dsa.as_slice()));
 
         // Text: over RPC.
         let json = serde_json::to_string(&sig).unwrap();
-        let back: CompositeSignature = serde_json::from_str(&json).unwrap();
+        let back: AccountSignature = serde_json::from_str(&json).unwrap();
         assert_eq!(back, sig);
     }
 }

@@ -20,14 +20,13 @@
 
 use std::sync::{Arc, Mutex};
 
-use ed25519_dalek::Signer as _;
-use tenzro_crypto::composite::testing::TestHybridSigner;
-use tenzro_crypto::composite::{CompositeSignature, HybridSigner, SignatureContext};
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
+use tenzro_crypto::account_signature::{AccountSignature, AccountSigner, SignatureContext};
 use tenzro_crypto::pq::{MlDsaSigningKey, context};
 use tenzro_device_key::batch_signer::RootSignature;
 use tenzro_device_key::delegation::{Clock, DelegationError, DelegationResult};
 use tenzro_device_key::issuer_chain::{
-    ChainIssuerResolver, IdentityHistory, KeyEpoch, LedgerView, ResolverParams, commitment_of,
+    ChainIssuerResolver, IdentityHistory, KeyEpoch, LedgerView, ResolverParams,
 };
 use tenzro_native_ops::identity_keys::{
     IDENTITY_KEY_COMPROMISED_TOPIC, IDENTITY_KEY_UPDATED_TOPIC, IdentityHead, IdentityKeyChange,
@@ -155,7 +154,6 @@ impl LedgerView for View {
                 .into_iter()
                 .map(|e| KeyEpoch {
                     version: e.version,
-                    ed25519: e.ed25519,
                     ml_dsa: e.ml_dsa,
                     effective_from_ms: e.effective_from_ms,
                     compromised_from_ms: e.compromised_from_ms,
@@ -194,21 +192,16 @@ fn resolver(chain: &Chain) -> ChainIssuerResolver {
     )
 }
 
-/// One identity key: both legs.
+/// One identity key: ML-DSA-65.
 struct IdentityKey {
-    ed: ed25519_dalek::SigningKey,
     ml: MlDsaSigningKey,
 }
 
 impl IdentityKey {
     fn new(seed: u8) -> Self {
         Self {
-            ed: ed25519_dalek::SigningKey::from_bytes(&[seed; 32]),
             ml: MlDsaSigningKey::from_seed(&[seed; 32]).unwrap(),
         }
-    }
-    fn ed25519(&self) -> [u8; 32] {
-        self.ed.verifying_key().to_bytes()
     }
     fn ml_dsa(&self) -> Vec<u8> {
         self.ml.verifying_key_bytes().to_vec()
@@ -216,9 +209,9 @@ impl IdentityKey {
     fn update(&self, version: u64, next: Option<&IdentityKey>) -> IdentityKeyChange {
         IdentityKeyChange::Update {
             version,
-            ed25519: self.ed25519(),
             ml_dsa: self.ml_dsa(),
-            next_commitment: next.map(|n| commitment_of(&n.ed25519(), &n.ml_dsa())),
+            next_commitment: next
+                .map(|n| tenzro_crypto::identity_key::next_key_commitment(&n.ml_dsa())),
         }
     }
     /// A batch root signed by this key as `version` of `identity`.
@@ -226,33 +219,31 @@ impl IdentityKey {
         let mut sig = RootSignature {
             identity: identity.to_string(),
             issuer_version: version,
-            issuer_ed25519: self.ed25519(),
             issuer_ml_dsa: self.ml_dsa(),
             signed_at_ms,
             count: 1,
             root: [0xab; 32],
-            ed_signature: [0; 64],
             ml_dsa_signature: Vec::new(),
         };
         let statement = sig.statement();
-        sig.ed_signature = self.ed.sign(&statement).to_bytes();
         sig.ml_dsa_signature = self.ml.sign(context::BATCH_ROOT, &statement);
         sig
     }
 }
 
-/// A person: its passkey and the human DID that derives from it.
+/// A person: its ML-DSA-65 and SLH-DSA keys and the human DID that derives
+/// from the first.
 struct Person {
-    passkey: TestHybridSigner,
+    passkey: TestAccountSigner,
     did: String,
 }
 
 impl Person {
     fn new(seed: u8) -> Self {
-        let passkey = TestHybridSigner::hybrid(seed);
+        let passkey = TestAccountSigner::with_slh_dsa(seed);
         let did = format!(
             "did:tenzro:human:{}",
-            tenzro_types::did_derivation::human_id(&passkey.public_key().p256)
+            tenzro_types::did_derivation::human_id(&passkey.public_key().ml_dsa)
         );
         Self { passkey, did }
     }
@@ -262,38 +253,28 @@ impl Person {
             did: self.did.clone(),
             identity_type: "human".into(),
             display_name: "person".into(),
-            controller_pubkey: self.passkey.public_key().p256.clone(),
-            key_type: "P-256".into(),
+            controller_pubkey: self.passkey.public_key().ml_dsa.clone(),
+            key_type: "ML-DSA-65".into(),
             wallet_id: format!("wallet-{wallet}"),
             wallet_address: Address::new([wallet; 32]),
-            pq_verifying_key: self.passkey.public_key().pq.clone().expect("hybrid"),
+            slh_dsa_verifying_key: self.passkey.public_key().slh_dsa.clone().expect("an SLH-DSA key"),
             metadata: Default::default(),
             proof: RegistrationProof::Hardware {
-                signature: tenzro_types::account_signature::CompositeSignature::classical(
-                    tenzro_types::account_signature::ClassicalProof::Raw {
-                        signature: Vec::new(),
-                    },
-                ),
+                signature: AccountSignature::new(Vec::new()),
             },
         };
         let statement = registration_statement(&payload);
-        let classical =
-            self.passkey
-                .sign_passkey(0x05, SignatureContext::IdentityRegistration, &statement);
-        let pq = self
-            .passkey
-            .sign(SignatureContext::IdentityRegistration, &statement)
-            .unwrap()
-            .pq
-            .expect("hybrid");
         payload.proof = RegistrationProof::Hardware {
-            signature: CompositeSignature::hybrid(classical, pq),
+            signature: self
+                .passkey
+                .sign(SignatureContext::IdentityRegistration, &statement)
+                .unwrap(),
         };
         call(SELECTOR_IDENTITY_REGISTER, &payload)
     }
 
-    /// This person's passkey assertion over the custody challenge for `op`
-    /// over `target`.
+    /// This person's approval of the custody challenge for `op` over
+    /// `target`: both legs of its keys over the challenge digest.
     fn approve(&self, op: &[u8], target: &[u8]) -> AgentTermsApproval {
         let account = vec![0x0a; 32];
         let nonce = [7u8; 16];
@@ -301,12 +282,11 @@ impl Person {
         AgentTermsApproval {
             account,
             nonce,
-            root_public_key: self.passkey.public_key().p256.clone(),
-            signature: self.passkey.sign_passkey_composite(
-                0x05,
-                SignatureContext::AccountOwner,
-                &digest,
-            ),
+            root_public_key: self.passkey.public_key().ml_dsa.clone(),
+            signature: self
+                .passkey
+                .sign(SignatureContext::AccountOwner, &digest)
+                .unwrap(),
         }
     }
 

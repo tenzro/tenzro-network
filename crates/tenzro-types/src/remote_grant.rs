@@ -13,13 +13,13 @@ use sha2::{Digest, Sha256};
 use crate::agent_terms::ServingNode;
 
 /// The layout version.
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 
 /// Bytes of an encoded grant.
 pub const ENCODED_LEN: usize = 1 + 32 * 3 + 8 * 4 + 32 + 16 * 3 + 32 * 3 + 16 + 1;
 
 /// Domain of the digest serving nodes sign for an action on another chain.
-pub const ACT_DOMAIN: &[u8] = b"tenzro/agent-act/v1";
+pub const ACT_DOMAIN: &[u8] = b"tenzro/agent-act/v2";
 
 /// The account address the state tree keys VM system entries under.
 const SYSTEM_ADDRESS: [u8; 20] = [0xFF; 20];
@@ -230,21 +230,18 @@ pub fn system_slot_tree_key(slot: &[u8]) -> [u8; 32] {
     ])
 }
 
-/// A serving node's key leaf: its P-256 key (SEC1, uncompressed) and its
+/// A serving node's key leaf: its ML-DSA-65 key (1952 bytes) and its
 /// operator.
-pub fn key_leaf(sec1_public_key: &[u8; 65], operator_did: &str) -> [u8; 32] {
-    sha256(&[&[0x00], sec1_public_key, operator_did.as_bytes()])
+pub fn key_leaf(ml_dsa_public_key: &[u8], operator_did: &str) -> [u8; 32] {
+    sha256(&[&[0x00], ml_dsa_public_key, operator_did.as_bytes()])
 }
 
-/// The SEC1 form of a serving node's key (`x || y`, hex).
-pub fn serving_node_key(node: &ServingNode) -> Option<[u8; 65]> {
-    let xy = hex::decode(&node.dpop_public_key)
+/// A serving node's ML-DSA-65 key for the agent. `None` unless it is 1952
+/// bytes of hex.
+pub fn serving_node_key(node: &ServingNode) -> Option<Vec<u8>> {
+    hex::decode(&node.node_public_key)
         .ok()
-        .filter(|b| b.len() == 64)?;
-    let mut out = [0u8; 65];
-    out[0] = 0x04;
-    out[1..].copy_from_slice(&xy);
-    Some(out)
+        .filter(|b| b.len() == crate::account_signature::ML_DSA_65_PUBLIC_KEY_LEN)
 }
 
 /// The key leaves of `nodes`, in their order. `None` when a node's key is
@@ -599,7 +596,7 @@ pub fn act_digest(
 }
 
 /// Domain tag of a channel voucher an agent's account pays.
-pub const CHANNEL_DOMAIN: &[u8] = b"tenzro/agent-channel/v1";
+pub const CHANNEL_DOMAIN: &[u8] = b"tenzro/agent-channel/v2";
 
 /// The digest a serving node signs for a voucher paying `cumulative` on
 /// channel `id` of the account `account` on the chain `chain`. A voucher is
@@ -681,7 +678,7 @@ mod tests {
                 7,
                 1000
             )),
-            "046c669c72b5951a78639fc0849f070e8a5c2a8d0ddc0760d631aac95a2523d9"
+            "9b7fd7912a9003545b8e1e548d2a8365fa7e045a219f5fdbda0922be9a803b47"
         );
     }
 
@@ -745,7 +742,10 @@ mod tests {
             Err(GrantDecodeError::Length)
         );
         let mut v = b.clone();
-        v[0] = 2;
+        // The previous version is refused, like any other.
+        v[0] = 1;
+        assert_eq!(RemoteGrant::decode(&v), Err(GrantDecodeError::Version));
+        v[0] = VERSION + 1;
         assert_eq!(RemoteGrant::decode(&v), Err(GrantDecodeError::Version));
         let mut v = b;
         v[321] = 2;
@@ -770,6 +770,22 @@ mod tests {
             ));
         }
         assert_eq!(merkle_root(&[]), [0u8; 32]);
+    }
+
+    #[test]
+    fn a_serving_node_key_is_ml_dsa_65_and_a_p256_key_is_refused() {
+        let node = |key: Vec<u8>| ServingNode {
+            machine_did: "did:tenzro:machine:m".into(),
+            operator_did: "did:tenzro:human:op".into(),
+            node_public_key: hex::encode(key),
+            ..Default::default()
+        };
+        let ml_dsa = node(vec![7; 1952]);
+        assert_eq!(serving_node_key(&ml_dsa), Some(vec![7; 1952]));
+        assert!(key_leaves(std::slice::from_ref(&ml_dsa)).is_some());
+        let p256 = node(vec![7; 64]);
+        assert_eq!(serving_node_key(&p256), None);
+        assert!(key_leaves(&[ml_dsa, p256]).is_none());
     }
 
     #[test]

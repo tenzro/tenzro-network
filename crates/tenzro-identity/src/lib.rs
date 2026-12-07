@@ -11,7 +11,7 @@
 //! TDIP is the identity standard for the Tenzro Network. It recognises
 //! three identity classes:
 //!
-//! - **Human** (`did:tenzro:human:{uuid}`) — rooted in a passkey
+//! - **Human** (`did:tenzro:human:{id}`) — derived from the person's ML-DSA-65 key
 //! - **Delegated agent** (`did:tenzro:machine:{controller}:{uuid}`) — machine
 //!   under a human controller; its authority is only its consensus Terms
 //! - **Autonomous agent** (`did:tenzro:machine:{uuid}`) — self-sovereign machine,
@@ -31,24 +31,28 @@
 //! # Examples
 //!
 //! ```no_run
+//! use tenzro_crypto::account_signature::AccountPublicKey;
 //! use tenzro_identity::registry::IdentityRegistry;
 //!
-//! # async fn example() -> tenzro_identity::error::Result<()> {
+//! # async fn example(person: AccountPublicKey, device: AccountPublicKey)
+//! # -> tenzro_identity::error::Result<()> {
 //! let registry = IdentityRegistry::new();
 //!
-//! // Register a human identity
-//! // The first argument is the passkey credential id that owns this identity;
-//! // the second is the passkey's public half. The registry never sees a secret.
+//! // Register a human identity. `person` is the person's ML-DSA-65 key with
+//! // its SLH-DSA key; the DID derives from the ML-DSA-65 key. The passkey
+//! // credential id names the login device that unlocks that key: it is a
+//! // sign-in factor, never the identity's authority. The registry never sees
+//! // a secret.
 //! let human = registry.register_human_via_binder(
 //!     b"passkey-credential-id".to_vec(),
-//!     vec![1; 32],
+//!     person,
 //!     "Alice".to_string(),
 //! ).await?.identity;
 //!
-//! // Register a machine under the human
+//! // Register a machine under the human, by the machine's ML-DSA-65 key.
 //! let machine = registry.register_machine_with_fee(
 //!     &human.did_string(),
-//!     vec![2; 32],
+//!     device,
 //!     vec!["inference".to_string()],
 //! ).await?.identity;
 //!
@@ -70,7 +74,7 @@ pub mod identity;
 pub mod ivms101;
 pub mod keri;
 pub mod kya;
-pub mod pq_rotation;
+pub mod key_rotation;
 pub mod registry;
 pub mod w3c;
 pub mod wallet_binding;
@@ -82,8 +86,7 @@ pub use delegation::{
 pub use did::{DidType, TenzroDid};
 pub use document::{DidDocument, DidService, VerificationMethod};
 pub use envelope::{
-    EnvelopeError, TenzroDidEnvelope, canonical_preimage, identity_key, params_hash,
-    verify_envelope,
+    EnvelopeError, TenzroDidEnvelope, canonical_preimage, params_hash, verify_envelope,
 };
 pub use erc8004::{
     AgentRecord, Erc8004Adapter, Erc8004Addresses, Erc8004Transport, EthAddress, FeedbackEntry,

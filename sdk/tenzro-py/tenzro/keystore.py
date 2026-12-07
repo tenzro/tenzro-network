@@ -1,10 +1,10 @@
-"""Passkey account keystores, held in consensus state.
+"""Account keystores, held in consensus state.
 
-A passkey account is its devices plus its keystore on the ledger: the passkeys
-that may act for it, its policy, its recovery signers and any recovery in
+An account with a keystore is its devices plus the keystore on the ledger: the ML-DSA-65 keys
+that may act for it (a passkey unlocks each; it carries no authority), its policy, its recovery signers and any recovery in
 progress. Every node answers from the same record, so any linked device works
 through any node. Changes are ``KeystoreUpdate`` transactions, approved by the
-account's passkeys (or, to start a recovery, its recovery signers) over
+account's keys (or, to start a recovery, its recovery signers) over
 :func:`keystore_digest`, which every SDK computes the same way and which names
 the chain the change is for: a chain refuses a change approved for another.
 Any account may send and pay for one.
@@ -18,14 +18,12 @@ from typing import Any
 
 from .rpc import RpcClient
 from .typed_tx import TypedTransaction, TypedTxClient, read_quantity
-from .wallet import HybridSigner, composite_message_representative, composite_signature_json
+from .wallet import ACCOUNT_OWNER_SIGNATURE_CONTEXT, AccountSigner, sign_account
 
-#: Context passkeys approve keystore changes under.
-ACCOUNT_OWNER_SIGNATURE_CONTEXT = b"tenzro/rpc/account-owner"
 #: Context recovery signers approve a recovery under.
 RECOVERY_APPROVAL_SIGNATURE_CONTEXT = b"tenzro/identity/recovery-approval"
 
-_UPDATE_DOMAIN = b"tenzro/keystore-update/v1"
+_UPDATE_DOMAIN = b"tenzro/keystore-update/v2"
 _ROLE = {"recovery_key": 1, "email_verifier": 2, "device": 3}
 _POLICY = {"single_credential": 1, "two_credentials": 2}
 
@@ -85,7 +83,7 @@ def encode_keystore_op(op: Any) -> bytes:
 
 
 _RECOVERY_CODE_DOMAIN = b"tenzro/keystore/recovery-code/v1"
-_RECOVERY_CLAIM_DOMAIN = b"tenzro/keystore/recovery-claim/v1"
+_RECOVERY_CLAIM_DOMAIN = b"tenzro/keystore/recovery-claim/v2"
 
 
 def _chain(chain_id: int) -> bytes:
@@ -101,7 +99,7 @@ def recovery_code_commitment(chain_id: int, account: str, code: str) -> bytes:
 
 def recovery_code_claim(chain_id: int, account: str, code: str, credential: dict[str, Any]) -> bytes:
     """The claim on chain ``chain_id`` that binds the recovery code to the
-    passkey that will join: sent first, by another account, as
+    key that will join: sent first, by another account, as
     ``claim_recovery_code``; the code is revealed with ``recover_with_code``
     once the claim has aged."""
     return hashlib.sha256(
@@ -127,11 +125,6 @@ def _update_digest(update: dict[str, Any]) -> bytes:
     return keystore_digest(update["chain_id"], update["account"], update["previous_commitment"], update["op"])
 
 
-def _sign(signer: HybridSigner, context: bytes, digest: bytes) -> dict[str, Any]:
-    classical, pq = signer.sign_composite(composite_message_representative(context, digest))
-    return composite_signature_json(classical, pq)
-
-
 class KeystoreClient:
     """Reads keystores and builds, approves and sends their changes."""
 
@@ -147,7 +140,7 @@ class KeystoreClient:
         return self._rpc.call("tenzro_getKeystore", params)
 
     def resolve_credential(self, credential_id: str, rp_id: str) -> Any:
-        """The accounts whose keystore links the passkey with this credential id, registered on ``rp_id``."""
+        """The accounts whose keystore links the key with this credential id, whose unlocking passkey is registered on ``rp_id``."""
         return self._rpc.call("tenzro_resolveCredential", {"credential_id": credential_id, "rp_id": rp_id})
 
     def prepare(self, account: str, op: Any, anchor: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -167,31 +160,31 @@ class KeystoreClient:
         }
 
     @staticmethod
-    def approve(update: dict[str, Any], signer: HybridSigner, recovery: bool = False) -> dict[str, Any]:
-        """Add ``signer``'s approval: as a passkey of the account, or with
+    def approve(update: dict[str, Any], signer: AccountSigner, recovery: bool = False) -> dict[str, Any]:
+        """Add ``signer``'s approval: as a key of the account, or with
         ``recovery`` as one of its recovery signers."""
         digest = _update_digest(update)
         context = RECOVERY_APPROVAL_SIGNATURE_CONTEXT if recovery else ACCOUNT_OWNER_SIGNATURE_CONTEXT
-        approval = {"public_key": bytes(signer.p256_public_key()).hex(), "signature": _sign(signer, context, digest)}
+        approval = {"public_key": bytes(signer.ml_dsa_public_key()).hex(), "signature": sign_account(signer, context, digest)}
         return {**update, "approvals": [*update["approvals"], approval]}
 
     @staticmethod
-    def prove(update: dict[str, Any], new_passkey: HybridSigner) -> dict[str, Any]:
-        """Add the proof of possession of the passkey the change adds."""
+    def prove(update: dict[str, Any], new_key: AccountSigner) -> dict[str, Any]:
+        """Add the proof of possession of the key the change adds, signed by that key."""
         digest = _update_digest(update)
-        return {**update, "possession": _sign(new_passkey, ACCOUNT_OWNER_SIGNATURE_CONTEXT, digest)}
+        return {**update, "possession": sign_account(new_key, ACCOUNT_OWNER_SIGNATURE_CONTEXT, digest)}
 
     def send(
         self,
-        sender: HybridSigner,
+        sender: AccountSigner,
         update: dict[str, Any],
         from_account: str | None = None,
         gas_price: int | None = None,
     ) -> Any:
-        """Send ``update``, signed and paid for by ``sender``; with ``from_account`` from the passkey account itself.
+        """Send ``update``, signed and paid for by ``sender``; with ``from_account`` from the account itself.
 
         Without ``from_account`` the sender is a sponsor paying for an account with no balance: it
-        authorizes nothing, the change carrying the passkeys' approvals. The fee is paid at
+        authorizes nothing, the change carrying the keys' approvals. The fee is paid at
         ``gas_price``, or at the node's current price (``eth_gasPrice``).
         """
         return self._txs.send(

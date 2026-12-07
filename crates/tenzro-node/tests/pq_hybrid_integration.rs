@@ -1,13 +1,12 @@
-//! Post-quantum hybrid integration tests.
+//! Post-quantum signing integration tests.
 //!
-//! 1. `hybrid_signed_tx_round_trip`: a transaction signed by a P-256 key with
-//!    an ML-DSA-65 leg survives the wire round-trip and both legs verify
-//!    against the account's keys; altering the transaction after signing
-//!    invalidates it.
+//! 1. `ml_dsa_signed_tx_round_trip`: a transaction signed by an ML-DSA-65 key
+//!    survives the wire round-trip and verifies against the account's key;
+//!    altering the transaction after signing invalidates it.
 //!
-//! 2. `signature_without_classical_leg_rejected`: a transaction payload with
-//!    no composite signature does not deserialize, and an ML-DSA-65 leg alone
-//!    does not verify.
+//! 2. `a_transaction_without_an_ml_dsa_signature_is_rejected`: a transaction
+//!    payload with no signature does not deserialize, and an empty signature
+//!    or a P-256 signature does not verify.
 //!
 //! 3. `restart_survives_pq_genesis`: a node bootstrapped on the PQ-era
 //!    `protocol_version = 2` genesis re-opens cleanly from the same data
@@ -16,8 +15,10 @@
 //! Identity revocation is a consensus transaction; its tests are in
 //! `identity_revocation_consensus`.
 
-use tenzro_crypto::composite::testing::TestHybridSigner;
-use tenzro_crypto::composite::{HybridSigner, PqPolicy, SignatureContext, verify_composite};
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
+use tenzro_crypto::account_signature::{
+    AccountSignature, AccountSigner, SignatureContext, SlhDsaPolicy, verify_account_signature,
+};
 use tenzro_node::{NodeConfig, TenzroNode};
 use tenzro_types::primitives::{Address, ChainId, Nonce};
 use tenzro_types::transaction::{SignedTransaction, Transaction, TransactionType};
@@ -26,7 +27,7 @@ use tenzro_types::transaction::{SignedTransaction, Transaction, TransactionType}
 // 1. Hybrid signed-tx round-trip
 // ---------------------------------------------------------------------------
 
-fn transfer_from(signer: &TestHybridSigner) -> Transaction {
+fn transfer_from(signer: &TestAccountSigner) -> Transaction {
     Transaction::new(
         ChainId::from(1337),
         signer.address(),
@@ -39,37 +40,38 @@ fn transfer_from(signer: &TestHybridSigner) -> Transaction {
 }
 
 #[tokio::test]
-async fn hybrid_signed_tx_round_trip() {
-    let signer = TestHybridSigner::hybrid(7);
+async fn ml_dsa_signed_tx_round_trip() {
+    let signer = TestAccountSigner::new(7);
     let tx = transfer_from(&signer);
     let sig = signer
         .sign(SignatureContext::Transaction, tx.hash().as_bytes())
         .expect("sign");
-    assert_eq!(sig.pq.as_ref().map(Vec::len), Some(3309));
+    assert_eq!(sig.ml_dsa.len(), 3309);
+    assert!(sig.slh_dsa.is_none());
 
-    let signed = SignedTransaction::new(tx, signer.public_key().p256.clone(), sig);
+    let signed = SignedTransaction::new(tx, signer.public_key().ml_dsa.clone(), sig);
     let wire = serde_json::to_vec(&signed).expect("encode");
     let decoded: SignedTransaction = serde_json::from_slice(&wire).expect("decode");
-    assert_eq!(decoded.public_key, signer.public_key().p256);
+    assert_eq!(decoded.public_key, signer.public_key().ml_dsa);
 
-    verify_composite(
+    verify_account_signature(
         signer.public_key(),
         SignatureContext::Transaction,
         decoded.transaction.hash().as_bytes(),
         &decoded.signature,
-        PqPolicy::Required,
+        SlhDsaPolicy::WhenPresent,
     )
-    .expect("both legs verify");
+    .expect("the signature verifies");
 
     let mut altered = decoded.transaction.clone();
     altered.nonce = Nonce::from(1u64);
     assert!(
-        verify_composite(
+        verify_account_signature(
             signer.public_key(),
             SignatureContext::Transaction,
             altered.hash().as_bytes(),
             &decoded.signature,
-            PqPolicy::WhenPresent,
+            SlhDsaPolicy::WhenPresent,
         )
         .is_err(),
         "a signature does not carry over to an altered transaction"
@@ -77,41 +79,43 @@ async fn hybrid_signed_tx_round_trip() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. A signature without its P-256 leg is rejected
+// 2. A transaction without an ML-DSA-65 signature is rejected
 // ---------------------------------------------------------------------------
 
 #[test]
-fn signature_without_classical_leg_rejected() {
-    let signer = TestHybridSigner::hybrid(9);
+fn a_transaction_without_an_ml_dsa_signature_is_rejected() {
+    let signer = TestAccountSigner::new(9);
     let tx = transfer_from(&signer);
     let sig = signer
         .sign(SignatureContext::Transaction, tx.hash().as_bytes())
         .expect("sign");
-    let signed = SignedTransaction::new(tx, signer.public_key().p256.clone(), sig);
+    let signed = SignedTransaction::new(tx, signer.public_key().ml_dsa.clone(), sig);
 
     let mut json = serde_json::to_value(&signed).expect("encode");
     json.as_object_mut().expect("object").remove("signature");
     assert!(
         serde_json::from_value::<SignedTransaction>(json).is_err(),
-        "a transaction without a composite signature does not decode"
+        "a transaction without a signature does not decode"
     );
 
-    let mut stripped = signed.signature.clone();
-    stripped.classical = tenzro_types::account_signature::ClassicalProof::Raw {
-        signature: Vec::new(),
-    };
-    assert!(!stripped.has_classical_leg());
-    assert!(
-        verify_composite(
-            signer.public_key(),
-            SignatureContext::Transaction,
-            signed.transaction.hash().as_bytes(),
-            &stripped,
-            PqPolicy::Required,
-        )
-        .is_err(),
-        "the ML-DSA-65 leg alone does not authorize"
-    );
+    let hash = signed.transaction.hash();
+    let p256 = signer.sign_external(hash.as_bytes()).expect("external");
+    for (case, stripped) in [
+        ("an empty signature", AccountSignature::new(Vec::new())),
+        ("a P-256 signature", AccountSignature::new(p256)),
+    ] {
+        assert!(
+            verify_account_signature(
+                signer.public_key(),
+                SignatureContext::Transaction,
+                hash.as_bytes(),
+                &stripped,
+                SlhDsaPolicy::WhenPresent,
+            )
+            .is_err(),
+            "{case} does not authorize"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -168,7 +172,7 @@ async fn restart_survives_pq_genesis() {
         genesis.header.metadata.protocol_version, PQ_HYBRID_PROTOCOL_VERSION,
         "persisted genesis must stamp the PQ-hybrid protocol version"
     );
-    assert_eq!(PQ_HYBRID_PROTOCOL_VERSION, 2);
+    assert_eq!(PQ_HYBRID_PROTOCOL_VERSION, 3);
 }
 
 // ---------------------------------------------------------------------------

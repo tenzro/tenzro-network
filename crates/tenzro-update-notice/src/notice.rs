@@ -2,24 +2,22 @@
 //!
 //! The envelope is the one `tenzro update` already uses for its manifests: the
 //! exact signed bytes in base64 and one or more signatures, each naming its key
-//! by the SHA-256 of the uncompressed SEC1 public key. The signed message is a
-//! domain string followed by the payload, so a signature made for a notice is
-//! worth nothing on a manifest and the reverse.
+//! by its key id ([`key_id`]). A signature is ML-DSA-65 (FIPS 204) by a release
+//! key. The signed message is a domain string followed by the payload, so a
+//! signature made for a notice is worth nothing on a manifest and the reverse.
 
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
 
 use base64::Engine as _;
-#[cfg(any(test, feature = "test-keys"))]
-use p256::ecdsa::signature::hazmat::PrehashSigner;
-use p256::ecdsa::signature::hazmat::PrehashVerifier;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tenzro_crypto::pq::{ML_DSA_65_SIG_LEN, ML_DSA_65_VK_LEN, MlDsaSigningKey, ml_dsa_verify};
 
 /// Format identifier of the notice payload.
-pub const SPEC: &str = "tenzro-notice/1";
-const DOMAIN: &[u8] = b"tenzro-update/1\nnotice\n";
+pub const SPEC: &str = "tenzro-notice/2";
+const DOMAIN: &[u8] = b"tenzro-update/3\nnotice\n";
 
 /// Largest signed notice a node reads from a file, the network or a peer.
 pub const MAX_ENVELOPE_BYTES: usize = 32 * 1024;
@@ -41,56 +39,33 @@ pub const ANY_PLATFORM: &str = "any";
 /// Largest archive a notice may list.
 pub const MAX_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// The release key the installers verify `SHA256SUMS` with (`scripts/install/install.sh`).
-const RELEASE_KEY_SPKI_PEM: &str = "-----BEGIN PUBLIC KEY-----
-MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE3/NYEWx6w1OdV23xU656MhkpzxNM
-PAP5jhmCYs7mWBx/W6lVL7cgwsTRlzcNq8iMIyU2lPMsmGNC7nZkxpaTZA==
------END PUBLIC KEY-----";
+/// The FIPS 204 context of the ML-DSA-65 signature on a notice; the signed
+/// bytes start with the notice's own domain.
+pub const ML_DSA_CONTEXT: &[u8] = b"tenzro/update/ml-dsa";
 
-/// A P-256 public key in PEM (SubjectPublicKeyInfo), as uncompressed SEC1.
-pub fn public_key_from_pem(pem: &str) -> Result<Vec<u8>, NoticeError> {
-    use p256::pkcs8::DecodePublicKey;
-    p256::PublicKey::from_public_key_pem(pem)
-        .map(|k| k.to_sec1_bytes().to_vec())
-        .map_err(|e| malformed(format!("public key: {e}")))
+/// An ML-DSA-65 public key from its hex form, the form
+/// `tenzro release ml-dsa keygen` prints and a trusted keys file lists.
+pub fn public_key_from_hex(text: &str) -> Result<Vec<u8>, NoticeError> {
+    let key = hex::decode(text.trim()).map_err(|e| malformed(format!("public key: {e}")))?;
+    if key.len() != ML_DSA_65_VK_LEN {
+        return Err(malformed("public key: not an ML-DSA-65 public key"));
+    }
+    Ok(key)
 }
 
-/// The embedded release public key, uncompressed SEC1.
-pub fn release_key_sec1() -> Vec<u8> {
-    use p256::pkcs8::DecodePublicKey;
-    p256::PublicKey::from_public_key_pem(RELEASE_KEY_SPKI_PEM)
-        .expect("the embedded release key parses")
-        .to_sec1_bytes()
-        .to_vec()
-}
-
-/// The embedded release key's fingerprint: SHA-256 of its DER SubjectPublicKeyInfo, hex.
-pub fn release_key_fingerprint() -> String {
-    use p256::pkcs8::DecodePublicKey;
-    let key = p256::PublicKey::from_public_key_pem(RELEASE_KEY_SPKI_PEM)
-        .expect("the embedded release key parses");
-    fingerprint(&key)
-}
-
-/// SHA-256 of a key's DER SubjectPublicKeyInfo, hex.
-pub fn fingerprint(key: &p256::PublicKey) -> String {
-    use p256::pkcs8::EncodePublicKey;
-    let der = key.to_public_key_der().expect("a P-256 key encodes");
-    hex::encode(Sha256::digest(der.as_bytes()))
-}
-
-/// The keys a node trusts for notices: the `targets` list of
-/// `<data_dir>/update/trusted-keys.json` when that file exists (the same file
-/// `tenzro update` reads), else the embedded release key.
+/// The keys a node trusts for notices: the `targets_ml_dsa` list of
+/// `<data_dir>/update/trusted-keys.json` (the same file `tenzro update`
+/// reads). No key is built in: without that file the list is empty, and
+/// [`verify`] refuses every notice.
 pub fn trusted_keys(data_dir: &Path) -> Result<Vec<Vec<u8>>, NoticeError> {
     #[derive(Deserialize)]
     struct File {
-        targets: Vec<String>,
+        targets_ml_dsa: Vec<String>,
     }
     let path = data_dir.join("update").join("trusted-keys.json");
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![release_key_sec1()]),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => {
             return Err(NoticeError::Malformed(format!(
                 "read {}: {e}",
@@ -100,15 +75,11 @@ pub fn trusted_keys(data_dir: &Path) -> Result<Vec<Vec<u8>>, NoticeError> {
     };
     let f: File = serde_json::from_slice(&bytes)
         .map_err(|e| NoticeError::Malformed(format!("{}: {e}", path.display())))?;
-    f.targets
+    f.targets_ml_dsa
         .iter()
         .map(|h| {
-            let k = hex::decode(h)
-                .map_err(|e| NoticeError::Malformed(format!("{}: {e}", path.display())))?;
-            p256::PublicKey::from_sec1_bytes(&k).map_err(|_| {
-                NoticeError::Malformed(format!("{}: not a P-256 public key", path.display()))
-            })?;
-            Ok(k)
+            public_key_from_hex(h)
+                .map_err(|e| NoticeError::Malformed(format!("{}: {e}", path.display())))
         })
         .collect()
 }
@@ -494,44 +465,36 @@ pub struct Envelope {
 /// One signature in an [`Envelope`].
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Signature {
-    /// Hex SHA-256 of the signer's uncompressed SEC1 public key.
+    /// [`key_id`] of the signer's ML-DSA-65 public key.
     pub keyid: String,
-    /// ECDSA P-256 over SHA-256(`domain || payload`): hex raw `r || s` or hex DER.
+    /// Hex of the ML-DSA-65 signature over `domain || payload` under
+    /// [`ML_DSA_CONTEXT`].
     pub sig: String,
 }
 
-/// Hex SHA-256 of an uncompressed SEC1 public key.
-pub fn key_id(sec1: &[u8]) -> String {
-    hex::encode(Sha256::digest(sec1))
+/// The key id of an ML-DSA-65 public key: hex SHA-256 of `ML-DSA-65`, a
+/// newline and the key, so the id also names the scheme.
+pub fn key_id(public_key: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(b"ML-DSA-65\n");
+    h.update(public_key);
+    hex::encode(h.finalize())
 }
 
-/// Raw 64-byte `r || s` from hex raw, hex DER, or base64 DER.
+/// An ML-DSA-65 signature from its hex or base64 form.
 pub fn signature_bytes(text: &str) -> Option<Vec<u8>> {
     let text = text.trim();
     let raw = hex::decode(text)
         .ok()
         .or_else(|| base64::engine::general_purpose::STANDARD.decode(text).ok())?;
-    if raw.len() == 64 {
-        return Some(raw);
-    }
-    p256::ecdsa::Signature::from_der(&raw)
-        .ok()
-        .map(|s| s.to_bytes().to_vec())
+    (raw.len() == ML_DSA_65_SIG_LEN).then_some(raw)
 }
 
-fn verify_prehash(sec1: &[u8], message: &[u8], sig: &[u8]) -> bool {
-    let digest: [u8; 32] = Sha256::digest(message).into();
-    let Ok(vk) = p256::ecdsa::VerifyingKey::from_sec1_bytes(sec1) else {
-        return false;
-    };
-    let Ok(sig) = p256::ecdsa::Signature::from_slice(sig) else {
-        return false;
-    };
-    vk.verify_prehash(&digest, &sig.normalize_s()).is_ok()
+fn verify_signature(public_key: &[u8], message: &[u8], sig: &[u8]) -> bool {
+    ml_dsa_verify(public_key, ML_DSA_CONTEXT, message, sig).is_ok()
 }
 
 /// The bytes a signer signs for `payload`: the domain, then the payload.
-/// The release signing run signs this file with the release key.
 pub fn signing_message(payload: &[u8]) -> Vec<u8> {
     let mut m = DOMAIN.to_vec();
     m.extend_from_slice(payload);
@@ -539,88 +502,68 @@ pub fn signing_message(payload: &[u8]) -> Vec<u8> {
 }
 
 /// Builds the envelope for `payload` from a signature made elsewhere over
-/// [`signing_message`], and checks it against `public_sec1` before returning it.
-pub fn assemble(
-    payload: &[u8],
-    public_sec1: &[u8],
-    signature: &str,
-) -> Result<Vec<u8>, NoticeError> {
+/// [`signing_message`] under [`ML_DSA_CONTEXT`], and checks it against
+/// `public_key` before returning it.
+pub fn assemble(payload: &[u8], public_key: &[u8], signature: &str) -> Result<Vec<u8>, NoticeError> {
     let sig = signature_bytes(signature)
-        .ok_or_else(|| malformed("the signature is not raw, DER or base64 DER"))?;
-    if !verify_prehash(public_sec1, &signing_message(payload), &sig) {
+        .ok_or_else(|| malformed("the signature is not hex or base64 of an ML-DSA-65 signature"))?;
+    if !verify_signature(public_key, &signing_message(payload), &sig) {
         return Err(NoticeError::BadSignature);
     }
     let env = Envelope {
         payload: base64::engine::general_purpose::STANDARD.encode(payload),
         signatures: vec![Signature {
-            keyid: key_id(public_sec1),
+            keyid: key_id(public_key),
             sig: hex::encode(sig),
         }],
     };
     serde_json::to_vec_pretty(&env).map_err(malformed)
 }
 
-/// A P-256 key held in memory, for tests. The release key is never held this
-/// way, and no build that ships has this type.
+/// Signs `payload` with the release holder's ML-DSA-65 key and returns the
+/// envelope bytes.
+pub fn sign(payload: &[u8], key: &MlDsaSigningKey) -> Vec<u8> {
+    let sig = key.sign(ML_DSA_CONTEXT, &signing_message(payload));
+    assemble(payload, key.verifying_key_bytes(), &hex::encode(sig))
+        .expect("a fresh signature verifies")
+}
+
+/// An ML-DSA-65 key held in memory, for tests.
 #[cfg(any(test, feature = "test-keys"))]
-pub struct LocalKey(p256::ecdsa::SigningKey);
+pub struct LocalKey(MlDsaSigningKey);
 
 #[cfg(any(test, feature = "test-keys"))]
 impl LocalKey {
-    /// A key from a 32-byte scalar.
-    pub fn from_bytes(scalar: &[u8; 32]) -> Result<Self, NoticeError> {
-        p256::ecdsa::SigningKey::from_slice(scalar)
-            .map(Self)
-            .map_err(|_| malformed("not a P-256 scalar"))
+    /// A key from its 32-byte seed.
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        Self(MlDsaSigningKey::from_seed(seed).expect("a seed is 32 bytes"))
     }
 
-    /// A key from a PKCS#8 PEM private key.
-    pub fn from_pem(pem: &str) -> Result<Self, NoticeError> {
-        use p256::pkcs8::DecodePrivateKey;
-        p256::ecdsa::SigningKey::from_pkcs8_pem(pem)
-            .map(Self)
-            .map_err(|e| malformed(format!("private key: {e}")))
+    /// The seed as one line of hex: the key file `tenzro release ml-dsa
+    /// keygen` writes.
+    pub fn seed_hex(&self) -> String {
+        hex::encode(self.0.seed_bytes())
     }
 
-    /// The private key as PKCS#8 PEM, for a test key file.
-    pub fn to_pem(&self) -> String {
-        use p256::pkcs8::EncodePrivateKey;
-        self.0
-            .to_pkcs8_pem(Default::default())
-            .expect("a P-256 key encodes")
-            .to_string()
+    /// The ML-DSA-65 public key.
+    pub fn public_key(&self) -> Vec<u8> {
+        self.0.verifying_key_bytes().to_vec()
     }
 
-    /// The uncompressed SEC1 public key.
-    pub fn public_sec1(&self) -> Vec<u8> {
-        self.0
-            .verifying_key()
-            .to_sec1_point(false)
-            .as_bytes()
-            .to_vec()
-    }
-
-    /// Whether this is the embedded release key's pair. Such a key is refused
-    /// by the publisher command: the release key signs only in the release signing run.
-    pub fn is_release_key(&self) -> bool {
-        self.public_sec1() == release_key_sec1()
+    /// The signing key itself.
+    pub fn signing_key(&self) -> &MlDsaSigningKey {
+        &self.0
     }
 
     /// Signs `payload` and returns the envelope bytes.
     pub fn sign(&self, payload: &[u8]) -> Vec<u8> {
-        let digest: [u8; 32] = Sha256::digest(signing_message(payload)).into();
-        let sig: p256::ecdsa::Signature = self
-            .0
-            .sign_prehash(&digest)
-            .expect("signing a digest succeeds");
-        assemble(payload, &self.public_sec1(), &hex::encode(sig.to_bytes()))
-            .expect("a fresh signature verifies")
+        sign(payload, &self.0)
     }
 }
 
 /// What a node checks a notice against.
 pub struct Policy<'a> {
-    /// Trusted public keys, uncompressed SEC1.
+    /// Trusted ML-DSA-65 public keys.
     pub keys: &'a [Vec<u8>],
     /// The channel this node follows.
     pub channel: &'a str,
@@ -647,7 +590,7 @@ pub fn verify(bytes: &[u8], policy: &Policy<'_>) -> Result<Notice, NoticeError> 
     let signed = env.signatures.iter().any(|s| {
         policy.keys.iter().any(|k| {
             key_id(k) == s.keyid
-                && signature_bytes(&s.sig).is_some_and(|sig| verify_prehash(k, &message, &sig))
+                && signature_bytes(&s.sig).is_some_and(|sig| verify_signature(k, &message, &sig))
         })
     });
     if !signed {
@@ -686,10 +629,10 @@ pub mod fixture {
 
     /// A fixed local test key.
     pub fn key(seed: u8) -> LocalKey {
-        let mut scalar = [0u8; 32];
-        scalar[0] = 0x21;
-        scalar[31] = seed.max(1);
-        LocalKey::from_bytes(&scalar).unwrap()
+        let mut bytes = [0u8; 32];
+        bytes[0] = 0x21;
+        bytes[31] = seed;
+        LocalKey::from_seed(&bytes)
     }
 
     /// The clock the fixtures use.
@@ -743,7 +686,7 @@ mod tests {
     #[test]
     fn a_valid_notice_is_accepted_under_each_severity() {
         let k = key(1);
-        let keys = vec![k.public_sec1()];
+        let keys = vec![k.public_key()];
         for sev in [
             Severity::Normal,
             Severity::Security,
@@ -758,7 +701,7 @@ mod tests {
     #[test]
     fn a_tampered_notice_is_refused() {
         let k = key(1);
-        let keys = vec![k.public_sec1()];
+        let keys = vec![k.public_key()];
         let mut env: Envelope =
             serde_json::from_slice(&signed(&k, &notice("0.2.2", Severity::Normal))).unwrap();
         // Change a signed byte: the version in the payload.
@@ -775,7 +718,7 @@ mod tests {
     #[test]
     fn an_unsigned_notice_or_one_signed_by_another_key_is_refused() {
         let k = key(1);
-        let keys = vec![k.public_sec1()];
+        let keys = vec![k.public_key()];
         let env = Envelope {
             payload: base64::engine::general_purpose::STANDARD
                 .encode(serde_json::to_vec(&notice("0.2.2", Severity::Normal)).unwrap()),
@@ -799,7 +742,7 @@ mod tests {
     #[test]
     fn an_expired_notice_is_refused() {
         let k = key(1);
-        let keys = vec![k.public_sec1()];
+        let keys = vec![k.public_key()];
         let mut n = notice("0.2.2", Severity::Normal);
         n.expires_ms = NOW - 1;
         n.issued_ms = NOW - 1000;
@@ -810,7 +753,7 @@ mod tests {
     #[test]
     fn an_older_release_than_the_running_one_is_a_downgrade() {
         let k = key(1);
-        let keys = vec![k.public_sec1()];
+        let keys = vec![k.public_key()];
         let err = verify(
             &signed(&k, &notice("0.2.0", Severity::Normal)),
             &policy(&keys, "0.2.1"),
@@ -851,14 +794,14 @@ mod tests {
             .decode(&env.payload)
             .unwrap();
         let sig = signature_bytes(&env.signatures[0].sig).unwrap();
-        assert!(verify_prehash(key, &signing_message(&payload), &sig));
+        assert!(verify_signature(key, &signing_message(&payload), &sig));
         serde_json::from_slice(&payload).unwrap()
     }
 
     #[test]
     fn a_notice_with_artifacts_verifies_for_this_reader_and_for_one_that_never_knew_them() {
         let k = key(1);
-        let keys = vec![k.public_sec1()];
+        let keys = vec![k.public_key()];
         let mut with = notice("0.2.2", Severity::Normal);
         with.artifacts = vec![
             artifact("x86_64-linux", "tenzro-node", "cd"),
@@ -892,7 +835,7 @@ mod tests {
     #[test]
     fn a_notice_signed_before_artifacts_existed_still_verifies() {
         let k = key(1);
-        let keys = vec![k.public_sec1()];
+        let keys = vec![k.public_key()];
         // The payload a release signed before the field existed: no such key in it.
         let mut payload = serde_json::to_value(notice("0.2.2", Severity::Normal)).unwrap();
         payload
@@ -1002,7 +945,7 @@ mod tests {
     #[test]
     fn a_notice_for_another_channel_is_refused() {
         let k = key(1);
-        let keys = vec![k.public_sec1()];
+        let keys = vec![k.public_key()];
         let mut n = notice("0.2.2", Severity::Normal);
         n.channel = "security".into();
         let err = verify(&signed(&k, &n), &policy(&keys, "0.2.1")).unwrap_err();
@@ -1012,7 +955,7 @@ mod tests {
     #[test]
     fn a_notice_issued_in_the_future_is_refused() {
         let k = key(1);
-        let keys = vec![k.public_sec1()];
+        let keys = vec![k.public_key()];
         let mut n = notice("0.2.2", Severity::Normal);
         n.issued_ms = NOW + MAX_CLOCK_SKEW_MS + 1;
         n.expires_ms = n.issued_ms + 1000;
@@ -1025,7 +968,7 @@ mod tests {
     #[test]
     fn a_notice_carries_data_only() {
         let k = key(1);
-        let keys = vec![k.public_sec1()];
+        let keys = vec![k.public_key()];
         let mut bad = Vec::new();
         let mut n = notice("0.2.2", Severity::Normal);
         n.notes = "run \u{1b}[2J this".into();
@@ -1057,48 +1000,86 @@ mod tests {
     fn a_signature_made_elsewhere_over_the_signing_message_assembles() {
         let k = key(1);
         let payload = serde_json::to_vec(&notice("0.2.2", Severity::Security)).unwrap();
-        // What the release signing run does: sign the message file, hand back DER in base64.
-        let digest: [u8; 32] = Sha256::digest(signing_message(&payload)).into();
-        let sig: p256::ecdsa::Signature = k.0.sign_prehash(&digest).unwrap();
-        let b64 = base64::engine::general_purpose::STANDARD.encode(sig.to_der().as_bytes());
-        let env = assemble(&payload, &k.public_sec1(), &b64).unwrap();
-        verify(&env, &policy(&[k.public_sec1()], "0.2.1")).unwrap();
+        // What an offline signer hands back: the signature in hex or base64.
+        let sig = k
+            .signing_key()
+            .sign(ML_DSA_CONTEXT, &signing_message(&payload));
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&sig);
+        for text in [b64.clone(), hex::encode(&sig)] {
+            let env = assemble(&payload, &k.public_key(), &text).unwrap();
+            verify(&env, &policy(&[k.public_key()], "0.2.1")).unwrap();
+        }
         assert_eq!(
-            assemble(&payload, &key(2).public_sec1(), &b64).unwrap_err(),
+            assemble(&payload, &key(2).public_key(), &b64).unwrap_err(),
             NoticeError::BadSignature
         );
     }
 
     #[test]
-    fn the_embedded_key_is_the_installers() {
-        assert!(
-            release_key_fingerprint().starts_with("c88aaee7"),
-            "{}",
-            release_key_fingerprint()
+    fn a_signature_of_another_scheme_domain_or_format_is_refused() {
+        let k = key(1);
+        let keys = [k.public_key()];
+        let n = notice("0.2.2", Severity::Normal);
+        let payload = serde_json::to_vec(&n).unwrap();
+        let envelope = |sig: Vec<u8>| {
+            serde_json::to_vec(&Envelope {
+                payload: base64::engine::general_purpose::STANDARD.encode(&payload),
+                signatures: vec![Signature {
+                    keyid: key_id(&k.public_key()),
+                    sig: hex::encode(sig),
+                }],
+            })
+            .unwrap()
+        };
+        // An ECDSA P-256 signature is 64 bytes: it is no ML-DSA-65 signature.
+        assert_eq!(
+            verify(&envelope(vec![7u8; 64]), &policy(&keys, "0.2.1")).unwrap_err(),
+            NoticeError::BadSignature
         );
-        let installer = include_str!("../../../scripts/install/install.sh");
-        let body = RELEASE_KEY_SPKI_PEM.lines().nth(1).unwrap();
-        assert!(
-            installer.contains(body),
-            "the embedded release key differs from install.sh"
+        // The trusted key's signature under the domain of an older format.
+        let mut old = b"tenzro-update/1\nnotice\n".to_vec();
+        old.extend_from_slice(&payload);
+        let sig = k.signing_key().sign(ML_DSA_CONTEXT, &old);
+        assert_eq!(
+            verify(&envelope(sig), &policy(&keys, "0.2.1")).unwrap_err(),
+            NoticeError::BadSignature
         );
-        assert!(!key(1).is_release_key());
+        // A correctly signed notice that names the older format.
+        let mut older = n;
+        older.spec = "tenzro-notice/1".into();
+        assert!(matches!(
+            verify(&signed(&k, &older), &policy(&keys, "0.2.1")).unwrap_err(),
+            NoticeError::Malformed(_)
+        ));
     }
 
     #[test]
-    fn trusted_keys_default_to_the_release_key_and_a_file_replaces_it() {
+    fn no_key_is_built_in_and_the_trusted_keys_file_lists_the_keys() {
         let d = tempfile::tempdir().unwrap();
-        assert_eq!(trusted_keys(d.path()).unwrap(), vec![release_key_sec1()]);
-        std::fs::create_dir_all(d.path().join("update")).unwrap();
+        assert!(trusted_keys(d.path()).unwrap().is_empty());
         let k = key(9);
+        assert_eq!(
+            verify(
+                &signed(&k, &notice("0.2.2", Severity::Normal)),
+                &policy(&trusted_keys(d.path()).unwrap(), "0.2.1")
+            )
+            .unwrap_err(),
+            NoticeError::NoKeys
+        );
+        std::fs::create_dir_all(d.path().join("update")).unwrap();
+        let file = d.path().join("update/trusted-keys.json");
         std::fs::write(
-            d.path().join("update/trusted-keys.json"),
-            format!(
-                r#"{{"targets":["{}"],"timestamp":[]}}"#,
-                hex::encode(k.public_sec1())
-            ),
+            &file,
+            format!(r#"{{"targets_ml_dsa":["{}"]}}"#, hex::encode(k.public_key())),
         )
         .unwrap();
-        assert_eq!(trusted_keys(d.path()).unwrap(), vec![k.public_sec1()]);
+        assert_eq!(trusted_keys(d.path()).unwrap(), vec![k.public_key()]);
+        // A P-256 key (65 bytes) is no release key.
+        std::fs::write(
+            &file,
+            format!(r#"{{"targets_ml_dsa":["{}"]}}"#, "04".repeat(65)),
+        )
+        .unwrap();
+        assert!(trusted_keys(d.path()).is_err());
     }
 }

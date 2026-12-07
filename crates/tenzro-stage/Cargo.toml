@@ -1,0 +1,40 @@
+[package]
+name = "tenzro-stage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Layer-pipeline serving of one large model across Tenzro nodes: the stage protocol (tenzro/stage/1), the stage server, the chain coordinator and the layer-split placement"
+
+[features]
+# The adapter over the ds4 engine's layer-range stage (CPU build of ds4);
+# `ds4-cuda` adds its CUDA backend and needs nvcc.
+ds4 = ["dep:praecise-runtime", "praecise-runtime/ds4"]
+ds4-cuda = ["ds4", "praecise-runtime/ds4-cuda"]
+
+[dependencies]
+praecise-runtime = { workspace = true, default-features = false, optional = true }
+tenzro-cluster = { workspace = true }
+tenzro-iroh = { workspace = true }
+iroh = { workspace = true }
+async-trait = { workspace = true }
+bincode = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true }
+parking_lot = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[[example]]
+name = "stage_chain_check"
+required-features = ["ds4"]
+
+[lints]
+workspace = true

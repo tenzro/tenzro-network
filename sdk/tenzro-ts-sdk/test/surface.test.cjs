@@ -199,18 +199,17 @@ test("a task is delegated only after the node's card proved its identity; otherw
 });
 
 /** A software P-256 key standing in for the hardware account key. */
-function softSender(did) {
-  const { generateKeyPairSync, sign } = require("node:crypto");
-  const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
-  const jwk = publicKey.export({ format: "jwk" });
-  const xy = Buffer.concat([Buffer.from(jwk.x, "base64url"), Buffer.from(jwk.y, "base64url")]);
-  return {
-    did,
-    signer: {
-      publicKey: () => new Uint8Array(xy),
-      sign: async (message) => new Uint8Array(sign("sha256", Buffer.from(message), { key: privateKey, dsaEncoding: "ieee-p1363" })),
-    },
+function softSender(did, withSlhLeg) {
+  const { ml_dsa65 } = require("@noble/post-quantum/ml-dsa.js");
+  const { secretKey, publicKey } = ml_dsa65.keygen();
+  const signer = {
+    mlDsaPublicKey: () => publicKey,
+    signAccount: async (mPrime) => ({
+      mlDsa: ml_dsa65.sign(mPrime, secretKey, { context: sdk.LABEL_MLDSA65 }),
+      ...(withSlhLeg ? { slhDsa: new Uint8Array(16224).fill(7) } : {}),
+    }),
   };
+  return { did, signer };
 }
 
 /** The machine DID of the node test envelopes are addressed to. */
@@ -218,17 +217,15 @@ const NODE_DID = "did:tenzro:machine:node";
 
 /** Check an envelope addressed to `audienceDid` the way the node does; the sender DID, or null. */
 async function verifiedSender(audienceDid, method, params) {
-  const { createPublicKey, verify } = require("node:crypto");
+  const { ml_dsa65 } = require("@noble/post-quantum/ml-dsa.js");
   const holder = method === "SendMessage" || method === "SendStreamingMessage" ? params.message : params;
   const env = sdk.extractTenzroDidEnvelope((holder && holder.metadata) || {});
   if (!env) return null;
-  const xy = Buffer.from(env.publicKey, "hex");
-  const key = createPublicKey({
-    format: "jwk",
-    key: { kty: "EC", crv: "P-256", x: xy.subarray(0, 32).toString("base64url"), y: xy.subarray(32).toString("base64url") },
-  });
+  const key = Buffer.from(env.publicKey, "hex");
+  if (key.length !== 1952) return null;
   const preimage = sdk.envelopePreimage(audienceDid, method, sdk.envelopeTaskId(method, params), env.sender, env.nonce, env.timestampMs, await sdk.paramsDigestHex(method, params));
-  const ok = verify("sha256", Buffer.from(preimage), { key, dsaEncoding: "ieee-p1363" }, Buffer.from(env.signature, "hex"));
+  const m = await sdk.messageRepresentative(sdk.A2A_ENVELOPE_CONTEXT, new TextEncoder().encode(preimage));
+  const ok = ml_dsa65.verify(Buffer.from(env.signature, "hex"), m, key, { context: sdk.LABEL_MLDSA65 });
   return ok ? env.sender : null;
 }
 
@@ -282,7 +279,7 @@ test("every A2A task call carries the sender's signed envelope, bound to the met
     assert.equal(await verifiedSender(NODE_DID, "GetTask", { ...get, id: "t-2" }), null, "another task");
     assert.equal(await verifiedSender(NODE_DID, "GetTask", { ...get, historyLength: 5 }), null, "another body");
     const other = softSender("did:tenzro:machine:other");
-    const swapped = { ...get, metadata: { ...get.metadata, [sdk.ENVELOPE_PUBLIC_KEY_KEY]: Buffer.from(other.signer.publicKey()).toString("hex") } };
+    const swapped = { ...get, metadata: { ...get.metadata, [sdk.ENVELOPE_PUBLIC_KEY_KEY]: Buffer.from(other.signer.mlDsaPublicKey()).toString("hex") } };
     assert.equal(await verifiedSender(NODE_DID, "GetTask", swapped), null, "another key");
   } finally {
     globalThis.fetch = realFetch;
@@ -316,23 +313,22 @@ test("the DID envelope helpers use the keys and preimage the node verifies", () 
   assert.ok(!sdk.TENZRO_DID_ENVELOPE_EXTENSION_URI.endsWith("/v1"));
 });
 
-test("an account with an ML-DSA-65 key adds its leg over the envelope preimage", async () => {
-  const me = softSender("did:tenzro:machine:pq");
-  let signed;
-  me.signer.mlDsaLeg = async (mPrime) => {
-    signed = mPrime;
-    return new Uint8Array(3309).fill(7);
-  };
+test("an account with an SLH-DSA key adds its leg beside the ML-DSA-65 signature", async () => {
+  const me = softSender("did:tenzro:machine:root", true);
   const params = await sdk.signEnvelope(NODE_DID, "GetTask", { id: "t-1" }, me);
   assert.equal(await verifiedSender(NODE_DID, "GetTask", params), me.did);
   const m = params.metadata;
-  assert.equal(m[sdk.ENVELOPE_PQ_SIGNATURE_KEY], "07".repeat(3309));
-  const preimage = sdk.envelopePreimage(NODE_DID, "GetTask", "t-1", me.did, m[sdk.ENVELOPE_NONCE_KEY], m[sdk.ENVELOPE_TIMESTAMP_KEY],
-    await sdk.paramsDigestHex("GetTask", params));
-  assert.deepEqual(signed, await sdk.compositeMessageRepresentative(sdk.A2A_ENVELOPE_CONTEXT, new TextEncoder().encode(preimage)));
+  assert.equal(m[sdk.ENVELOPE_SLH_DSA_SIGNATURE_KEY], "07".repeat(16224));
+  assert.equal(m[sdk.ENVELOPE_PUBLIC_KEY_KEY].length, 2 * 1952);
+  assert.equal(m[sdk.ENVELOPE_SIGNATURE_KEY].length, 2 * 3309);
 
-  const plain = await sdk.signEnvelope(NODE_DID, "GetTask", { id: "t-1" }, softSender("did:tenzro:machine:classical"));
-  assert.equal(plain.metadata[sdk.ENVELOPE_PQ_SIGNATURE_KEY], undefined);
+  const plain = await sdk.signEnvelope(NODE_DID, "GetTask", { id: "t-1" }, softSender("did:tenzro:machine:plain"));
+  assert.equal(plain.metadata[sdk.ENVELOPE_SLH_DSA_SIGNATURE_KEY], undefined);
+});
+
+test("a P-256 key is not an envelope key", async () => {
+  const p256 = { did: "did:tenzro:machine:old", signer: { mlDsaPublicKey: () => new Uint8Array(64), signAccount: async () => ({ mlDsa: new Uint8Array(64) }) } };
+  await assert.rejects(sdk.signEnvelope(NODE_DID, "GetTask", { id: "t-1" }, p256), /ML-DSA-65 key/);
 });
 
 test("machine access asks the node for the challenge, then sends the owner's approval", async () => {

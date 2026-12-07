@@ -57,7 +57,7 @@ def test_settle_and_proven_payment_transactions_carry_the_delivery():
 
 def test_a_channel_voucher_digest_and_pay_data_match_the_account_layout():
     account = bytes(12) + bytes([0x11]) * 20
-    assert channel_voucher_digest("eip155:8453", account, 7, 1000).hex() == "046c669c72b5951a78639fc0849f070e8a5c2a8d0ddc0760d631aac95a2523d9"
+    assert channel_voucher_digest("eip155:8453", account, 7, 1000).hex() == "9b7fd7912a9003545b8e1e548d2a8365fa7e045a219f5fdbda0922be9a803b47"
     d = pay_data(bytes([1]) * 32, bytes([2]) * 32, bytes([3]) * 32, 30)
     assert len(d) == 104 and d[96:].hex() == "000000000000001e"
     with pytest.raises(ValueError):

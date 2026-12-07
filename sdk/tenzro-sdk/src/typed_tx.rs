@@ -5,7 +5,7 @@
 //! fields as JSON. [`TypedTxClient::send`] fills in the envelope (sender,
 //! nonce, chain, validity window), asks the node for the signing payload,
 //! checks that the payload is the transaction it asked for, signs the digest
-//! with the caller's hybrid key and submits it. The node never signs: it only
+//! with the caller's ML-DSA-65 account key and submits it. The node never signs: it only
 //! encodes, and an encoding that does not match what the caller built is
 //! refused before anything is signed.
 
@@ -18,8 +18,8 @@ use crate::error::{SdkError, SdkResult};
 use crate::rpc::RpcClient;
 use crate::types::Address;
 use crate::wallet::{
-    FEE_PAYER_SIGNATURE_CONTEXT, HybridSigner, TRANSACTION_SIGNATURE_CONTEXT, account_address,
-    composite_message_representative, composite_signature_json,
+    AccountSigner, FEE_PAYER_SIGNATURE_CONTEXT, TRANSACTION_SIGNATURE_CONTEXT, account_address,
+    checked_ml_dsa_key, sign_account,
 };
 
 /// Every consensus transaction type.
@@ -326,9 +326,9 @@ pub struct TypedTransaction {
     pub fields: Value,
     /// The recipient field of the envelope; the system address when unset.
     pub to: Option<Address>,
-    /// The sender: a passkey account whose keystore on chain links the
-    /// signer's passkey, such as the account every device of a wallet acts
-    /// for. The account the signer's P-256 key names when unset.
+    /// The sender: an account whose keystore on chain links the signer's
+    /// key, such as the account every device of a wallet acts for. The
+    /// account the signer's ML-DSA-65 key names when unset.
     pub from: Option<Address>,
     /// Gas limit. The node's estimate for the transaction
     /// (`tenzro_estimateGas`) when unset.
@@ -471,7 +471,7 @@ impl Envelope {
 
 /// What a memo that carries a fee payer's consent starts with, as
 /// `tenzro_crypto::fee_payer::MEMO_PREFIX`.
-pub const FEE_PAYER_MEMO_PREFIX: &str = "tenzro-fee-payer-1:";
+pub const FEE_PAYER_MEMO_PREFIX: &str = "tenzro-fee-payer-2:";
 
 /// What a fee payer signs to pay the fee of the transaction `env` and the
 /// canonical action encoding `tx_type_json` describe, as
@@ -480,7 +480,7 @@ pub const FEE_PAYER_MEMO_PREFIX: &str = "tenzro-fee-payer-1:";
 /// sender on that chain until it expires.
 fn fee_payer_consent_digest(env: &Envelope, tx_type_json: &str, payer: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"tenzro/fee-payer/consent/1");
+    h.update(b"tenzro/fee-payer/consent/2");
     h.update(env.chain_id.to_le_bytes());
     h.update(env.from);
     h.update(env.to);
@@ -635,7 +635,7 @@ impl TypedTxClient {
 
     /// Sign `tx` with `signer` and submit it. Returns the node's answer to
     /// `tenzro_sendRawTransaction`.
-    pub async fn send(&self, signer: &dyn HybridSigner, tx: &TypedTransaction) -> SdkResult<Value> {
+    pub async fn send(&self, signer: &dyn AccountSigner, tx: &TypedTransaction) -> SdkResult<Value> {
         self.send_via("tenzro_sendRawTransaction", signer, tx).await
     }
 
@@ -645,10 +645,10 @@ impl TypedTxClient {
     pub async fn send_via(
         &self,
         method: &str,
-        signer: &dyn HybridSigner,
+        signer: &dyn AccountSigner,
         tx: &TypedTransaction,
     ) -> SdkResult<Value> {
-        let public_key = signer.p256_public_key();
+        let public_key = checked_ml_dsa_key(signer)?;
         let from = tx
             .from
             .as_ref()
@@ -658,10 +658,8 @@ impl TypedTxClient {
             mut request,
             digest,
         } = self.prepare_from(from, tx).await?;
-        let m_prime = composite_message_representative(TRANSACTION_SIGNATURE_CONTEXT, &digest);
-        let (signature, pq_signature) = signer.sign_composite(&m_prime).await?;
         request["public_key"] = json!(hex::encode(public_key));
-        request["signature"] = composite_signature_json(&signature, pq_signature.as_deref());
+        request["signature"] = sign_account(signer, TRANSACTION_SIGNATURE_CONTEXT, &digest).await?;
         self.call(method, request).await
     }
 
@@ -676,7 +674,7 @@ impl TypedTxClient {
     /// sender pays. A privileged action carries no memo and names no payer.
     pub async fn fee_payer_consent(
         &self,
-        payer: &dyn HybridSigner,
+        payer: &dyn AccountSigner,
         request: &Value,
     ) -> SdkResult<String> {
         let env = Envelope::of_request(request)?;
@@ -696,20 +694,19 @@ impl TypedTxClient {
                 "a privileged action names no fee payer".to_string(),
             ));
         };
-        let public_key = payer.p256_public_key();
+        let public_key = checked_ml_dsa_key(payer)?;
         let account = account_address(&public_key);
         let digest = fee_payer_consent_digest(&env, tx_type_json, &account);
-        let m_prime = composite_message_representative(FEE_PAYER_SIGNATURE_CONTEXT, &digest);
-        let (signature, pq_signature) = payer.sign_composite(&m_prime).await?;
+        let signature = sign_account(payer, FEE_PAYER_SIGNATURE_CONTEXT, &digest).await?;
         let mut memo = format!(
             "{FEE_PAYER_MEMO_PREFIX}{}:{}:{}",
             hex::encode(account),
             hex::encode(public_key),
-            hex::encode(signature),
+            signature["ml_dsa"].as_str().unwrap_or_default(),
         );
-        if let Some(pq) = pq_signature {
+        if let Some(slh_dsa) = signature["slh_dsa"].as_str() {
             memo.push(':');
-            memo.push_str(&hex::encode(pq));
+            memo.push_str(slh_dsa);
         }
         Ok(memo)
     }
@@ -719,7 +716,7 @@ impl TypedTxClient {
     /// it. Returns the node's answer to `tenzro_sendRawTransaction`.
     pub async fn send_with_fee_payer(
         &self,
-        signer: &dyn HybridSigner,
+        signer: &dyn AccountSigner,
         mut request: Value,
         consent: String,
     ) -> SdkResult<Value> {
@@ -729,10 +726,8 @@ impl TypedTxClient {
             .call("tenzro_getSigningPayload", request.clone())
             .await?;
         let digest = check_signing_payload(&env, &request["tx_type"], &payload)?;
-        let m_prime = composite_message_representative(TRANSACTION_SIGNATURE_CONTEXT, &digest);
-        let (signature, pq_signature) = signer.sign_composite(&m_prime).await?;
-        request["public_key"] = json!(hex::encode(signer.p256_public_key()));
-        request["signature"] = composite_signature_json(&signature, pq_signature.as_deref());
+        request["public_key"] = json!(hex::encode(checked_ml_dsa_key(signer)?));
+        request["signature"] = sign_account(signer, TRANSACTION_SIGNATURE_CONTEXT, &digest).await?;
         self.call("tenzro_sendRawTransaction", request).await
     }
 }

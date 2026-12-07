@@ -1,7 +1,13 @@
 import { RpcClient } from "./rpc";
 import type { CustodyChallengeResponse } from "./passkey-rpc";
 
-/** A WebAuthn assertion from a bound device over a custody challenge's `webauthn_challenge`, base64 fields. */
+/**
+ * A WebAuthn assertion from a bound device over a custody challenge: the
+ * assertion's challenge is `base64url` of the 32-byte `challenge_hex`. Base64
+ * fields. It shows the person is present at a device the node lists for them
+ * (a login factor) and gates changes to the node's own device list; it is not
+ * a signature of their account, and nothing on chain accepts it.
+ */
 export interface DeviceAssertion {
   credential_id: string;
   authenticator_data_b64: string;
@@ -9,7 +15,7 @@ export interface DeviceAssertion {
   signature_b64: string;
 }
 
-/** A `tenzro_bindDevice` request: a WebAuthn registration over a `bind_device` challenge. */
+/** A `tenzro_bindDevice` request: a WebAuthn registration over a `bind_device` challenge (device evidence, not account authority). */
 export interface BindDeviceRequest {
   identity_did: string;
   /** The device's label; the challenge's target. */
@@ -89,7 +95,9 @@ function utf8Hex(s: string): string {
  * link is not a platform account. No Apple, Google or Microsoft sign-in is an
  * identity authority here: what the node trusts is a WebAuthn attestation it
  * verifies to a vendor root it pins, so "hardware-bound" is a fact the device
- * proved rather than a claim its cloud account made.
+ * proved rather than a claim its cloud account made. Devices are login and
+ * unlock factors and attestation evidence; account authority is the
+ * ML-DSA-65 key.
  *
  * A wallet cannot sit behind one device. `walletReadiness` reports whether a
  * second bound device exists yet, and names the remedy when it does not.
@@ -105,8 +113,8 @@ export class DeviceClient {
    * The single-use custody challenge a device change answers: `bind_device`
    * for `(identityDid, label)`, `revoke_device` for `(identityDid,
    * credentialId)`, `transfer_machine_ownership` for `(machineDid,
-   * newOwnerDid)`. A registration signs `challenge_hex` as its WebAuthn
-   * challenge; an assertion from a bound device signs `webauthn_challenge`.
+   * newOwnerDid)`. A registration and an assertion from a bound device both
+   * take `challenge_hex` as their WebAuthn challenge.
    */
   async challenge(
     operation: "bind_device" | "revoke_device" | "transfer_machine_ownership",

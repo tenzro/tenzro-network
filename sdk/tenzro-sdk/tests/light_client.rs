@@ -30,7 +30,7 @@ fn record(key: u8) -> Vec<u8> {
         key_type: "P256".into(),
         wallet_id: "w".into(),
         wallet_address: Address::new([9; 32]),
-        pq_verifying_key: vec![key; 1952],
+        slh_dsa_verifying_key: vec![key; 1952],
         metadata: Default::default(),
         proof: RegistrationProof::Hardware {
             signature: Default::default(),

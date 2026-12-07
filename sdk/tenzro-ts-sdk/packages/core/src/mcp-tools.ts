@@ -3,7 +3,8 @@
  * signature.
  *
  * A Tenzro node signs every `tools/list` answer with its machine identity
- * key: an ES256 JWS in the answer's `_meta` under
+ * key as a JWS, whose format fixes ES256 (an external protocol format, not
+ * Tenzro account authority): an ES256 JWS in the answer's `_meta` under
  * {@link TOOLS_SIGNATURE_META_KEY}, over the time it was signed, the node
  * release that listed the tools, and each tool's name, title, description,
  * input and output schema and annotations ordered by name, as RFC 8785

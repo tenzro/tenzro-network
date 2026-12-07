@@ -11,13 +11,16 @@ use serde::{Deserialize, Serialize};
 /// version is the one genesis records (`[protocol] version`) and an enacted
 /// upgrade raises at its activation height; the header's
 /// `metadata.protocol_version` carries the same number. Version 1 is the
-/// retired classical-only wire format; 2 is the PQ-hybrid era.
-pub const MIN_SUPPORTED_PROTOCOL_VERSION: u32 = 2;
+/// retired classical-only wire format; 2 is the PQ-hybrid era; 3 is the clean
+/// post-quantum migration of 0.2.4 (no P-256 retirement, a rotation of an
+/// account's ML-DSA key needs both legs), which starts from a regenerated
+/// genesis.
+pub const MIN_SUPPORTED_PROTOCOL_VERSION: u32 = 3;
 
 /// The highest chain protocol version this binary can execute. A binary
 /// that predates a version names its predecessor here, so it stops at the
 /// height that version activates instead of forking from the network.
-pub const MAX_SUPPORTED_PROTOCOL_VERSION: u32 = 2;
+pub const MAX_SUPPORTED_PROTOCOL_VERSION: u32 = 3;
 
 /// An inclusive range of protocol versions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

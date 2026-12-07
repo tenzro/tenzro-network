@@ -1,35 +1,40 @@
 /**
- * Passkey account keystores, held in consensus state.
+ * Account keystores, held in consensus state.
  *
- * A passkey account is its devices plus its keystore on the ledger: the
- * passkeys that may act for it, its policy, its recovery signers and any
- * recovery in progress. Every node answers from the same record, so any
- * linked device works through any node, and the account outlives every site
- * and node that served it.
+ * An account is its devices plus its keystore on the ledger: the ML-DSA-65
+ * keys that may act for it (each unlocked on a device by a passkey, which
+ * carries no authority), its policy, its recovery signers and any recovery
+ * in progress. Every node answers from the same record, so any linked
+ * device works through any node, and the account outlives every site and
+ * node that served it.
  *
- * Changes are `KeystoreUpdate` transactions. Each is approved by passkeys of
+ * Changes are `KeystoreUpdate` transactions. Each is approved by keys of
  * the account (or, to start a recovery, by its recovery signers) over
  * {@link keystoreDigest}, which every SDK computes the same way and which
  * names the chain the change is for (a chain refuses a change approved for
- * another); any account
- * may send and pay for it, and a transaction the account itself sends,
- * signed by one of its passkeys, counts as that passkey's approval.
+ * another); any account may send and pay for it, and a transaction the
+ * account itself sends, signed by one of its keys, counts as that key's
+ * approval.
  */
 
 import type { RpcClient } from "./rpc";
 import { readQuantity } from "./rpc";
 import { TypedTxClient } from "./typed-tx";
-import { type HybridSigner, compositeMessageRepresentative, compositeSignatureJson, webauthnChallengeOf } from "./wallet";
+import { type AccountSigner, accountSignatureJson, messageRepresentative } from "./wallet";
 
 /** A signature in the network's JSON form. */
-export type CompositeSignatureJson = ReturnType<typeof compositeSignatureJson>;
+export type AccountSignatureJson = ReturnType<typeof accountSignatureJson>;
 
-/** One passkey a keystore links. Byte fields are hex. */
+/**
+ * One ML-DSA-65 key a keystore holds, with the record of the passkey that
+ * unlocks it. The passkey is a login and unlock device and carries no
+ * authority. Byte fields are hex.
+ */
 export interface KeystoreCredential {
-  /** The relying party the passkey is registered on: any wallet provider's domain. */
+  /** The relying party the unlocking passkey is registered on: any wallet provider's domain. */
   rp_id: string;
   credential_id: string;
-  /** P-256 key, `x || y`. */
+  /** ML-DSA-65 key, 1952 bytes. */
   public_key: string;
   aaguid: string;
   backup_eligible: boolean;
@@ -46,8 +51,9 @@ export type RecoveryRole = "recovery_key" | "email_verifier" | "device";
 
 /** A key that may approve the account's recovery. */
 export interface RecoverySigner {
-  /** A passkey's relying party; empty for a TPM or Secure Enclave key. */
+  /** The relying party of the passkey that unlocks the key; empty for a TPM or Secure Enclave key. */
   rp_id: string;
+  /** ML-DSA-65 key, 1952 bytes. */
   public_key: string;
   aaguid: string;
   backup_eligible: boolean;
@@ -77,10 +83,11 @@ export interface KeystoreRecord {
   recovery_code: { commitment: string } | null;
 }
 
-/** The first passkey of an account, which derives its address. */
+/** The first key of an account, which derives its address. */
 export interface KeystoreAnchor {
   rp_id: string;
   credential_id: string;
+  /** ML-DSA-65 key, 1952 bytes. */
   public_key: string;
   aaguid: string;
   backup_eligible: boolean;
@@ -101,8 +108,9 @@ export type KeystoreOp =
   | { recover_with_code: { code: string; credential: KeystoreCredential } };
 
 export interface KeystoreApproval {
+  /** The approving ML-DSA-65 key, 1952 bytes. */
   public_key: string;
-  signature: CompositeSignatureJson;
+  signature: AccountSignatureJson;
 }
 
 export interface KeystoreUpdate {
@@ -113,17 +121,15 @@ export interface KeystoreUpdate {
   previous_commitment: string;
   op: KeystoreOp;
   approvals: KeystoreApproval[];
-  possession: CompositeSignatureJson | null;
+  possession: AccountSignatureJson | null;
 }
 
-/** `tenzro_getAccountSigningKey`: the public keys a P-256 key signs with for an account. */
+/** `tenzro_getAccountSigningKey`: the public keys an ML-DSA-65 key signs with for an account. */
 export interface AccountSigningKey {
-  /** The P-256 key (`x || y`), hex. */
-  p256: string;
-  /** The ML-DSA-65 key enrolled for it, hex, or `null` before it enrolls one. */
-  ml_dsa: string | null;
-  /** The relying party a passkey assertion by it must be for, when the account's keystore links it. */
-  rp_id: string | null;
+  /** The ML-DSA-65 key, hex. */
+  ml_dsa: string;
+  /** The SLH-DSA key enrolled for it, hex, or `null` when it has none. */
+  slh_dsa: string | null;
 }
 
 /** `tenzro_getKeystore`. */
@@ -138,12 +144,12 @@ export interface KeystoreView {
   may_spend?: boolean;
 }
 
-/** Context passkeys approve keystore changes under. */
+/** Context keys of the account approve keystore changes under. */
 export const ACCOUNT_OWNER_SIGNATURE_CONTEXT = new TextEncoder().encode("tenzro/rpc/account-owner");
 /** Context recovery signers approve a recovery under. */
 export const RECOVERY_APPROVAL_SIGNATURE_CONTEXT = new TextEncoder().encode("tenzro/identity/recovery-approval");
 
-const UPDATE_DOMAIN = new TextEncoder().encode("tenzro/keystore-update/v1");
+const UPDATE_DOMAIN = new TextEncoder().encode("tenzro/keystore-update/v2");
 const ROLE: Record<RecoveryRole, number> = { recovery_key: 1, email_verifier: 2, device: 3 };
 const POLICY: Record<SecondFactorPolicy, number> = { single_credential: 1, two_credentials: 2 };
 
@@ -232,7 +238,7 @@ export function encodeKeystoreOp(op: KeystoreOp): Uint8Array {
 }
 
 const RECOVERY_CODE_DOMAIN = new TextEncoder().encode("tenzro/keystore/recovery-code/v1");
-const RECOVERY_CLAIM_DOMAIN = new TextEncoder().encode("tenzro/keystore/recovery-claim/v1");
+const RECOVERY_CLAIM_DOMAIN = new TextEncoder().encode("tenzro/keystore/recovery-claim/v2");
 
 const sha256 = async (b: Uint8Array): Promise<Uint8Array> =>
   new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", b as BufferSource));
@@ -289,23 +295,6 @@ export function registrationFacts(authenticatorData: Uint8Array): {
   };
 }
 
-/** A P-256 key as the keystore holds it (`x || y`, hex), from SPKI DER, SEC1 or raw form. */
-export function rawP256(key: Uint8Array): string {
-  const xy =
-    key.length === 64 ? key : key.length === 65 && key[0] === 0x04 ? key.subarray(1) : key.length === 91 ? key.subarray(27) : null;
-  if (!xy || xy.length !== 64) throw new Error("not a P-256 public key");
-  return hexOf(xy);
-}
-
-/**
- * The WebAuthn challenge (base64url) a passkey signs to approve, or prove
- * possession for, `digest` under `context` (the account-owner context by
- * default).
- */
-export async function passkeyChallenge(digest: Uint8Array, context: Uint8Array = ACCOUNT_OWNER_SIGNATURE_CONTEXT): Promise<string> {
-  return webauthnChallengeOf(await compositeMessageRepresentative(context, digest));
-}
-
 /**
  * What every approval of `op` on `account` on chain `chainId` signs, given
  * the commitment of the record it changes:
@@ -332,10 +321,9 @@ const updateDigest = (u: KeystoreUpdate): Promise<Uint8Array> =>
   keystoreDigest(u.chain_id, u.account, u.previous_commitment, u.op);
 
 /** `signer`'s signature over `digest` under `context`, in the network's JSON form. */
-async function signDigest(signer: HybridSigner, context: Uint8Array, digest: Uint8Array): Promise<CompositeSignatureJson> {
-  const mPrime = await compositeMessageRepresentative(context, digest);
-  const [signature, pq] = await signer.signComposite(mPrime);
-  return compositeSignatureJson(signature, pq);
+async function signDigest(signer: AccountSigner, context: Uint8Array, digest: Uint8Array): Promise<AccountSignatureJson> {
+  const mPrime = await messageRepresentative(context, digest);
+  return accountSignatureJson(await signer.signAccount(mPrime));
 }
 
 /** Reads keystores and builds, approves and sends their changes. */
@@ -352,7 +340,7 @@ export class KeystoreClient {
   }
 
   /**
-   * The public keys the P-256 key `publicKey` (hex `x || y`) signs with for `account` now, as a
+   * The public keys the ML-DSA-65 key `publicKey` (hex) signs with for `account` now, as a
    * signature by it is judged in a block. Rejects when the key does not act for the account.
    */
   accountSigningKey(publicKey: string, account: string): Promise<AccountSigningKey> {
@@ -386,24 +374,24 @@ export class KeystoreClient {
     };
   }
 
-  /** Add `signer`'s approval, as a passkey of the account. */
-  async approve(update: KeystoreUpdate, signer: HybridSigner): Promise<KeystoreUpdate> {
+  /** Add `signer`'s approval, as a key of the account. */
+  async approve(update: KeystoreUpdate, signer: AccountSigner): Promise<KeystoreUpdate> {
     const digest = await updateDigest(update);
     const signature = await signDigest(signer, ACCOUNT_OWNER_SIGNATURE_CONTEXT, digest);
-    return { ...update, approvals: [...update.approvals, { public_key: hexOf(signer.p256PublicKey()), signature }] };
+    return { ...update, approvals: [...update.approvals, { public_key: hexOf(signer.mlDsaPublicKey()), signature }] };
   }
 
   /** Add `signer`'s approval, as a recovery signer of the account. */
-  async approveRecovery(update: KeystoreUpdate, signer: HybridSigner): Promise<KeystoreUpdate> {
+  async approveRecovery(update: KeystoreUpdate, signer: AccountSigner): Promise<KeystoreUpdate> {
     const digest = await updateDigest(update);
     const signature = await signDigest(signer, RECOVERY_APPROVAL_SIGNATURE_CONTEXT, digest);
-    return { ...update, approvals: [...update.approvals, { public_key: hexOf(signer.p256PublicKey()), signature }] };
+    return { ...update, approvals: [...update.approvals, { public_key: hexOf(signer.mlDsaPublicKey()), signature }] };
   }
 
-  /** Add the proof of possession of the passkey the change adds, signed by that passkey. */
-  async prove(update: KeystoreUpdate, newPasskey: HybridSigner): Promise<KeystoreUpdate> {
+  /** Add the proof of possession of the key the change adds, signed by that key. */
+  async prove(update: KeystoreUpdate, newKey: AccountSigner): Promise<KeystoreUpdate> {
     const digest = await updateDigest(update);
-    return { ...update, possession: await signDigest(newPasskey, ACCOUNT_OWNER_SIGNATURE_CONTEXT, digest) };
+    return { ...update, possession: await signDigest(newKey, ACCOUNT_OWNER_SIGNATURE_CONTEXT, digest) };
   }
 
   /**
@@ -416,7 +404,7 @@ export class KeystoreClient {
    * The fee is paid at `gasPrice`, or at the node's current price
    * (`eth_gasPrice`).
    */
-  send(sender: HybridSigner, update: KeystoreUpdate, fromAccount?: string, gasPrice?: number): Promise<unknown> {
+  send(sender: AccountSigner, update: KeystoreUpdate, fromAccount?: string, gasPrice?: number): Promise<unknown> {
     return this.txs.send(sender, { kind: "KeystoreUpdate", fields: { update }, from: fromAccount, gasPrice });
   }
 }

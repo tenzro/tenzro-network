@@ -375,8 +375,8 @@ impl CredentialDriver for TenzroCredentialDriver {
 pub(crate) mod tests {
     use super::*;
     use crate::authority::StateAuthority;
-    use tenzro_crypto::composite::HybridSigner;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::account_signature::AccountSigner;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
     use tenzro_types::agent_terms::{AgentTerms, ServingNode, TermsScope, agent_did};
 
     pub const ROOT: &str = "did:tenzro:human:0a0b0c";
@@ -414,7 +414,7 @@ pub(crate) mod tests {
         Arc<ImmediateRecordSigner>,
         Arc<RecordLog>,
     ) {
-        let id = Arc::new(TestHybridSigner::p256_only(11));
+        let id = Arc::new(TestAccountSigner::new(11));
         let authority = StateAuthority::new(MACHINE, id.public_key().clone(), 1337);
         authority.install_terms(&agent(), terms(ops));
         let signer = Arc::new(tenzro_crypto::batch::ImmediateRecordSigner::new(id));

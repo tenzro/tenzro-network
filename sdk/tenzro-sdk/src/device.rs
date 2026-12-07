@@ -4,7 +4,10 @@
 //! link is not a platform account. No Apple, Google or Microsoft sign-in is an
 //! identity authority here: what the node trusts is a WebAuthn attestation it
 //! verifies to a vendor root it pins, so "hardware-bound" is a fact the device
-//! proved rather than a claim its cloud account made.
+//! proved rather than a claim its cloud account made. The attestation and the
+//! assertions of a bound device are evidence and login factors that list and
+//! unlist a device on the node; the authority over an identity and over a
+//! machine's ownership is an ML-DSA-65 signature.
 //!
 //! A wallet cannot sit behind one device. [`DeviceClient::wallet_readiness`]
 //! reports whether a second bound device exists yet, and names the remedy when
@@ -18,7 +21,8 @@ use serde_json::Value;
 use std::sync::Arc;
 
 /// A WebAuthn assertion from a device bound to an identity, over a custody
-/// challenge's `webauthn_challenge`. Every field is base64.
+/// challenge's `challenge_hex`: a login factor that lets a bound device list
+/// another, never account authority. Every field is base64.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceAssertion {
     /// The asserting credential's id.
@@ -144,12 +148,14 @@ pub struct WalletReadiness {
 /// Who authorises a machine transfer.
 #[derive(Debug, Clone)]
 pub enum TransferAuthority {
-    /// The current controller, by an assertion from one of its bound devices.
+    /// The current controller, by its ML-DSA-65 signature over the challenge
+    /// digest.
     Controller {
         /// The controller DID.
         controller_did: String,
-        /// The assertion over the challenge.
-        authorization: DeviceAssertion,
+        /// The controller's ML-DSA-65 signature over the challenge digest
+        /// (hex).
+        controller_signature_hex: String,
     },
     /// The machine itself, by its registered key's signature over the
     /// challenge digest (hex), for a machine nobody delegated.
@@ -174,8 +180,8 @@ impl DeviceClient {
     /// `bind_device` for `(identity_did, label)`, `revoke_device` for
     /// `(identity_did, credential_id)`, `transfer_machine_ownership` for
     /// `(machine_did, new_owner_did)`. A registration (binding) signs
-    /// `challenge_hex` as its WebAuthn challenge; an assertion from a bound
-    /// device signs `webauthn_challenge`.
+    /// `challenge_hex` as its WebAuthn challenge, and so does an assertion
+    /// from a bound device.
     pub async fn challenge(
         &self,
         operation: CustodyOperation,
@@ -267,8 +273,8 @@ impl DeviceClient {
     /// `transfer_machine_ownership` challenge for `(machine_did,
     /// new_owner_did)`.
     ///
-    /// [`TransferAuthority::Controller`] carries an assertion from a device
-    /// bound to the controller of a machine a party delegated;
+    /// [`TransferAuthority::Controller`] carries the ML-DSA-65 signature of
+    /// the controller of a machine a party delegated;
     /// [`TransferAuthority::MachineKey`] the machine's own signature over the
     /// challenge, for a machine nobody delegated. The two are not
     /// interchangeable: holding the hardware cannot take a machine that has an
@@ -288,11 +294,11 @@ impl DeviceClient {
         match authority {
             TransferAuthority::Controller {
                 controller_did,
-                authorization,
+                controller_signature_hex,
             } => {
                 params["authority"] = "controller".into();
                 params["controller_did"] = controller_did.as_str().into();
-                params["authorization"] = serde_json::to_value(authorization)?;
+                params["controller_signature_hex"] = controller_signature_hex.as_str().into();
             }
             TransferAuthority::MachineKey {
                 machine_signature_hex,

@@ -7,21 +7,23 @@ drives it from `crates/tenzro-node/src/consensus_driver.rs`.
 
 ## Keys and committee
 
-- A validator's consensus key is a composite ML-DSA-65 + ECDSA-P256 key. The
-  P-256 half is a key in the Secure Enclave or TPM; the ML-DSA-65 half is
-  derived from the machine's hardware root for each signature and wiped
-  after it (`HardwareValidatorSigner` in the node). There is no software or
+- A validator's consensus key is an ML-DSA-65 key, derived from the machine's
+  TPM or Secure Enclave root for each signature and wiped after it
+  (`HardwareValidatorSigner` in the node). The validator also holds an
+  SLH-DSA-SHAKE-192s key, required on its registration and on a change of the
+  consensus key or machine key; it never signs a vote. There is no software or
   sealed fallback: a machine without such hardware follows the chain as a
   full node.
-- Registration (`RegisterValidator`) and genesis entries carry the two key
-  halves, the node's Ed25519 node key (derived from the same hardware; it
-  signs peer bindings and availability attestations), a composite proof of
-  possession over the address, both halves and the node key, and the node
-  key's own Ed25519 signature over the same. The VM refuses a registration
-  without both proofs. No network address is registered.
+- Registration (`RegisterValidator`) and genesis entries carry the ML-DSA-65
+  and SLH-DSA-SHAKE-192s keys, the node's Ed25519 node key (the transport
+  id the network library names the node by, not a key of authority), a VRF
+  key, an ML-DSA-65 proof of possession and an SLH-DSA proof over the
+  registration, the node key's Ed25519 proof and the VRF key's proof. The VM
+  refuses a registration without all of them. No network address is
+  registered.
 - Each boot, the validator's hardware key signs one endpoint announcement
   (`announce`): a salted commitment to its iroh endpoint for this boot, this
-  boot's session key (`session`, a composite key held only in memory) and
+  boot's session key (`session`, an ML-DSA-65 key held only in memory) and
   this boot's disclosure key (X25519 + ML-KEM-768, also memory only), with a
   lifetime of six hours, re-signed at half-life. Announcements are gossiped
   on `tenzro/validators` and sent first on every consensus stream.

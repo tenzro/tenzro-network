@@ -54,20 +54,7 @@ pub(crate) enum Inclusion {
 #[derive(Debug, Default)]
 pub struct NonceReservation {
     lock: parking_lot::Mutex<()>,
-    /// When this account last submitted the enrolment of its ML-DSA-65 key,
-    /// while it was not yet enrolled on chain.
-    enrolment_submitted: parking_lot::Mutex<Option<std::time::Instant>>,
 }
-
-/// The error a submission returns while the node account's ML-DSA-65 key is
-/// not yet enrolled on chain: its enrolment is submitted and nothing else is
-/// admitted from the account before it has executed. Retryable; the
-/// submission itself is not dropped, the caller still holds it.
-pub const PQ_ENROLMENT_PENDING: &str =
-    "the node account's ML-DSA-65 key enrolment is pending on chain; retry shortly";
-
-/// How long a submitted enrolment is awaited before one is submitted again.
-const ENROLMENT_RETRY: Duration = Duration::from_secs(30);
 
 impl NonceReservation {
     /// Runs `admit` with the next free nonce of `address`, holding the
@@ -86,17 +73,6 @@ impl NonceReservation {
             tenzro_vm::StateAdapter::with_storage(storage).get_nonce(address.as_bytes())
         };
         admit(consensus.mempool().next_nonce(address, chain_nonce))
-    }
-
-    /// Whether the account is due to submit the enrolment of its ML-DSA-65
-    /// key: true at most once per retry interval.
-    pub(crate) fn enrolment_due(&self) -> bool {
-        let mut last = self.enrolment_submitted.lock();
-        if last.is_some_and(|at| at.elapsed() < ENROLMENT_RETRY) {
-            return false;
-        }
-        *last = Some(std::time::Instant::now());
-        true
     }
 }
 
@@ -119,7 +95,7 @@ pub fn gossip_admitted(slot: &GossipSlot, signed: SignedTransaction) {
 /// Signs, admits, gossips and awaits node-submitted transactions.
 pub struct LedgerSubmitter {
     consensus: Arc<ConsensusHandle>,
-    hybrid_signer: Arc<dyn tenzro_crypto::composite::HybridSigner>,
+    account_signer: Arc<dyn tenzro_crypto::account_signature::AccountSigner>,
     node_addr: Address,
     storage: Arc<dyn tenzro_storage::KvStore>,
     chain_id: u64,
@@ -131,7 +107,7 @@ impl LedgerSubmitter {
     /// Build a submitter paying gas from `node_addr`.
     pub fn new(
         consensus: Arc<ConsensusHandle>,
-        hybrid_signer: Arc<dyn tenzro_crypto::composite::HybridSigner>,
+        account_signer: Arc<dyn tenzro_crypto::account_signature::AccountSigner>,
         node_addr: Address,
         storage: Arc<dyn tenzro_storage::KvStore>,
         chain_id: u64,
@@ -140,7 +116,7 @@ impl LedgerSubmitter {
     ) -> Self {
         Self {
             consensus,
-            hybrid_signer,
+            account_signer,
             node_addr,
             storage,
             chain_id,
@@ -179,14 +155,14 @@ impl LedgerSubmitter {
         max_amount: u128,
         binding: tenzro_types::payment_authorization::PaymentBinding,
     ) -> std::result::Result<crate::ledger_payment::PayerPayment, String> {
-        use tenzro_crypto::composite::SignatureContext;
+        use tenzro_crypto::account_signature::SignatureContext;
         use tenzro_types::payment_authorization::{
             PaymentAuthorization, payment_authorization_preimage,
         };
-        let public = self.hybrid_signer.public_key();
+        let public = self.account_signer.public_key();
         let payer = self.node_addr;
         let signature = self
-            .hybrid_signer
+            .account_signer
             .sign(
                 SignatureContext::PaymentAuthorization,
                 &payment_authorization_preimage(
@@ -206,7 +182,7 @@ impl LedgerSubmitter {
             authorization: PaymentAuthorization {
                 resellers: Vec::new(),
                 binding,
-                public_key: public.p256.clone(),
+                public_key: public.ml_dsa.clone(),
                 signature,
                 max_amount,
                 asset: "TNZO".to_string(),
@@ -276,22 +252,6 @@ impl LedgerSubmitter {
         gas_limit: u64,
         expected_nonce: Option<u64>,
     ) -> Result<String, String> {
-        // Every account transaction carries the ML-DSA-65 leg, checked against
-        // the key the account enrolled, and this account is the node's
-        // whether or not it is a validator. Nothing is admitted from it before
-        // its key has executed on chain; the caller is told so, and retries.
-        if !crate::node::ensure_pq_key_enrolled(
-            &self.consensus,
-            &self.hybrid_signer,
-            &self.storage,
-            self.chain_id,
-            &self.nonces,
-            &self.event_sender,
-        )
-        .map_err(|e| format!("enrolling the node account's ML-DSA-65 key: {e}"))?
-        {
-            return Err(PQ_ENROLMENT_PENDING.to_string());
-        }
         let gas_price = self.consensus.node_tx_gas_price();
         let signed = self.nonces.admit_next(
             &self.consensus,
@@ -313,17 +273,17 @@ impl LedgerSubmitter {
                     gas_limit,
                     gas_price,
                 );
-                let composite = self
-                    .hybrid_signer
+                let signature = self
+                    .account_signer
                     .sign(
-                        tenzro_crypto::composite::SignatureContext::Transaction,
+                        tenzro_crypto::account_signature::SignatureContext::Transaction,
                         tx.hash().as_bytes(),
                     )
                     .map_err(|e| format!("signing failed: {e}"))?;
                 let signed = SignedTransaction::new(
                     tx,
-                    self.hybrid_signer.public_key().p256.clone(),
-                    composite,
+                    self.account_signer.public_key().ml_dsa.clone(),
+                    signature,
                 );
                 self.consensus
                     .submit_transaction(signed.clone())
@@ -567,33 +527,14 @@ impl LedgerEnrolledKeys {
 }
 
 impl tenzro_payments::EnrolledKeys for LedgerEnrolledKeys {
-    fn enrolled_pq_key(&self, p256_xy: &[u8]) -> PaymentResult<Option<Vec<u8>>> {
+    fn enrolled_slh_dsa_key(&self, account_key: &[u8]) -> PaymentResult<Option<Vec<u8>>> {
         let storage = self.storage.as_ref().ok_or_else(|| {
             tenzro_payments::PaymentError::VerificationFailed(
                 "this node holds no chain state to read the payer's enrolled keys from".to_string(),
             )
         })?;
         let state = tenzro_vm::StateAdapter::with_storage(storage.clone());
-        Ok(tenzro_vm::account_keys::enrolled_pq_key(&state, p256_xy))
-    }
-
-    fn keystore_rp_id(
-        &self,
-        p256_xy: &[u8],
-        account: &tenzro_types::Address,
-    ) -> PaymentResult<Option<String>> {
-        let Some(storage) = self.storage.as_ref() else {
-            return Ok(None);
-        };
-        let state = tenzro_vm::StateAdapter::with_storage(storage.clone());
-        Ok(tenzro_vm::keystore::account_signing_key(
-            &state,
-            p256_xy,
-            account.as_bytes(),
-            crate::calendar::now_ms(),
-        )
-        .ok()
-        .and_then(|(_, rp_id)| rp_id))
+        Ok(tenzro_vm::account_keys::enrolled_slh_dsa_key(&state, account_key))
     }
 }
 

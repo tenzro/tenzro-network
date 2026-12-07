@@ -24,7 +24,7 @@ use serde::Serialize;
 use tenzro_consensus::admission::{
     AdmissionConfig, AdmissionController, AdmissionDecision, Lane, LaneResolver,
 };
-use tenzro_types::account_signature::{ClassicalProof, CompositeSignature};
+use tenzro_types::account_signature::AccountSignature;
 use tenzro_types::primitives::{Address, ChainId, Nonce};
 use tenzro_types::transaction::{SignedTransaction, Transaction, TransactionType};
 use tenzro_vm::governance as g;
@@ -179,9 +179,7 @@ fn tx(from: Address, nonce: u64) -> SignedTransaction {
     SignedTransaction::new(
         t,
         Vec::new(),
-        CompositeSignature::classical(ClassicalProof::Raw {
-            signature: Vec::new(),
-        }),
+        AccountSignature::new(Vec::new()),
     )
 }
 

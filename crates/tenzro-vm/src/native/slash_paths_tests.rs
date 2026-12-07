@@ -428,8 +428,8 @@ async fn a_storage_only_stake_is_attested_and_slashed_without_a_compute_bond() {
     assert_eq!(resolved.owner, owner);
     assert_eq!(resolved.identity, None);
     // The account's machine identity answers with its hardware key.
-    let key = tenzro_crypto::composite::HybridSigner::public_key(
-        &tenzro_crypto::testing::TestHybridSigner::hybrid(7),
+    let key = tenzro_crypto::account_signature::AccountSigner::public_key(
+        &tenzro_crypto::testing::TestAccountSigner::new(7),
     )
     .clone();
     let did = "did:tenzro:machine:storage";
@@ -437,18 +437,14 @@ async fn a_storage_only_stake_is_attested_and_slashed_without_a_compute_bond() {
         did: did.into(),
         identity_type: "machine".into(),
         display_name: String::new(),
-        controller_pubkey: key.p256.clone(),
-        key_type: "p256".into(),
+        controller_pubkey: key.ml_dsa.clone(),
+        key_type: "ML-DSA-65".into(),
         wallet_id: String::new(),
         wallet_address: tenzro_types::primitives::Address::new([7; 32]),
-        pq_verifying_key: key.pq.clone().unwrap_or_default(),
+        slh_dsa_verifying_key: key.slh_dsa.clone().unwrap_or_default(),
         metadata: Default::default(),
         proof: tenzro_types::identity::RegistrationProof::TpmQuote {
-            signature: tenzro_types::account_signature::CompositeSignature::classical(
-                tenzro_types::account_signature::ClassicalProof::Raw {
-                    signature: Vec::new(),
-                },
-            ),
+            signature: tenzro_crypto::AccountSignature::new(Vec::new()),
         },
     };
     state.set_storage(
@@ -1024,19 +1020,19 @@ async fn a_bond_is_posted_only_by_the_agents_controller() {
 
 #[tokio::test]
 async fn an_autonomous_agent_posts_its_own_bond_with_its_device_key() {
-    use tenzro_crypto::composite::HybridSigner as _;
+    use tenzro_crypto::account_signature::AccountSigner as _;
     let ex = NativeExecutor::new(VmConfig::default()).unwrap();
     let mut state = StateAdapter::new();
-    let device = tenzro_crypto::composite::testing::TestHybridSigner::p256_only(0x41);
-    let key = device.public_key().p256.clone();
-    let account = tenzro_crypto::composite::account_slot(&key).to_vec();
+    let device = tenzro_crypto::account_signature::testing::TestAccountSigner::new(0x41);
+    let key = device.public_key().ml_dsa.clone();
+    let account = tenzro_crypto::account_signature::account_slot(&key).to_vec();
     state.set_balance(&account, 100 * TNZO);
     let did = tenzro_types::did_derivation::machine_did(&key);
 
     // Another key cannot post as that agent.
-    let other = tenzro_crypto::composite::testing::TestHybridSigner::p256_only(0x42);
-    let other_key = other.public_key().p256.clone();
-    let other_account = tenzro_crypto::composite::account_slot(&other_key).to_vec();
+    let other = tenzro_crypto::account_signature::testing::TestAccountSigner::new(0x42);
+    let other_key = other.public_key().ml_dsa.clone();
+    let other_account = tenzro_crypto::account_signature::account_slot(&other_key).to_vec();
     state.set_balance(&other_account, 100 * TNZO);
     let mut forged = post_bond_for(&other_account, &did, &did, 0);
     forged.public_key = Some(other_key);

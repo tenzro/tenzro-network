@@ -1,7 +1,7 @@
 //! Signed release notices: how a Tenzro node learns that a newer release exists.
 //!
 //! A notice is a small JSON document the release publisher signs with the
-//! release key (ECDSA P-256, the key the installers embed). It carries the
+//! release key (ML-DSA-65, FIPS 204). It carries the
 //! release, a digest and size per platform archive, where the signed manifest
 //! lives, plain release notes, a severity, the oldest version that stays
 //! compatible, and an expiry. It carries no executable content: nothing in it

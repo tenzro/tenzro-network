@@ -357,8 +357,7 @@ fn verify_receipt_signature(
     let key = super::registered_identity_key(state, &evidence.provider_did)?;
     if !preimage.ends_with(&receipt_preimage_tail(
         evidence.served_at_ms,
-        &key.p256,
-        key.pq.as_deref(),
+        &key.ml_dsa,
     )) {
         return Err(refuse(
             "the receipt was not signed at served_at_ms by the machine's registered identity key",
@@ -380,7 +379,6 @@ fn verify_receipt_signature(
             // receipt, so the age bound is never shorter than that.
             network_param(state, crate::governance::MAX_RECORD_AGE_PARAM)
                 .max(network_param(state, WINDOW_MS_PARAM)),
-            network_param(state, crate::governance::PQ_LEG_REQUIRED_FROM_PARAM),
         )
         .map_err(|_| refuse("the receipt is not signed by the machine's registered identity key"))
     }
@@ -843,31 +841,27 @@ mod tests {
 
     /// The hardware identity (hybrid, so both legs are checked) of the
     /// machine with `seed`; the provider is seed 3.
-    fn identity_of(seed: u8) -> tenzro_crypto::CompositePublicKey {
-        tenzro_crypto::composite::HybridSigner::public_key(
-            &tenzro_crypto::testing::TestHybridSigner::hybrid(seed),
+    fn identity_of(seed: u8) -> tenzro_crypto::AccountPublicKey {
+        tenzro_crypto::account_signature::AccountSigner::public_key(
+            &tenzro_crypto::testing::TestAccountSigner::new(seed),
         )
         .clone()
     }
 
     /// Register `did` on chain with `key` as its hardware identity.
-    fn register(state: &mut StateAdapter, did: &str, key: &tenzro_crypto::CompositePublicKey) {
+    fn register(state: &mut StateAdapter, did: &str, key: &tenzro_crypto::AccountPublicKey) {
         let record = tenzro_types::identity::RegisterIdentityPayload {
             did: did.into(),
             identity_type: "machine".into(),
             display_name: String::new(),
-            controller_pubkey: key.p256.clone(),
-            key_type: "p256".into(),
+            controller_pubkey: key.ml_dsa.clone(),
+            key_type: "ML-DSA-65".into(),
             wallet_id: String::new(),
             wallet_address: tenzro_types::primitives::Address::new([5; 32]),
-            pq_verifying_key: key.pq.clone().unwrap_or_default(),
+            slh_dsa_verifying_key: key.slh_dsa.clone().unwrap_or_default(),
             metadata: Default::default(),
             proof: tenzro_types::identity::RegistrationProof::Hardware {
-                signature: tenzro_types::account_signature::CompositeSignature::classical(
-                    tenzro_types::account_signature::ClassicalProof::Raw {
-                        signature: Vec::new(),
-                    },
-                ),
+                signature: tenzro_crypto::AccountSignature::new(Vec::new()),
             },
         };
         state.set_storage(
@@ -919,11 +913,10 @@ mod tests {
         }
         preimage.extend_from_slice(&receipt_preimage_tail(
             served_at_ms,
-            &key.p256,
-            key.pq.as_deref(),
+            &key.ml_dsa,
         ));
         let svc = BatchService::new(
-            std::sync::Arc::new(tenzro_crypto::testing::TestHybridSigner::hybrid(seed)),
+            std::sync::Arc::new(tenzro_crypto::testing::TestAccountSigner::new(seed)),
             BatchParams {
                 max_batch: 8,
                 flush_interval_ms: 1_000,
@@ -1173,15 +1166,15 @@ mod tests {
     }
 
     /// A catalog entry for `model` with one hub component, signed by the
-    /// P-256 key from `seed`; returns the document and the key's account.
+    /// ML-DSA-65 key from `seed`; returns the document and the key's account.
     fn signed_entry(seed: u8, model: &str) -> (serde_json::Value, [u8; 32]) {
-        use tenzro_crypto::p256::{P256KeyPair, P256Signer};
+        use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
         use tenzro_trust::proof::{
-            ProofRequest, attach_hardware, machine_did, options, signing_digest,
+            ProofRequest, attach_signature, machine_did, options, signing_digest,
         };
-        let key = P256Signer::from_keypair(&P256KeyPair::from_secret_bytes(&[seed; 32]).unwrap());
-        let sec1 = key.public_key_sec1();
-        let did = machine_did(&sec1);
+        let key = tenzro_crypto::testing::TestAccountSigner::new(seed);
+        let public_key = key.public_key().ml_dsa.clone();
+        let did = machine_did(&public_key);
         let entry = serde_json::json!({
             "model": { "spec": { "id": model } },
             "components": [{
@@ -1192,19 +1185,14 @@ mod tests {
         let doc = tenzro_trust::catalog::CatalogRecord::unsigned(&did, model, 1, Some(&entry));
         let opts = options(&ProofRequest {
             signer_did: did,
-            public_key_sec1: sec1,
+            public_key: public_key.clone(),
             purpose: "assertionMethod".into(),
             created: "2026-10-05T00:00:00Z".into(),
-            rp_id: None,
         });
-        let sig: [u8; 64] = key
-            .sign_prehash(&signing_digest(&doc, &opts))
-            .as_bytes()
-            .try_into()
-            .unwrap();
+        let sig = key.sign_ml_dsa(SignatureContext::Credential, &signing_digest(&doc, &opts));
         (
-            attach_hardware(doc, opts, &sig),
-            tenzro_crypto::composite::account_slot(&sec1[1..]),
+            attach_signature(doc, opts, &sig),
+            tenzro_crypto::account_signature::account_slot(&public_key),
         )
     }
 

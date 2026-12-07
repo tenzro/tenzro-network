@@ -6,18 +6,21 @@
 //! call is bounded in time and in the size of the reply it reads.
 
 use async_trait::async_trait;
-use base64::Engine as _;
 use serde_json::{Value, json};
-use tenzro_crypto::{CompositePublicKey, account_slot};
+use tenzro_crypto::{AccountPublicKey, account_slot};
 
 use crate::error::MailboxError;
-use crate::service::{EscrowView, Ledger, SigningKey};
+use crate::service::{EscrowView, Ledger};
 
 /// Longest a node may take to answer one call.
 const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Verification method type of an ML-DSA-65 key in a DID document.
+const ML_DSA_65_METHOD_TYPE: &str = "MlDsa65VerificationKey2026";
+/// Length of an ML-DSA-65 verifying key.
+const ML_DSA_65_PUBLIC_KEY_LEN: usize = 1952;
 /// Largest reply read from a node: a DID document with many keys fits.
 const MAX_REPLY_BYTES: usize = 256 * 1024;
-/// P-256 keys of a DID document tried for one request.
+/// ML-DSA-65 keys of a DID document tried for one request.
 const MAX_DID_KEYS: usize = 4;
 
 /// A node's JSON-RPC endpoint, read as the mailbox's ledger.
@@ -50,28 +53,15 @@ fn amount_of(value: &Value) -> Option<u128> {
     }
 }
 
-/// The P-256 key (`x || y`) a DID document's verification method carries,
-/// from its multibase or its JWK form.
-fn p256_of(method: &Value) -> Option<Vec<u8>> {
-    if method.get("type")?.as_str()? != "EcdsaSecp256r1VerificationKey2019" {
+/// The ML-DSA-65 key a DID document's verification method carries, in its
+/// multibase (base58btc) form.
+fn ml_dsa_of(method: &Value) -> Option<Vec<u8>> {
+    if method.get("type")?.as_str()? != ML_DSA_65_METHOD_TYPE {
         return None;
-    }
-    if let Some(jwk) = method.get("publicKeyJwk") {
-        let part = |name: &str| {
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(jwk.get(name)?.as_str()?)
-                .ok()
-        };
-        let (x, y) = (part("x")?, part("y")?);
-        return (x.len() == 32 && y.len() == 32).then(|| [x, y].concat());
     }
     let multibase = method.get("publicKeyMultibase")?.as_str()?;
     let bytes = bs58::decode(multibase.strip_prefix('z')?).into_vec().ok()?;
-    match bytes.len() {
-        64 => Some(bytes),
-        65 if bytes[0] == 0x04 => Some(bytes[1..].to_vec()),
-        _ => None,
-    }
+    (bytes.len() == ML_DSA_65_PUBLIC_KEY_LEN).then_some(bytes)
 }
 
 impl RpcLedger {
@@ -128,7 +118,7 @@ impl Ledger for RpcLedger {
         &self,
         public_key: &[u8],
         account: &[u8; 32],
-    ) -> Result<Option<SigningKey>, MailboxError> {
+    ) -> Result<Option<AccountPublicKey>, MailboxError> {
         let params = json!({
             "public_key": hex::encode(public_key),
             "account": hex::encode(account),
@@ -136,29 +126,26 @@ impl Ledger for RpcLedger {
         let Some(result) = self.call("tenzro_getAccountSigningKey", params).await? else {
             return Ok(None);
         };
-        let key = bytes_of(&result["p256"])
-            .filter(|p256| p256 == public_key)
-            .and_then(|p256| {
-                let ml_dsa = match &result["ml_dsa"] {
+        let key = bytes_of(&result["ml_dsa"])
+            .filter(|ml_dsa| ml_dsa == public_key)
+            .and_then(|ml_dsa| {
+                let slh_dsa = match &result["slh_dsa"] {
                     Value::Null => None,
                     other => Some(bytes_of(other)?),
                 };
-                CompositePublicKey::new(p256, ml_dsa).ok()
+                AccountPublicKey::new(ml_dsa, slh_dsa).ok()
             })
             .ok_or_else(|| {
                 MailboxError::Ledger("tenzro_getAccountSigningKey: malformed key".to_string())
             })?;
-        Ok(Some(SigningKey {
-            key,
-            rp_id: result["rp_id"].as_str().map(str::to_string),
-        }))
+        Ok(Some(key))
     }
 
     async fn did_key(
         &self,
         did: &str,
         public_key: &[u8],
-    ) -> Result<Option<SigningKey>, MailboxError> {
+    ) -> Result<Option<AccountPublicKey>, MailboxError> {
         let Some(document) = self
             .call("tenzro_resolveDidDocument", json!({ "did": did }))
             .await?
@@ -170,9 +157,9 @@ impl Ledger for RpcLedger {
             .map(Vec::as_slice)
             .unwrap_or_default();
         // A key acts for the DID when it acts for the account one of the
-        // DID's own P-256 keys names: that key itself, or a passkey the
+        // DID's own ML-DSA-65 keys names: that key itself, or a key the
         // account's keystore links.
-        for own in methods.iter().filter_map(p256_of).take(MAX_DID_KEYS) {
+        for own in methods.iter().filter_map(ml_dsa_of).take(MAX_DID_KEYS) {
             if let Some(key) = self.account_key(public_key, &account_slot(&own)).await? {
                 return Ok(Some(key));
             }

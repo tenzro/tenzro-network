@@ -11,8 +11,8 @@ A minimal Swift client for the Tenzro network (chain id 13380, `0x3444`; product
 | Builds/tests on **macOS, iOS, visionOS** | **Not verified.** No Mac or Xcode was available. First `macos-latest` CI run is the real check. |
 | `URLSession` behavior on Apple platforms | **Not verified** (tested via swift-corelibs-foundation on Linux only) |
 | `examples/BalanceView.swift` (SwiftUI) | **Uncompiled.** Needs Xcode. Not in any package target. |
-| Signer | `Composite` (message representative, account address, P-256 leg check) and `SoftwareP256Signer`: tested against the shared hardware-signing vectors. `SecureEnclaveSigner` (P-256 leg in the Secure Enclave): **uncompiled**, Apple platforms only. No ML-DSA-65 leg and no passkey signer. |
-| Platform minimums (iOS 17, macOS 14, visionOS 1) | A judgment call, not checked against a requirement |
+| Signer | `AccountSigning` (ML-DSA-65 message representative, account address, signature check) and `SoftwareMlDsaSigner`: tested on Linux against the shared signing vectors. No SLH-DSA leg, no Secure Enclave or passkey unlock. |
+| Platform minimums (iOS, macOS, visionOS 26: ML-DSA-65 in CryptoKit) | Set by the CryptoKit release that has ML-DSA-65; not built on Apple platforms |
 | Production endpoint `rpc.tenzro.com` | Not exercised by tests |
 
 ## Surface
@@ -20,7 +20,7 @@ A minimal Swift client for the Tenzro network (chain id 13380, `0x3444`; product
 - `TenzroClient`: `getChainId()`, `getBlockNumber()`, `getBalance(_:)`, `getNonce(_:)`, `getStatus()`, `isConnected()`, `resolveDidDocument(_:)`, generic `call(_:_:)`. All `async throws`, `Codable` JSON-RPC envelopes, `URLSession` transport.
 - `TenzroDID`: syntactic parsing of `did:tenzro:human:...` / `did:tenzro:machine:...`. No resolution or verification.
 - `TenzroClient.get(_:)`: HTTP GET that throws `TenzroError.paymentRequired(PaymentChallenge)` on 402, exposing the `PAYMENT-REQUIRED` / `WWW-Authenticate` headers and body. Typed surfacing only; **no payment is built, signed or sent**.
-- `TenzroSigner`: a key that signs in the composite format; `SoftwareP256Signer` and, on Apple platforms, `SecureEnclaveSigner` make its P-256 leg. Neither makes the ML-DSA-65 leg that transactions and payment authorizations need.
+- `TenzroSigner`: a key that signs for an account with ML-DSA-65; `SoftwareMlDsaSigner` makes it from a 32-byte seed. A passkey or the Secure Enclave only unlocks that seed.
 - Not included: streaming (SSE) inference, transaction building or signing, any write method.
 
 `getStatus()` uses `tenzro_getNodeStatus` and models only fields seen on a dev node; all are optional. Balances are returned as the node's raw hex plus a decimal string (no big-integer type).

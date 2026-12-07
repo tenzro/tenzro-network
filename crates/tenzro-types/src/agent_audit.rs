@@ -188,9 +188,9 @@ pub struct ToolCallFacts {
 /// the call was served.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallPrincipal {
-    /// The human (passkey) or machine DID at the root of the delegation.
+    /// The human or machine DID at the root of the delegation.
     pub controller_did: String,
-    /// `passkey` or `machine`.
+    /// `human` or `machine`.
     pub root_kind: String,
     /// The Terms version in force.
     pub terms_version: u64,

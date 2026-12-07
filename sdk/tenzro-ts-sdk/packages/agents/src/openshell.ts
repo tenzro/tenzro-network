@@ -3,14 +3,16 @@
  * under, the provider credential the gateway attaches, and the signed records
  * of what the Tenzro extensions decided, verified offline.
  *
- * Terms are held by Tenzro and approved by the controller's passkey. The
+ * Terms are held by Tenzro and approved by the controller's ML-DSA-65 key
+ * (a passkey unlocks it). The
  * policy's `tenzro` network middleware takes no config: it only routes the
  * sandbox's traffic through the extensions, which read the agent's Terms from
  * Tenzro on every decision.
  *
- * Every decision is a tenzro-types agent audit entry, signed by a session key
- * that the serving node's hardware identity certified. An entry is
- * `{"body": <hex of the entry JSON>, "signature": <hex of the SessionSignature
+ * Every decision is a tenzro-types agent audit entry, signed by the serving
+ * node's hardware identity key in a batch: the identity signs the Merkle root
+ * of the batch, and each entry carries its path to that root. An entry is
+ * `{"body": <hex of the entry JSON>, "signature": <hex of the RecordSignature
  * JSON>}`; entries of one session are numbered from 0, each chained to the
  * leaf hash of the one before, and the session's root is the MMR root of
  * their leaf hashes. A session is named by SHA-256("tenzro/openshell/session/v1"
@@ -18,15 +20,18 @@
  * DID for its model calls.
  */
 import type { AgentTerms, AuthClient, DelegatedAgent, ServingNodeRef } from "@tenzro/core";
-import { COMPOSITE_LABEL_MLDSA65_P256, compositeMessageRepresentative } from "@tenzro/core";
+import { LABEL_MLDSA65, LABEL_SLH_DSA, messageRepresentative } from "@tenzro/core";
 import { bagPeaks, fromHex, nodeHash, sha256, strip0x, toHex, u64le } from "./agent";
 
 const SESSION_DOMAIN = "tenzro/openshell/session/v1\0";
-const CERTIFICATE_CONTEXT = "tenzro/session/certificate";
-const HYBRID_SESSION_CONTEXT = "tenzro/session/ml-dsa-65";
+const BATCH_ROOT_CONTEXT = "tenzro/session/batch-root";
 const ML_DSA_65_VK_LEN = 1952;
 const ML_DSA_65_SIG_LEN = 3309;
-const KEY_TYPE_TAGS: Record<string, number> = { Ed25519: 0, Secp256k1: 1, Ed25519MlDsa65: 2 };
+const SLH_DSA_VK_LEN = 48;
+const SLH_DSA_SIG_LEN = 16224;
+const MAX_BATCH_PATH = 40;
+/** How far ahead of a record's date its batch may have been signed, ms. */
+const BATCH_SKEW_MS = 60_000;
 
 /** The payment rails a sandbox may use, as Terms name them. */
 export const OPENSHELL_PAYMENT_PROTOCOLS = ["x402", "mpp", "ap2"] as const;
@@ -217,10 +222,10 @@ export interface OpenShellSignedEntry {
   signature: string;
 }
 
-/** The hardware identity that certifies the session keys: P-256 `x || y` hex, and its ML-DSA-65 key when it has one. */
+/** The hardware identity that signs the records: its ML-DSA-65 key (1952 bytes, hex) and, when it has one, its SLH-DSA key (48 bytes, hex). */
 export interface OpenShellIdentity {
-  p256: string;
-  pq?: string;
+  ml_dsa: string;
+  slh_dsa?: string;
 }
 
 /** Entries from JSON Lines (one signed entry per line) or a JSON array. */
@@ -253,8 +258,6 @@ export interface OpenShellRecord {
   call?: { node: string; surface: string; [k: string]: unknown };
   /** Its leaf hash in the session's MMR, hex. */
   leaf: string;
-  /** Whether a hybrid (Ed25519 + ML-DSA-65) session key signed it. */
-  hybrid: boolean;
 }
 
 /** A session every entry of which verified. */
@@ -271,21 +274,15 @@ export interface VerifiedOpenShellSession {
 export interface OpenShellVerifyOptions {
   /** The serving node's hardware identity. */
   identity: OpenShellIdentity;
-  /**
-   * The moment hybrid records are in force, ms (chain state); an entry made at
-   * or after it must carry a hybrid session signature. Not in force when omitted.
-   */
-  hybridRecordsFromMs?: number;
   /** The session the entries must belong to, hex. */
   sessionId?: string;
 }
 
-type KeyJson = { key_type: string; bytes: number[] };
-type SigJson = { key_type: string; bytes: number[] };
-type CompositeJson = { classical: { form: string; signature?: string }; pq?: string };
-type SessionSignatureJson = {
-  certificate: { session_key: KeyJson; not_after_ms: number; signature: CompositeJson };
-  signature: SigJson;
+type BatchSignatureJson = {
+  batched: {
+    proof: { index: number; count: number; path: number[][] };
+    root: { signed_at_ms: number; count: number; root: number[]; signature: { ml_dsa: string; slh_dsa?: string } };
+  };
 };
 
 const concat = (...parts: Uint8Array[]) => {
@@ -309,33 +306,16 @@ function bytesOf(v: unknown, what: string): Uint8Array {
   return Uint8Array.from(v as number[]);
 }
 
-/** A DER ECDSA signature, or raw r || s, as raw r || s. */
-function rawP256(sig: Uint8Array): Uint8Array {
-  if (sig.length === 64) return sig;
-  const fail = () => {
-    throw new Error("the P-256 leg is neither raw r || s nor DER");
-  };
-  if (sig[0] !== 0x30 || sig[1] !== sig.length - 2) fail();
-  let o = 2;
-  const int = () => {
-    if (sig[o] !== 0x02) fail();
-    const len = sig[o + 1];
-    let v = sig.subarray(o + 2, o + 2 + len);
-    o += 2 + len;
-    while (v.length > 32 && v[0] === 0) v = v.subarray(1);
-    if (v.length > 32) fail();
-    return concat(new Uint8Array(32 - v.length), v);
-  };
-  const r = int();
-  const s = int();
-  if (o !== sig.length) fail();
-  return concat(r, s);
-}
-
 let mlDsa: Promise<{ verify: (sig: Uint8Array, msg: Uint8Array, pk: Uint8Array, opts?: { context?: Uint8Array }) => boolean }> | undefined;
 function mlDsa65() {
   mlDsa ??= import("@noble/post-quantum/ml-dsa.js").then((m) => m.ml_dsa65);
   return mlDsa;
+}
+
+let slhDsa: Promise<{ verify: (sig: Uint8Array, msg: Uint8Array, pk: Uint8Array, opts?: { context?: Uint8Array }) => boolean }> | undefined;
+function slhDsa192s() {
+  slhDsa ??= import("@noble/post-quantum/slh-dsa.js").then((m) => m.slh_dsa_shake_192s);
+  return slhDsa;
 }
 
 async function mlDsaVerify(vk: Uint8Array, ctx: Uint8Array, msg: Uint8Array, sig: Uint8Array): Promise<boolean> {
@@ -343,85 +323,96 @@ async function mlDsaVerify(vk: Uint8Array, ctx: Uint8Array, msg: Uint8Array, sig
   return (await mlDsa65()).verify(sig, msg, vk, { context: ctx });
 }
 
-/** The identity's composite signature under the session-certificate context. */
-async function verifyComposite(identity: OpenShellIdentity, message: Uint8Array, sig: CompositeJson): Promise<boolean> {
-  if (sig?.classical?.form !== "raw" || typeof sig.classical.signature !== "string") {
-    throw new Error("the certificate's P-256 leg is not a raw hardware signature");
-  }
-  const m = await compositeMessageRepresentative(utf8(CERTIFICATE_CONTEXT), message);
-  const xy = fromHex(identity.p256);
-  if (xy.length !== 64) throw new Error("the identity's P-256 key is not x || y");
-  const key = await crypto.subtle.importKey("raw", buf(concat(Uint8Array.of(4), xy)), { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
-  const p256ok = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, buf(rawP256(fromHex(sig.classical.signature))), buf(m));
-  if (!p256ok) return false;
-  const pq = sig.pq !== undefined && sig.pq !== null ? fromHex(sig.pq) : undefined;
-  const enrolled = identity.pq ? fromHex(identity.pq) : undefined;
-  if (pq && !enrolled) throw new Error("ML-DSA-65 leg present for an identity with no ML-DSA-65 key");
-  if (enrolled && !pq) return false;
-  if (pq && enrolled) return mlDsaVerify(enrolled, COMPOSITE_LABEL_MLDSA65_P256, m, pq);
-  return true;
+async function slhDsaVerify(vk: Uint8Array, ctx: Uint8Array, msg: Uint8Array, sig: Uint8Array): Promise<boolean> {
+  if (vk.length !== SLH_DSA_VK_LEN || sig.length !== SLH_DSA_SIG_LEN) return false;
+  return (await slhDsa192s()).verify(sig, msg, vk, { context: ctx });
 }
 
-async function verifySessionKey(key: KeyJson, message: Uint8Array, sig: SigJson): Promise<boolean> {
-  const k = bytesOf(key.bytes, "the session key");
-  const s = bytesOf(sig.bytes, "the session signature");
-  const ed25519 = async (pk: Uint8Array, sg: Uint8Array) => {
-    if (pk.length !== 32 || sg.length !== 64) return false;
-    const ck = await crypto.subtle.importKey("raw", buf(pk), { name: "Ed25519" }, false, ["verify"]);
-    return crypto.subtle.verify({ name: "Ed25519" }, ck, buf(sg), buf(message));
-  };
-  if (key.key_type === "Ed25519") return sig.key_type === "Ed25519" && ed25519(k, s);
-  if (key.key_type === "Ed25519MlDsa65") {
-    if (sig.key_type !== "Ed25519MlDsa65" || k.length !== 32 + ML_DSA_65_VK_LEN || s.length <= 64) return false;
-    return (await ed25519(k.subarray(0, 32), s.subarray(0, 64))) && mlDsaVerify(k.subarray(32), utf8(HYBRID_SESSION_CONTEXT), message, s.subarray(64));
+const be64 = (n: number) => {
+  const b = new Uint8Array(8);
+  new DataView(b.buffer).setBigUint64(0, BigInt(n), false);
+  return b;
+};
+
+/** The largest power of two below `n` (n >= 2): where a batch tree splits. */
+const split = (n: number) => 2 ** Math.floor(Math.log2(n - 1));
+
+/** The batch root a message at `index` of `count` folds to along `path`, or null when the proof is malformed. */
+async function foldBatch(index: number, count: number, leaf: Uint8Array, path: Uint8Array[]): Promise<Uint8Array | null> {
+  if (count === 1) return path.length === 0 ? leaf : null;
+  const top = path[path.length - 1];
+  if (top === undefined) return null;
+  const rest = path.slice(0, -1);
+  const k = split(count);
+  const node = (l: Uint8Array, r: Uint8Array) => sha256(Uint8Array.of(1), l, r);
+  if (index < k) {
+    const l = await foldBatch(index, k, leaf, rest);
+    return l && node(l, top);
   }
-  return false;
+  const r = await foldBatch(index - k, count - k, leaf, rest);
+  return r && node(top, r);
+}
+
+/** What the identity key signs for a batch: the identity, the time, the count and the root. */
+function batchRootMessage(identity: OpenShellIdentity, signedAtMs: number, count: number, root: Uint8Array): Uint8Array {
+  const ml = fromHex(identity.ml_dsa);
+  const slh = identity.slh_dsa ? fromHex(identity.slh_dsa) : undefined;
+  const at = new Uint8Array(8);
+  new DataView(at.buffer).setBigUint64(0, BigInt(signedAtMs), true);
+  return concat(
+    u32le(ml.length),
+    ml,
+    slh ? concat(Uint8Array.of(1), u32le(slh.length), slh) : Uint8Array.of(0),
+    at,
+    u32le(count),
+    root,
+  );
 }
 
 /**
- * Check one session signature over `body` made at `atMs`: the identity
- * certified the session key, the certificate was valid at `atMs`, the session
- * key signed `body`, and a record made once hybrid records are in force
- * carries a hybrid session key. Returns whether the session key is hybrid.
+ * Check one record signature over `body` made at `atMs`: the body is in the
+ * batch whose root the identity signed, with ML-DSA-65 and, for an identity
+ * with an SLH-DSA key, the SLH-DSA leg too, and the batch was not signed in
+ * the future of the record by more than the clock skew.
  */
 export async function verifyOpenShellSignature(
   body: Uint8Array,
   signature: Uint8Array,
   atMs: number,
-  opts: Pick<OpenShellVerifyOptions, "identity" | "hybridRecordsFromMs">,
-): Promise<boolean> {
-  let s: SessionSignatureJson;
+  opts: Pick<OpenShellVerifyOptions, "identity">,
+): Promise<void> {
+  let s: BatchSignatureJson;
   try {
     s = JSON.parse(new TextDecoder().decode(signature));
   } catch {
-    throw new Error("the signature is not a session signature");
+    throw new Error("the signature is not a record signature");
   }
-  const cert = s?.certificate;
-  const keyType = cert?.session_key?.key_type;
-  if (keyType !== "Ed25519" && keyType !== "Ed25519MlDsa65") throw new Error("a session key must be Ed25519 or Ed25519 with ML-DSA-65");
-  const hybrid = keyType === "Ed25519MlDsa65";
-  if (opts.hybridRecordsFromMs !== undefined && atMs >= opts.hybridRecordsFromMs && !hybrid) {
-    throw new Error(`a record made at ${atMs} ms needs a hybrid session signature`);
+  const batched = s?.batched;
+  if (!batched?.proof || !batched.root) throw new Error("the signature is not a record signature");
+  const { proof, root } = batched;
+  if (!Array.isArray(proof.path) || proof.path.length > MAX_BATCH_PATH) throw new Error("the batch proof is malformed");
+  if (!Number.isInteger(proof.index) || !Number.isInteger(proof.count) || proof.count < 1 || proof.index >= proof.count) {
+    throw new Error("the batch proof is malformed");
   }
-  if (!Number.isSafeInteger(cert.not_after_ms)) throw new Error("the certificate names no expiry");
-  if (atMs > cert.not_after_ms) throw new Error(`the session certificate expired at ${cert.not_after_ms} ms, before ${atMs} ms`);
-  const idp256 = fromHex(opts.identity.p256);
-  const idpq = opts.identity.pq ? fromHex(opts.identity.pq) : undefined;
-  const sk = bytesOf(cert.session_key.bytes, "the session key");
-  const notAfter = new Uint8Array(8);
-  new DataView(notAfter.buffer).setBigUint64(0, BigInt(cert.not_after_ms), true);
-  const certMessage = concat(
-    u32le(idp256.length),
-    idp256,
-    idpq ? concat(Uint8Array.of(1), u32le(idpq.length), idpq) : Uint8Array.of(0),
-    Uint8Array.of(KEY_TYPE_TAGS[keyType]),
-    u32le(sk.length),
-    sk,
-    notAfter,
-  );
-  if (!(await verifyComposite(opts.identity, certMessage, cert.signature))) throw new Error("the session certificate does not verify under the identity");
-  if (!(await verifySessionKey(cert.session_key, body, s.signature))) throw new Error("the session signature does not verify");
-  return hybrid;
+  const path = proof.path.map((h) => bytesOf(h, "a batch proof node"));
+  const leaf = await sha256(Uint8Array.of(0), utf8("tenzro/batch/leaf/v1"), be64(body.length), body);
+  const folded = await foldBatch(proof.index, proof.count, leaf, path);
+  const signedRoot = bytesOf(root.root, "the batch root");
+  if (!folded || toHex(folded) !== toHex(signedRoot) || proof.count !== root.count) throw new Error("the batch proof does not verify");
+  if (!Number.isSafeInteger(root.signed_at_ms) || root.signed_at_ms > atMs + BATCH_SKEW_MS) throw new Error("the batch was signed in the future");
+  const sig = root.signature;
+  if (typeof sig?.ml_dsa !== "string") throw new Error("the batch root carries no ML-DSA-65 signature");
+  const message = batchRootMessage(opts.identity, root.signed_at_ms, root.count, signedRoot);
+  const m = await messageRepresentative(utf8(BATCH_ROOT_CONTEXT), message);
+  if (!(await mlDsaVerify(fromHex(opts.identity.ml_dsa), LABEL_MLDSA65, m, fromHex(sig.ml_dsa)))) {
+    throw new Error("the record signature does not verify under the identity");
+  }
+  const slhKey = opts.identity.slh_dsa ? fromHex(opts.identity.slh_dsa) : undefined;
+  if (sig.slh_dsa !== undefined && !slhKey) throw new Error("an SLH-DSA leg is present for an identity with no SLH-DSA key");
+  if (slhKey && sig.slh_dsa === undefined) throw new Error("the identity has an SLH-DSA key, so the record signature must carry the SLH-DSA leg");
+  if (slhKey && !(await slhDsaVerify(slhKey, LABEL_SLH_DSA, m, fromHex(sig.slh_dsa!)))) {
+    throw new Error("the record signature does not verify under the identity");
+  }
 }
 
 async function leafHash(body: Uint8Array, signature: Uint8Array): Promise<Uint8Array> {
@@ -436,7 +427,7 @@ function decode(body: Uint8Array, i: number) {
   }
 }
 
-function record(e: any, leaf: string, hybrid: boolean): OpenShellRecord {
+function record(e: any, leaf: string): OpenShellRecord {
   const r: OpenShellRecord = {
     session_id: strip0x(String(e.session_id)).toLowerCase(),
     seq: e.seq,
@@ -447,7 +438,6 @@ function record(e: any, leaf: string, hybrid: boolean): OpenShellRecord {
     outcome: e.outcome,
     detail: e.detail,
     leaf,
-    hybrid,
   };
   if (e.linked_tx !== undefined) r.linked_tx = e.linked_tx;
   if (e.image !== undefined) r.image = e.image;
@@ -457,7 +447,7 @@ function record(e: any, leaf: string, hybrid: boolean): OpenShellRecord {
 
 /**
  * Verify a session from its entries alone, as the extensions' own verifier
- * does: every entry signed under a session key the identity certified,
+ * does: every entry signed in a batch the identity signed,
  * numbered from 0 with no gap, of one session and one agent, each chained to
  * the leaf hash of the entry before it. Returns the entries and the MMR root.
  */
@@ -475,9 +465,8 @@ export async function verifyOpenShellSession(
     const body = fromHex(entries[i].body);
     const signature = fromHex(entries[i].signature);
     const e = decode(body, i);
-    let hybrid: boolean;
     try {
-      hybrid = await verifyOpenShellSignature(body, signature, e.at_ms, opts);
+      await verifyOpenShellSignature(body, signature, e.at_ms, opts);
     } catch (err) {
       throw new Error(`entry ${i}: ${(err as Error).message}`);
     }
@@ -497,7 +486,7 @@ export async function verifyOpenShellSession(
       h++;
     }
     peaks.push({ h, hash });
-    out.push(record(e, prev, hybrid));
+    out.push(record(e, prev));
   }
   return {
     session_id: session!,
@@ -520,8 +509,8 @@ export async function verifyOpenShellReceipt(header: string, opts: Omit<OpenShel
   const body = fromHex(entry.body);
   const signature = fromHex(entry.signature);
   const e = decode(body, 0);
-  const hybrid = await verifyOpenShellSignature(body, signature, e.at_ms, opts);
-  return record(e, toHex(await leafHash(body, signature)), hybrid);
+  await verifyOpenShellSignature(body, signature, e.at_ms, opts);
+  return record(e, toHex(await leafHash(body, signature)));
 }
 
 /** A payment the agent made, or was refused, in a session. */

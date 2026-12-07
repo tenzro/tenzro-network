@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::state_adapter::StateAdapter;
-use tenzro_crypto::composite::testing::TestHybridSigner;
-use tenzro_crypto::composite::{HybridSigner as _, SignatureContext};
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
+use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
 use tenzro_tee::tpm_attest::tests::{SoftTpm, evidence};
 use tenzro_tee::tpm_attest::{
     MachineAttestation, admission_challenge, attestation_key_sec1, machine_did_for_attestation_key,
@@ -12,7 +12,7 @@ use tenzro_types::identity::{AttachMachineAttestationOp, attach_attestation_nonc
 
 /// A machine root registered without a TPM attestation.
 struct Root {
-    signer: TestHybridSigner,
+    signer: TestAccountSigner,
     key: Vec<u8>,
     did: String,
     wallet: Vec<u8>,
@@ -25,8 +25,8 @@ fn root_with(
     seed: u8,
     metadata: std::collections::BTreeMap<String, String>,
 ) -> Root {
-    let signer = TestHybridSigner::p256_only(seed);
-    let key = [&[0x04u8][..], &signer.public_key().p256].concat();
+    let signer = TestAccountSigner::new(seed);
+    let key = signer.public_key().ml_dsa.clone();
     let did = tenzro_types::did_derivation::machine_did(&key);
     let wallet = Address::new([seed; 32]);
     let record = tenzro_types::identity::RegisterIdentityPayload {
@@ -34,17 +34,13 @@ fn root_with(
         identity_type: "machine".into(),
         display_name: "machine root".into(),
         controller_pubkey: key.clone(),
-        key_type: "P-256".into(),
+        key_type: "ML-DSA-65".into(),
         wallet_id: format!("0x{}", hex::encode(wallet.as_bytes())),
         wallet_address: wallet,
-        pq_verifying_key: Vec::new(),
+        slh_dsa_verifying_key: Vec::new(),
         metadata,
         proof: tenzro_types::identity::RegistrationProof::Hardware {
-            signature: tenzro_types::account_signature::CompositeSignature::classical(
-                tenzro_types::account_signature::ClassicalProof::Raw {
-                    signature: Vec::new(),
-                },
-            ),
+            signature: tenzro_crypto::AccountSignature::new(Vec::new()),
         },
     };
     state.set_storage(
@@ -77,7 +73,7 @@ fn attestation(state: &StateAdapter, root: &Root, tpm: &SoftTpm) -> MachineAttes
 }
 
 /// The attach of `att` to `root`, signed by `signer`.
-fn op(root: &Root, att: &MachineAttestation, signer: &TestHybridSigner) -> Vec<u8> {
+fn op(root: &Root, att: &MachineAttestation, signer: &TestAccountSigner) -> Vec<u8> {
     let attestation = serde_json::to_string(att).unwrap();
     let statement = tenzro_types::identity::attach_attestation_statement(&root.did, &attestation);
     let op = AttachMachineAttestationOp {
@@ -225,17 +221,13 @@ fn a_tpm_admitted_as_an_autonomous_machine_is_refused() {
         identity_type: "machine".into(),
         display_name: String::new(),
         controller_pubkey: vec![1; 65],
-        key_type: "P-256".into(),
+        key_type: "ML-DSA-65".into(),
         wallet_id: String::new(),
         wallet_address: Address::new([99; 32]),
-        pq_verifying_key: Vec::new(),
+        slh_dsa_verifying_key: Vec::new(),
         metadata: Default::default(),
         proof: tenzro_types::identity::RegistrationProof::Hardware {
-            signature: tenzro_types::account_signature::CompositeSignature::classical(
-                tenzro_types::account_signature::ClassicalProof::Raw {
-                    signature: Vec::new(),
-                },
-            ),
+            signature: tenzro_crypto::AccountSignature::new(Vec::new()),
         },
     };
     state.set_storage(
@@ -256,7 +248,7 @@ fn an_attach_signed_by_another_key_is_refused() {
     let mut state = StateAdapter::new();
     let root = root(&mut state, 10);
     let att = attestation(&state, &root, &SoftTpm::new(58));
-    let data = op(&root, &att, &TestHybridSigner::p256_only(11));
+    let data = op(&root, &att, &TestAccountSigner::new(11));
     let msg = refused(machine_attestation::attach(&mut state, &root.wallet, &data).map(|_| ()));
     assert!(msg.contains("not signed by"), "{msg}");
 }

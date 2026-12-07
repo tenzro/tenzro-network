@@ -15,18 +15,22 @@ export type {
   IssuedAccessToken,
   SignInProof,
 } from "./access";
-export { AuthClient, DEFAULT_REVOCATION_REASON, REVOCATION_GAS_LIMIT, governanceBallotDigest, machineRootApproval, machineRootAuthorization, machineRootBallot, machineRootStepUp, passkeyRootApproval, revocationTarget } from "./auth";
+export { AuthClient, DEFAULT_REVOCATION_REASON, REVOCATION_GAS_LIMIT, governanceBallotDigest, machineRootBallot, machineRootStepUp, revocationTarget, rootApproval, rootCustodyAuthorization } from "./auth";
 export {
   WalletClient,
-  COMPOSITE_LABEL_MLDSA65_P256,
-  COMPOSITE_PREFIX,
+  LABEL_MLDSA65,
+  LABEL_SLH_DSA,
+  ML_DSA_65_PUBLIC_KEY_LEN,
+  ML_DSA_65_SIGNATURE_LEN,
+  SIGNATURE_PREFIX,
+  SLH_DSA_PUBLIC_KEY_LEN,
+  SLH_DSA_SIGNATURE_LEN,
   TRANSACTION_SIGNATURE_CONTEXT,
   accountAddress,
-  compositeMessageRepresentative,
-  compositeSignatureJson,
-  webauthnChallengeOf,
+  accountSignatureJson,
+  messageRepresentative,
 } from "./wallet";
-export type { ClassicalLeg, HybridSigner, WebAuthnAssertion } from "./wallet";
+export type { AccountSignatureLegs, AccountSigner } from "./wallet";
 export { PasskeyRpcClient } from "./passkey-rpc";
 export {
   KeystoreClient,
@@ -36,8 +40,6 @@ export {
   recoveryCodeCommitment,
   recoveryCodeClaim,
   registrationFacts,
-  rawP256,
-  passkeyChallenge,
   ACCOUNT_OWNER_SIGNATURE_CONTEXT,
   RECOVERY_APPROVAL_SIGNATURE_CONTEXT,
 } from "./keystore";
@@ -55,16 +57,16 @@ export type {
   RecoverySigner,
   SecondFactorPolicy,
 } from "./keystore";
+export type { AccountSignatureJson } from "./keystore";
 export type {
   EnrollPasskeyParams,
   EnrollPasskeyResponse,
-  WebAuthnAssertionJson,
   PasskeySessionKind,
   PasskeySessionStatus,
   CreatePasskeySessionParams,
   CreatePasskeySessionResponse,
   PasskeySessionState,
-  CompositeSignature,
+  AccountSignature,
 } from "./passkey-rpc";
 export { agentKeyOf, contentDigest, verifyAgentRequest } from "./http-signature";
 export type { AgentKeyResolution, SignedHttpRequest, VerifiedAgentRequest } from "./http-signature";
@@ -94,11 +96,10 @@ export type {
 } from "./gateway";
 export {
   AccountKeysClient,
-  ML_DSA_65_PUBLIC_KEY_LEN,
-  NOT_ENROLLED,
-  PQ_KEY_ENROLLMENT_SIGNATURE_CONTEXT,
-  enrollPqKeyOp,
-  pqEnrollmentMessage,
+  SLH_DSA_KEY_ENROLLMENT_SIGNATURE_CONTEXT,
+  enrollSlhDsaKeyOp,
+  requireSlhDsaLegOp,
+  slhDsaEnrollmentMessage,
 } from "./account-keys";
 export { CryptoClient } from "./crypto";
 export { SignerError } from "./signer";

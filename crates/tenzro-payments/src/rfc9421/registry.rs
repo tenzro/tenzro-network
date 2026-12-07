@@ -214,13 +214,33 @@ mod tests {
     use super::*;
 
     /// Build a fresh hybrid signer for revocation tests in this module.
-    /// A hardware-shaped P-256 key, `x || y`.
-    fn test_key(seed: u8) -> Vec<u8> {
-        use tenzro_crypto::composite::HybridSigner as _;
-        tenzro_crypto::composite::testing::TestHybridSigner::p256_only(seed)
+    /// An identity root key: ML-DSA-65 with its SLH-DSA key.
+    fn test_key(seed: u8) -> tenzro_crypto::account_signature::AccountPublicKey {
+        use tenzro_crypto::account_signature::AccountSigner as _;
+        tenzro_crypto::account_signature::testing::TestAccountSigner::with_slh_dsa(seed)
             .public_key()
-            .p256
             .clone()
+    }
+
+    /// Publish the P-256 key `machine` signs HTTP messages with (RFC 9421
+    /// format, not Tenzro authority) beside its identity key.
+    fn publish_http_key(
+        registry: &tenzro_identity::IdentityRegistry,
+        machine: &tenzro_identity::TenzroIdentity,
+    ) -> Vec<u8> {
+        use tenzro_crypto::account_signature::AccountSigner as _;
+        let key = tenzro_crypto::account_signature::testing::TestAccountSigner::new(9)
+            .external_public_key()
+            .to_vec();
+        let mut published = machine.clone();
+        published.public_keys.push(tenzro_identity::PublicKeyInfo {
+            key_id: "http-sig".into(),
+            key_type: "P-256".into(),
+            public_key: key.clone(),
+            purposes: vec![tenzro_identity::KeyPurpose::Authentication],
+        });
+        registry.upsert_identity_for_test(published);
+        key
     }
 
     #[tokio::test]
@@ -240,16 +260,16 @@ mod tests {
             .identity;
 
         // Create a test machine identity with a public key
-        let machine_public_key = test_key(2);
-        let machine = registry
+                let machine = registry
             .register_machine_with_fee(
                 &human.did.to_string(),
-                machine_public_key.clone(),
+                test_key(2),
                 vec!["test".to_string()],
             )
             .await
             .unwrap()
             .identity;
+        let http_key = publish_http_key(&registry, &machine);
 
         let agent_registry = TenzroAgentRegistry::new(Arc::new(registry));
 
@@ -262,7 +282,7 @@ mod tests {
         assert_eq!(key_info.algorithm, SignatureAlgorithm::EcdsaP256Sha256);
         assert_eq!(
             key_info.public_key_bytes,
-            [&[0x04u8][..], &machine_public_key].concat()
+            [&[0x04u8][..], &http_key].concat()
         );
         assert_eq!(key_info.agent_did, Some(machine.did.to_string()));
         assert!(key_info.is_active);
@@ -308,6 +328,7 @@ mod tests {
             .await
             .unwrap()
             .identity;
+        publish_http_key(&registry, &machine);
 
         // Revoke the machine identity
         registry

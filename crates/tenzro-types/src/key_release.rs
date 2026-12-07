@@ -261,7 +261,8 @@ pub struct ReleaseEvidence {
     pub operator_did: String,
     /// `TPMS_ATTEST` of a quote by that attestation key over the binding.
     pub quote: Vec<u8>,
-    /// Its raw `r || s` P-256 signature.
+    /// The attestation key's raw `r || s` P-256 signature over it: TPM
+    /// attestation evidence in the vendor's format, not authority.
     pub quote_signature: Vec<u8>,
     /// A TDX or SEV-SNP report whose user data packs the binding.
     #[serde(default)]

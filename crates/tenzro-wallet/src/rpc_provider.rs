@@ -236,12 +236,12 @@ impl ChainStateProvider for TenzroRpcChainProvider {
         &self,
         tx: &Transaction,
         public_key: &[u8],
-        signature: &tenzro_crypto::CompositeSignature,
+        signature: &tenzro_crypto::AccountSignature,
     ) -> Result<Hash> {
         // Wire format matches `handle_signed_submission` in
         // crates/tenzro-node/src/rpc.rs — a JSON object (NOT a raw RLP
         // hex blob). The node parses these fields, rebuilds the canonical
-        // `Transaction`, and verifies the composite signature
+        // `Transaction`, and verifies the account signature
         // against `Transaction::hash()`.
         // Field naming follows the parser's accepted aliases (snake_case).
         //

@@ -43,6 +43,8 @@ pub struct ReleaseContext<'a> {
     pub gpu_references: &'a [(u8, Vec<Vec<u8>>)],
     /// Verification time, unix seconds.
     pub now: u64,
+    /// The lowest platform levels accepted of the confidential VM.
+    pub minimums: crate::verify::minimums::Minimums,
 }
 
 /// What a verified release proved.
@@ -98,6 +100,7 @@ pub fn verify_release(
         }
         let mut vp = VerifyPolicy::now(pack_user_data_for_vendor(report.vendor, &binding));
         vp.now = ctx.now;
+        vp.minimums = ctx.minimums;
         let verified = verify_report(&report, &vp)?;
         if !policy.accepts_cvm(verified.vendor, &verified.measurement) {
             return Err(refuse(
@@ -203,6 +206,7 @@ impl<H: ContentKeyHolder> KeyReleaseBroker<H> {
                 gpu_roots: &roots,
                 gpu_references: &references,
                 now,
+                minimums: crate::verify::minimums::MINIMUMS,
             },
         )?;
         let event = ledger.record(request).await?;

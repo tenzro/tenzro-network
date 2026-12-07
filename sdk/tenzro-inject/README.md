@@ -49,11 +49,11 @@ The EVM provider speaks the standard wallet-call methods, so libraries such as v
 | Method | What it does |
 |---|---|
 | `wallet_getCapabilities` | `{ "<chainId>": { atomic: { status: "supported" }, paymasterService: { supported: false } } }`, answered without a window |
-| `wallet_sendCalls` | Calls (`to`, `value`, `data`) as one contract-call transaction from the user's account, approved once by their passkey in the open wallet. Every call applies or none does. The batch id is the transaction hash. |
+| `wallet_sendCalls` | Calls (`to`, `value`, `data`) as one contract-call transaction from the user's account, approved once by their account key in the open wallet. Every call applies or none does. The batch id is the transaction hash. |
 | `wallet_getCallsStatus` | `100` while pending, `200` confirmed, `500` reverted, from the transaction's receipt; answered without a window |
 | `wallet_showCallsStatus` | Shows the batch in the open wallet |
 | `wallet_getSupportedExecutionPermissions` | `native-token-periodic` with the `expiry` rule |
-| `wallet_requestExecutionPermissions` | Grants one of the user's agents (`to` is the agent's wallet address) a spend limit per hour (`periodDuration` 3600) or per day (86400), with an optional expiry, by updating the agent's Terms with the user's passkey approval. The Terms are recorded in consensus and every validator checks each of the agent's actions against them. The agent acts through its serving nodes, not through a delegation contract, so `delegationManager` is the zero address and `context` names the agent. |
+| `wallet_requestExecutionPermissions` | Grants one of the user's agents (`to` is the agent's wallet address) a spend limit per hour (`periodDuration` 3600) or per day (86400), with an optional expiry, by updating the agent's Terms with the user's account-key approval. The Terms are recorded in consensus and every validator checks each of the agent's actions against them. The agent acts through its serving nodes, not through a delegation contract, so `delegationManager` is the zero address and `context` names the agent. |
 | `wallet_revokeExecutionPermission` | Sets that agent's spend limits to zero |
 | `wallet_getGrantedExecutionPermissions` | The spend limits the user's agents hold |
 
@@ -94,9 +94,9 @@ The content script auto-injects `inpage.js` into the page's main world at `docum
 
 ## Keys and authority
 
-The extension holds no key and no credential of any kind: no browser-generated key, no token, no secret in storage. The user's authority comes only from their passkey, and the passkey signs only in the open wallet (`https://wallet.tenzro.com`, or `walletUrl` in `installTenzroProvider`):
+The extension holds no key and no credential of any kind: no browser-generated key, no token, no secret in storage. The user's authority comes only from their ML-DSA-65 account key, which signs only in the open wallet; the passkey only unlocks it there (`https://wallet.tenzro.com`, or `walletUrl` in `installTenzroProvider`):
 
-- Reads and already-signed transactions (`tenzro_sendRawTransaction`, `eth_sendRawTransaction`) go to the network with no credential. Every operator serves them: reads are open, and a transaction carries its own passkey signature.
+- Reads and already-signed transactions (`tenzro_sendRawTransaction`, `eth_sendRawTransaction`) go to the network with no credential. Every operator serves them: reads are open, and a transaction carries its own ML-DSA-65 account signature.
 - Methods that need the user's approval (`tenzro_connect`, `tenzro_sendTransaction`, `tenzro_signSettlementPlan`, `tenzro_approveAgentTerms`, `tenzro_approveAgentAction`, `wallet_sendCalls`, `wallet_requestExecutionPermissions`, `wallet_revokeExecutionPermission`, and `eth_requestAccounts`, which connects) open the open wallet's window from the page. The wallet sees the page's real origin, shows the request, and the user's passkey signs it there.
 - Raw signing methods (`eth_sign`, `personal_sign`, `eth_signTypedData*`, `eth_sendTransaction`, `solana_sign*`) are refused: they would need a key this extension does not hold.
 

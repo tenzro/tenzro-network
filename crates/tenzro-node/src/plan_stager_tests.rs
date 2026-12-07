@@ -5,14 +5,12 @@ use tenzro_storage::KvStore;
 use tenzro_token::validator_registry::{ValidatorRegistry, ValidatorRegistryStatus};
 use tenzro_types::Address;
 
-/// A validator key pair from the test signer, in the registry's encoding.
+/// A validator key from the test signer, in the registry's encoding.
 fn validator_key(seed: u8) -> tenzro_consensus::ValidatorPublicKey {
-    use tenzro_crypto::composite::HybridSigner;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
-    let public = TestHybridSigner::hybrid(seed).public_key().clone();
-    let mut sec1 = vec![0x04];
-    sec1.extend_from_slice(&public.p256);
-    tenzro_consensus::ValidatorPublicKey::new(public.pq.expect("hybrid"), sec1).unwrap()
+    use tenzro_crypto::account_signature::AccountSigner;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
+    let public = TestAccountSigner::new(seed).public_key().clone();
+    tenzro_consensus::ValidatorPublicKey::new(public.ml_dsa).unwrap()
 }
 
 /// The registry's RPC provider minimum is the governed `stake.rpc_tnzo`,
@@ -88,7 +86,6 @@ fn a_staging_that_is_undone_is_not_applied_twice_on_the_retry() {
         .register_candidate(
             candidate,
             cand_key.ml_dsa.clone(),
-            cand_key.p256.clone(),
             [2; 32],
             candidate,
             1_000_000 * ONE_TNZO,

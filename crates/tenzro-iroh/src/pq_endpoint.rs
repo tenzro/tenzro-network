@@ -1,4 +1,4 @@
-//! The ML-DSA leg of a peer's endpoint authentication, beside iroh's Ed25519.
+//! The ML-DSA authentication of a peer's endpoint, over iroh's Ed25519.
 //!
 //! iroh authenticates an endpoint by its Ed25519 key in the TLS handshake.
 //! The key exchange is already hybrid (X25519MLKEM768), the authentication is
@@ -7,23 +7,21 @@
 //! ML-DSA, and makes it mandatory:
 //!
 //! - The machine's hardware ML-DSA key signs a [`PqBinding`]: that key, bound
-//!   to the endpoint record it travels in. The record's P-256 message and
-//!   signature are unchanged, so a node that does not know the binding still
-//!   verifies the record.
-//! - On a connection, each side signs the connection's TLS exporter with both
-//!   hardware keys of its machine, the P-256 key and the ML-DSA key the
-//!   record binds ([`ChannelKeys`]), and the other side verifies both against
-//!   the record ([`authenticate_dialer`], [`authenticate_acceptor`]). The
+//!   to the endpoint record it travels in, which the machine's ML-DSA-65 key
+//!   signed.
+//! - On a connection, each side signs the connection's TLS exporter with the
+//!   ML-DSA key its record binds ([`ChannelKeys`]), and the other side
+//!   verifies it against the record ([`authenticate_dialer`], [`authenticate_acceptor`]). The
 //!   exporter differs on every connection, so a party sitting between two
 //!   peers on a forged Ed25519 handshake cannot pass on the proofs it gets.
 //! - Neither side serves or dials a peer without it. A peer whose record
-//!   carries no verified ML-DSA binding, or that has no hardware keys to
+//!   carries no verified ML-DSA binding, or that has no hardware key to
 //!   prove with, is refused: there is no classical-only authentication. The
 //!   RPC protocols run this on their versioned ALPNs ([`PqChannel`]).
 //! - [`PqPins`] remembers the hardware ML-DSA key each identity bound its
 //!   records with, or the one it registered on chain. A later record from
 //!   that identity without the binding, or bound by another key, is refused,
-//!   so the binding cannot be stripped by forging the P-256 signature alone.
+//!   so an identity's binding cannot be dropped or replaced.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -32,7 +30,6 @@ use iroh::EndpointId;
 use iroh::endpoint::Connection;
 use serde::{Deserialize, Serialize};
 use tenzro_crypto::pq::ml_dsa_verify_scheme;
-use tenzro_device_key::signer::{HardwareSigner, verify_p256};
 use tenzro_types::signature_scheme::SignatureScheme;
 
 use crate::discovery::DiscoveryStore;
@@ -51,12 +48,10 @@ pub trait MachinePqKey: Send + Sync {
     fn sign_channel(&self, message: &[u8]) -> IrohResult<Vec<u8>>;
 }
 
-/// The two hardware keys a node proves a connection with: the machine's
-/// P-256 key and the ML-DSA key its records bind.
+/// The key a node proves a connection with: the ML-DSA key its records
+/// bind.
 #[derive(Clone)]
 pub struct ChannelKeys {
-    /// The machine's hardware P-256 key.
-    pub p256: Arc<dyn HardwareSigner>,
     /// The machine's hardware ML-DSA key.
     pub ml_dsa: Arc<dyn MachinePqKey>,
 }
@@ -70,9 +65,9 @@ pub const PQ_BINDING_CONTEXT: &[u8] = b"tenzro/iroh/pq-endpoint-binding";
 /// FIPS 204 context of the ML-DSA channel proof.
 pub const PQ_CHANNEL_CONTEXT: &[u8] = b"tenzro/iroh/pq-channel-proof";
 
-/// Domain of the message both hardware keys of the machine sign on a
+/// Domain of the message the machine's bound ML-DSA key signs on a
 /// connection: this and the connection's TLS exporter.
-pub const CHANNEL_PROOF_DOMAIN: &[u8] = b"tenzro/iroh/channel-proof/v2";
+pub const CHANNEL_PROOF_DOMAIN: &[u8] = b"tenzro/iroh/channel-proof/v3";
 
 /// TLS exporter label the channel proofs sign.
 pub const CHANNEL_EXPORTER_LABEL: &[u8] = b"EXPORTER-tenzro-pq-channel-v2";
@@ -102,7 +97,7 @@ pub struct PqBinding {
     pub signature: Vec<u8>,
 }
 
-/// What the machine's ML-DSA key signs: the domain, the record's P-256
+/// What the machine's ML-DSA key signs: the domain, the record's
 /// signed message (its endpoint key, relays, sequence and lifetime) and the
 /// two ML-DSA keys.
 pub fn binding_message(record: &EndpointRecord, machine_pq_key: &[u8]) -> Vec<u8> {
@@ -116,8 +111,8 @@ pub fn binding_message(record: &EndpointRecord, machine_pq_key: &[u8]) -> Vec<u8
 
 impl EndpointRecord {
     /// Binds `endpoint_pq` to this record with the machine's hardware ML-DSA
-    /// key. Call it after [`EndpointRecord::sign`]; the P-256 signature is
-    /// left as it is.
+    /// key. Call it after [`EndpointRecord::sign`]; the record's signature
+    /// is left as it is.
     /// Binds this record with the machine's hardware ML-DSA key: its signature
     /// over the record, which names the endpoint key and the time the record
     /// ends.
@@ -303,39 +298,33 @@ fn exporter(conn: &Connection, context: &[u8]) -> IrohResult<[u8; 32]> {
     Ok(out)
 }
 
-/// The message both hardware keys of the machine sign on a connection.
+/// The message the machine's bound ML-DSA key signs on a connection.
 pub fn channel_message(exporter: &[u8; 32]) -> Vec<u8> {
     let mut m = CHANNEL_PROOF_DOMAIN.to_vec();
     m.extend_from_slice(exporter);
     m
 }
 
-/// Checks `proof` against the keys `peer`'s record names, both of which must
-/// have signed `exporter`: the P-256 machine key, and the ML-DSA machine key
-/// the record's binding names. The proof is the P-256 signature's length as
-/// two big-endian bytes, the P-256 signature, then the ML-DSA signature.
+/// Checks `proof` against the ML-DSA key `peer`'s record binds, which must
+/// have signed `exporter`. The proof is that key's bare ML-DSA signature.
 pub fn verify_channel_proof(
     peer: &EndpointRecord,
     exporter: &[u8; 32],
     proof: &[u8],
 ) -> IrohResult<()> {
     let refused = || IrohError::Backend("the peer's channel proof does not verify".into());
-    let p256_key = bound_key(peer)?;
+    check_bound(peer)?;
     let binding = peer.pq.as_ref().ok_or_else(refused)?;
-    let (len, rest) = proof.split_first_chunk::<2>().ok_or_else(refused)?;
-    let len = u16::from_be_bytes(*len) as usize;
-    if rest.len() < len {
-        return Err(refused());
-    }
-    let (p256_sig, ml_dsa_sig) = rest.split_at(len);
-    let message = channel_message(exporter);
-    if !verify_p256(p256_key, &message, p256_sig) {
-        return Err(refused());
-    }
     let (scheme, key) =
         SignatureScheme::split_public_key(&binding.machine_pq_key).ok_or_else(refused)?;
-    ml_dsa_verify_scheme(scheme, key, PQ_CHANNEL_CONTEXT, &message, ml_dsa_sig)
-        .map_err(|_| refused())
+    ml_dsa_verify_scheme(
+        scheme,
+        key,
+        PQ_CHANNEL_CONTEXT,
+        &channel_message(exporter),
+        proof,
+    )
+    .map_err(|_| refused())
 }
 
 /// Milliseconds since the Unix epoch.
@@ -346,12 +335,11 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// The machine P-256 key the peer's record names, once the record's
-/// hardware ML-DSA binding verifies and has not lapsed. The binding is the
-/// two-leg statement "this identity authorises this transport key until the
-/// record ends": the record's P-256 signature and the ML-DSA binding both
-/// cover the endpoint key and the record's `not_after_ms`.
-fn bound_key(peer: &EndpointRecord) -> IrohResult<&[u8]> {
+/// Passes once the peer record's hardware ML-DSA binding verifies and has
+/// not lapsed. The binding is the statement "this identity authorises this
+/// transport key until the record ends": the record's signature and the
+/// binding both cover the endpoint key and the record's `not_after_ms`.
+fn check_bound(peer: &EndpointRecord) -> IrohResult<()> {
     peer.check_pq_binding()
         .map_err(|e| IrohError::Backend(format!("peer record: {e}")))?;
     if peer.pq.is_none() {
@@ -364,24 +352,15 @@ fn bound_key(peer: &EndpointRecord) -> IrohResult<&[u8]> {
             "the peer's endpoint binding has lapsed".into(),
         ));
     }
-    Ok(peer.machine_key.as_slice())
+    Ok(())
 }
 
 fn prove(own: &ChannelKeys, exporter: &[u8; 32]) -> IrohResult<Vec<u8>> {
-    let message = channel_message(exporter);
-    let p256 = own
-        .p256
-        .sign(&message)
-        .map_err(|e| IrohError::Backend(format!("hardware channel proof: {e}")))?;
-    let ml_dsa = own.ml_dsa.sign_channel(&message)?;
-    let mut proof = (p256.len() as u16).to_be_bytes().to_vec();
-    proof.extend_from_slice(&p256);
-    proof.extend_from_slice(&ml_dsa);
-    Ok(proof)
+    own.ml_dsa.sign_channel(&channel_message(exporter))
 }
 
 /// The dialing side of the channel authentication on `conn`: opens one
-/// stream, sends its proof of both hardware keys over the connection's
+/// stream, sends its bound key's proof over the connection's
 /// exporter, and checks the acceptor's against the keys `peer`'s record
 /// names, which must carry a verified ML-DSA binding. `peer` must be the
 /// record verified for the endpoint key `conn` authenticated.
@@ -390,7 +369,7 @@ pub async fn authenticate_dialer(
     own: &ChannelKeys,
     peer: &EndpointRecord,
 ) -> IrohResult<()> {
-    bound_key(peer)?;
+    check_bound(peer)?;
     let (mut send, mut recv) = crate::bounded::open_bi(conn, crate::bounded::BACKSTOP)
         .await
         .map_err(|e| IrohError::Backend(format!("open_bi: {e}")))?;
@@ -407,7 +386,7 @@ pub async fn authenticate_dialer(
 /// own. `peer` is the record this node holds for the endpoint key `conn`
 /// authenticated. A dialer this node holds no record for, or whose record
 /// carries no verified ML-DSA binding, is refused before any stream is
-/// accepted: authentication by Ed25519 and P-256 alone is not accepted.
+/// accepted: authentication by Ed25519 alone is not accepted.
 pub async fn authenticate_acceptor(
     conn: &Connection,
     own: &ChannelKeys,
@@ -418,7 +397,7 @@ pub async fn authenticate_acceptor(
             "no record of the dialer: classical-only authentication is refused".into(),
         )
     })?;
-    bound_key(peer)?;
+    check_bound(peer)?;
     let (mut send, mut recv) = conn
         .accept_bi()
         .await
@@ -432,7 +411,7 @@ pub async fn authenticate_acceptor(
 }
 
 /// What the RPC protocols need: the records this node holds, to find the
-/// machine keys a peer names, and this node's hardware keys for the proofs.
+/// machine keys a peer names, and this node's hardware key for the proofs.
 /// No private key is held here: the keys are the machine's TPM or Secure
 /// Enclave keys.
 #[derive(Clone)]
@@ -566,7 +545,7 @@ pub(crate) mod tests {
 
     impl MachinePqKey for TestMachinePq {
         fn public_key(&self) -> IrohResult<Vec<u8>> {
-            Ok(SignatureScheme::MlDsa65P256.tag(self.0.verifying_key_bytes()))
+            Ok(SignatureScheme::MlDsa65.tag(self.0.verifying_key_bytes()))
         }
         fn sign_binding(&self, message: &[u8]) -> IrohResult<Vec<u8>> {
             Ok(self.0.sign(PQ_BINDING_CONTEXT, message))
@@ -705,8 +684,8 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Forging the P-256 signature alone gives a record with no binding, or
-    /// one bound by another ML-DSA key: both are refused once the identity's
+    /// A record with no binding, or one bound by another ML-DSA key, is
+    /// refused once the identity's
     /// key is pinned, by the pins and by a record book.
     #[test]
     fn a_binding_cannot_be_stripped_or_replaced_once_pinned() {
@@ -777,11 +756,8 @@ pub(crate) mod tests {
         }
     }
 
-    fn channel_keys(machine: &Arc<TestMachineKey>, pq: &Arc<TestMachinePq>) -> ChannelKeys {
-        ChannelKeys {
-            p256: machine.clone(),
-            ml_dsa: pq.clone(),
-        }
+    fn channel_keys(_machine: &Arc<TestMachineKey>, pq: &Arc<TestMachinePq>) -> ChannelKeys {
+        ChannelKeys { ml_dsa: pq.clone() }
     }
 
     struct Pair {
@@ -848,20 +824,19 @@ pub(crate) mod tests {
         conn.close(0u32.into(), b"done");
     }
 
-    /// A dialer that holds the P-256 key but not the ML-DSA key the record
-    /// binds is refused, and a proof made on one connection does not verify
+    /// A dialer that does not hold the ML-DSA key the record binds is
+    /// refused, and a proof made on one connection does not verify
     /// on another.
     #[tokio::test]
     async fn a_proof_by_another_key_or_from_another_connection_is_refused() {
         let mut p = pair().await;
         let conn = p.client.connect(p.server.addr(), ALPN).await.unwrap();
-        // The client's real P-256 key with an ML-DSA key the record does not bind.
-        let stolen_p256 = ChannelKeys {
-            p256: p.client_keys.p256.clone(),
+        // An ML-DSA key the client's record does not bind.
+        let unbound = ChannelKeys {
             ml_dsa: Arc::new(TestMachinePq::generate()),
         };
         assert!(
-            authenticate_dialer(&conn, &stolen_p256, &p.server_record)
+            authenticate_dialer(&conn, &unbound, &p.server_record)
                 .await
                 .is_err()
         );
@@ -880,16 +855,17 @@ pub(crate) mod tests {
             verify_channel_proof(&p.client_record, &exporter(&a, ACCEPTOR).unwrap(), &on_a)
                 .is_err()
         );
-        // A proof with only its P-256 leg, or with the ML-DSA leg cut, fails.
-        let p256_len = u16::from_be_bytes([on_a[0], on_a[1]]) as usize;
-        assert!(
-            verify_channel_proof(
-                &p.client_record,
-                &exporter(&a, DIALER).unwrap(),
-                &on_a[..2 + p256_len]
-            )
-            .is_err()
-        );
+        // An empty proof, a cut one, and an ECDSA-sized one fail.
+        for cut in [0, 64, on_a.len() - 1] {
+            assert!(
+                verify_channel_proof(
+                    &p.client_record,
+                    &exporter(&a, DIALER).unwrap(),
+                    &on_a[..cut]
+                )
+                .is_err()
+            );
+        }
         let mut flipped = on_a.clone();
         let last = flipped.len() - 1;
         flipped[last] ^= 1;
@@ -901,7 +877,7 @@ pub(crate) mod tests {
         b.close(0u32.into(), b"done");
     }
 
-    /// A peer that authenticates with Ed25519 and P-256 alone is refused: a
+    /// A peer that authenticates with Ed25519 alone is refused: a
     /// dialer the acceptor holds no record for, a dialer whose record carries
     /// no ML-DSA binding, and an acceptor whose record carries none.
     #[tokio::test]

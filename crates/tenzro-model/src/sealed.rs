@@ -43,7 +43,7 @@ use tenzro_crypto::hybrid_seal::HybridPublicKey;
 #[cfg(test)]
 use tenzro_crypto::hybrid_seal::HybridSecretKey;
 use tenzro_crypto::{
-    CompositePublicKey, CompositeSignature, PqPolicy, SignatureContext, verify_composite,
+    AccountPublicKey, AccountSignature, SlhDsaPolicy, SignatureContext, verify_account_signature,
 };
 use tenzro_storage::kv::{CF_MODELS, KvStore};
 use tenzro_types::primitives::Hash;
@@ -168,16 +168,16 @@ pub struct SealedModelManifest {
     /// (context `SealedModelManifest`). `None` until
     /// [`SealedModelManifest::attach_signature`].
     #[serde(default)]
-    pub signature: Option<CompositeSignature>,
+    pub signature: Option<AccountSignature>,
     /// The hardware key that produced `signature`.
     #[serde(default)]
-    pub signer: Option<CompositePublicKey>,
+    pub signer: Option<AccountPublicKey>,
 }
 
 impl SealedModelManifest {
     /// Attaches the owner's hardware composite signature over
     /// `manifest_hash` and the key that made it.
-    pub fn attach_signature(&mut self, signature: CompositeSignature, signer: CompositePublicKey) {
+    pub fn attach_signature(&mut self, signature: AccountSignature, signer: AccountPublicKey) {
         self.signature = Some(signature);
         self.signer = Some(signer);
     }
@@ -198,12 +198,12 @@ impl SealedModelManifest {
                 self.model_id
             )));
         };
-        verify_composite(
+        verify_account_signature(
             key,
             SignatureContext::SealedModelManifest,
             self.manifest_hash.as_bytes(),
             sig,
-            PqPolicy::WhenPresent,
+            SlhDsaPolicy::WhenPresent,
         )
         .map(|_| ())
         .map_err(|e| {
@@ -686,8 +686,8 @@ mod tests {
     /// Sign `manifest` the way the owner node does: with its hardware
     /// composite key.
     fn sign_manifest(manifest: &mut SealedModelManifest) {
-        use tenzro_crypto::HybridSigner as _;
-        let signer = tenzro_crypto::testing::TestHybridSigner::hybrid(3);
+        use tenzro_crypto::AccountSigner as _;
+        let signer = tenzro_crypto::testing::TestAccountSigner::new(3);
         let sig = signer
             .sign(
                 SignatureContext::SealedModelManifest,

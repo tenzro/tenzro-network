@@ -174,12 +174,12 @@ pub(crate) async fn verify_did_web_envelope(
         Ok(j) => j,
         Err(e) => return fail(&envelope.did, format!("did.json parse failed: {e}")),
     };
-    let key = match tenzro_identity::envelope::p256_from_did_document(&doc) {
+    let key = match tenzro_identity::envelope::ml_dsa_from_did_document(&doc) {
         Some(k) => k,
         None => {
             return fail(
                 &envelope.did,
-                "no P-256 verification method in did.json".to_string(),
+                "no ML-DSA-65 verification method in did.json".to_string(),
             );
         }
     };
@@ -472,6 +472,7 @@ pub async fn verify_tee_attestation(
             let details = serde_json::json!({
                 "vendor": format!("{:?}", verified.vendor),
                 "tcb_status": verified.tcb_status,
+                "hardware_custody": verified.custody.as_str(),
                 "measurement": hex::encode(&verified.measurement),
                 "measurement_matches": measurement_ok,
                 "status": "tee_cryptographic_verification",
@@ -530,9 +531,9 @@ pub async fn verify_transaction(
         Err(resp) => return resp,
     };
     let enrolled = match request
-        .ml_dsa_public_key
+        .slh_dsa_public_key
         .as_deref()
-        .map(|k| decode("ml_dsa_public_key", k))
+        .map(|k| decode("slh_dsa_public_key", k))
     {
         Some(Ok(b)) => Some(b),
         Some(Err(resp)) => return resp,
@@ -540,45 +541,41 @@ pub async fn verify_transaction(
     };
 
     // Each leg is checked on its own so the response can say which one
-    // failed. The ML-DSA-65 leg is required when the account enrolled a key.
-    use tenzro_crypto::composite::{
-        PqPolicy, SignatureContext, verify_classical_component, verify_pq_component,
+    // failed. The SLH-DSA leg is checked when the signature carries one, by
+    // the key the account enrolled.
+    use tenzro_crypto::account_signature::{
+        SignatureContext, SlhDsaPolicy, verify_ml_dsa_component, verify_slh_dsa_component,
     };
-    let (classical_valid, classical_status) = match verify_classical_component(
+    let (ml_dsa_valid, ml_dsa_status) = match verify_ml_dsa_component(
         &sender_bytes,
         SignatureContext::Transaction,
         &tx_hash_bytes,
-        &request.signature.classical,
+        &request.signature.ml_dsa,
     ) {
-        Ok(()) => (true, "p256_signature_valid"),
-        Err(_) => (false, "p256_signature_invalid"),
+        Ok(()) => (true, "ml_dsa_65_signature_valid"),
+        Err(_) => (false, "ml_dsa_65_signature_invalid"),
     };
-    let policy = if enrolled.is_some() {
-        PqPolicy::Required
-    } else {
-        PqPolicy::WhenPresent
-    };
-    let (pq_valid, pq_status) = match verify_pq_component(
+    let (slh_dsa_valid, slh_dsa_status) = match verify_slh_dsa_component(
         enrolled.as_deref(),
         SignatureContext::Transaction,
         &tx_hash_bytes,
-        request.signature.pq.as_deref(),
-        policy,
+        request.signature.slh_dsa.as_deref(),
+        SlhDsaPolicy::WhenPresent,
     ) {
-        Ok(legs) if legs.pq => (true, "ml_dsa_65_signature_valid"),
-        Ok(_) => (true, "ml_dsa_65_not_enrolled"),
-        Err(_) => (false, "ml_dsa_65_signature_invalid"),
+        Ok(legs) if legs.slh_dsa => (true, "slh_dsa_signature_valid"),
+        Ok(_) => (true, "slh_dsa_leg_absent"),
+        Err(_) => (false, "slh_dsa_signature_invalid"),
     };
-    let valid = classical_valid && pq_valid;
+    let valid = ml_dsa_valid && slh_dsa_valid;
 
     let details = serde_json::json!({
         "tx_hash": request.tx_hash,
         "sender": request.sender,
         "sender_key_size": sender_bytes.len(),
-        "has_pq_leg": request.signature.pq.is_some(),
+        "has_slh_dsa_leg": request.signature.slh_dsa.is_some(),
         "has_data": request.data.is_some(),
-        "classical_status": classical_status,
-        "pq_status": pq_status,
+        "ml_dsa_status": ml_dsa_status,
+        "slh_dsa_status": slh_dsa_status,
         "status": if valid { "signature_valid" } else { "signature_invalid" },
     });
 
@@ -876,7 +873,7 @@ pub async fn node_did_document(State(state): State<Arc<WebState>>) -> axum::resp
     };
 
     let addressing = node.self_addressing().await;
-    match crate::node_did_document::publish(&addressing) {
+    match crate::node_did_document::publish(&addressing, node.identity_signer().map(|s| s.as_ref())) {
         Some(doc) => (
             axum::http::StatusCode::OK,
             // The registered media type for a DID Document, so a generic

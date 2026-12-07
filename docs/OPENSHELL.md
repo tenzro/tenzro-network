@@ -5,7 +5,7 @@ behind a gateway: the gateway creates the sandbox, a supervisor outside the
 sandbox enforces its policy, and every outbound request passes through the
 supervisor's network proxy. The Tenzro extensions for OpenShell
 (`crates/tenzro-openshell`) plug into those extension points so that an agent in
-a sandbox acts under Terms its controller approved with a passkey, calls models
+a sandbox acts under Terms its controller approved with its ML-DSA-65 key (unlocked by a passkey), calls models
 through Tenzro, pays outside services, and leaves a signed record of every
 action that anyone can check without trusting the gateway.
 
@@ -27,7 +27,7 @@ the TypeScript (`tenzro-sdk`), Python (`tenzro.agents.openshell`) and Rust
 
 Nothing in the sandbox holds a key. The supervisor's session key and the
 agent's signing keys live in the TPM or Secure Enclave of the machines that
-hold them; the controller's approval is a passkey assertion.
+hold them; the controller's approval is an ML-DSA-65 signature.
 
 ## Setup
 
@@ -276,11 +276,10 @@ the settled payment itself, look `linked_tx` up with the settlement client.
 ## Attestation
 
 Every record is signed by a session key that the serving node's hardware
-identity (its TPM or Secure Enclave key, and its ML-DSA-65 key when it has
-one) certified for a bounded time. The signature carries that certificate, so
-a verifier needs only the hardware identity's public key, never a key a record
-names for itself. Once hybrid records are in force on the chain, a record must
-be signed by a hybrid (Ed25519 with ML-DSA-65) session key. The agent audit
+identity (its ML-DSA-65 key, held by or sealed to its TPM or Secure Enclave)
+certified for a bounded time. The signature carries that certificate, so
+a verifier needs only the identity's public key, never a key a record
+names for itself. The session key is an ML-DSA-65 key. The agent audit
 commit the node writes once per epoch carries an attestation over the epoch
 root (`AgentClient.verifyAuditAttestation`).
 
@@ -289,7 +288,7 @@ root (`AgentClient.verifyAuditAttestation`).
 The extensions append every entry, as it is signed, to `<session id hex>.jsonl`
 in their record directory (one signed entry per line), and write
 `identity.json` there: the hardware identity the session keys sign for
-(`p256`, and `pq` when it holds an ML-DSA-65 key) and `hybrid_records_from_ms`.
+(its `ml_dsa` public key, and `slh_dsa` when it has one).
 Nothing in that directory is secret.
 
 ```ts
@@ -297,8 +296,7 @@ import { parseOpenShellEntries, verifyOpenShellSession, openShellPayments, openS
 
 const entries = parseOpenShellEntries(jsonl);
 const session = await verifyOpenShellSession(entries, {
-  identity: { p256: id.p256, pq: id.pq },                 // from identity.json
-  hybridRecordsFromMs: id.hybrid_records_from_ms,
+  identity: id,                                           // from identity.json (option shape unverified)
   sessionId: await openShellSessionId("my-gateway", "my-sandbox"),
 });
 console.log(session.count, session.root);
@@ -309,8 +307,7 @@ console.log(openShellPayments(session));
 identity. It checks that:
 
 - every entry is signed by a session key the identity certified, within the
-  certificate's validity, and by a hybrid session key once hybrid records are
-  in force;
+  certificate's validity;
 - entries are numbered from 0 with no gap, all of one session and one agent;
 - each entry names the leaf hash of the one before it, so none can be dropped,
   reordered or replaced.

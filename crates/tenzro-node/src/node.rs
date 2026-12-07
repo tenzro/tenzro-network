@@ -165,9 +165,9 @@ impl NodeValidatorRegistry {
         }
     }
 
-    /// Seeds a validator identity Ed25519 public key (from genesis config).
-    pub fn add_identity(&self, ed25519_pubkey: Vec<u8>) {
-        self.genesis_identities.insert(ed25519_pubkey, ());
+    /// Seeds a validator's ML-DSA-65 consensus key (from genesis config).
+    pub fn add_identity(&self, ml_dsa_key: Vec<u8>) {
+        self.genesis_identities.insert(ml_dsa_key, ());
     }
 
     /// Installs the live epoch manager so identity checks track the current
@@ -176,20 +176,20 @@ impl NodeValidatorRegistry {
         *self.epoch_manager.write() = Some(epoch_manager);
     }
 
-    /// Checks whether an Ed25519 public key is the registered node key of an
-    /// active validator. Consults the live epoch
+    /// Checks whether an ML-DSA-65 key is the consensus key of an active
+    /// validator. Consults the live epoch
     /// validator set when consensus is running (so stake-based joins and
     /// rotations are tracked), falling back to the genesis validator
     /// identities otherwise.
-    pub fn is_validator_identity(&self, ed25519_pubkey: &[u8]) -> bool {
+    pub fn is_validator_identity(&self, ml_dsa_key: &[u8]) -> bool {
         if let Some(epoch_manager) = self.epoch_manager.read().as_ref() {
             let epoch = epoch_manager.current_epoch();
             return epoch
                 .validator_set
                 .iter()
-                .any(|v| v.is_active() && v.node_key.as_slice() == ed25519_pubkey);
+                .any(|v| v.is_active() && v.public_key.ml_dsa.as_slice() == ml_dsa_key);
         }
-        self.genesis_identities.contains_key(ed25519_pubkey)
+        self.genesis_identities.contains_key(ml_dsa_key)
     }
 }
 
@@ -835,7 +835,7 @@ pub(crate) struct MachineOperator {
 }
 
 fn machine_operator_of(
-    identity_signer: Option<&Arc<dyn tenzro_crypto::composite::HybridSigner>>,
+    identity_signer: Option<&Arc<dyn tenzro_crypto::account_signature::AccountSigner>>,
 ) -> Option<MachineOperator> {
     identity_signer.map(|s| MachineOperator {
         did: crate::identity_bootstrap::machine_did(),
@@ -1429,7 +1429,7 @@ pub struct TenzroNode {
     /// the hardware ML-DSA-65 key where the chip has one): the node account,
     /// which signs the node's revocations, media receipts and attestations.
     /// `None` on a machine without one.
-    identity_signer: Option<Arc<dyn tenzro_crypto::composite::HybridSigner>>,
+    identity_signer: Option<Arc<dyn tenzro_crypto::account_signature::AccountSigner>>,
     /// Open hash-locked delivery offers made at this node's HTTP-402 gates.
     sealed_offers: Arc<crate::sealed_delivery::SealedOffers>,
 
@@ -1546,16 +1546,20 @@ pub struct TenzroNode {
     /// plan into the consensus `EpochManager`'s pending queues.
     /// Persists to CF_TOKENS via `ValidatorRegistry::with_storage`.
     validator_registry: Option<Arc<tenzro_token::validator_registry::ValidatorRegistry>>,
-    /// WebAuthnValidator — verifies passkey assertions against the passkeys
-    /// each account's keystore links in consensus state.
-    webauthn_validator: Option<Arc<tenzro_vm::WebAuthnValidator>>,
+    /// Verifies the ML-DSA-65 signatures of the keys each account's keystore
+    /// links in consensus state.
+    keystore_validator: Option<Arc<tenzro_vm::KeystoreValidator>>,
+    /// The relying party a passkey assertion is checked for when it is used
+    /// as a login factor of a session on this node. An assertion authorises
+    /// no transaction.
+    login_relying_party: Option<tenzro_crypto::webauthn::WebAuthnRelyingParty>,
     /// Pending browser-mediated passkey auth sessions (CLI → browser →
     /// node), indexed by session_id. The CLI creates a session over RPC,
     /// the node-served `/auth/passkey` page completes the WebAuthn ceremony
     /// and posts the outcome back, the CLI polls until terminal. Persists to
     /// `CF_VALIDATOR_MODULES / erc7579/auth_session/` so sessions survive
     /// node restart.
-    passkey_sessions: Option<Arc<crate::passkey_rpc::PasskeySessionStore>>,
+    passkey_sessions: Option<Arc<crate::custody_rpc::PasskeySessionStore>>,
     /// Adaptive burn governance dial. Holds the
     /// current `BurnRateConfig`, the `SupplyTargets` thresholds, and the
     /// most recent `SupplyMetricsSnapshot`. Validators put the drafts the
@@ -2037,7 +2041,7 @@ pub struct TenzroNode {
     ///
     /// Always present: a node that served passkey enrollment must be able to
     /// gate the mutations that change who can spend from those accounts.
-    pub custody_challenges: Arc<crate::passkey_rpc::CustodyChallengeStore>,
+    pub custody_challenges: Arc<crate::custody_rpc::CustodyChallengeStore>,
     /// The node's visibility: the default for every resource it offers that
     /// carries no override of its own. Shared with the event loop, which reads
     /// it on every heartbeat.
@@ -2151,14 +2155,23 @@ pub fn identity_register_payload(
         key_type,
         wallet_id: identity.wallet_id.clone(),
         wallet_address: identity.wallet_address,
-        pq_verifying_key: identity.pq_verifying_key.clone(),
+        slh_dsa_verifying_key: identity.slh_dsa_key.clone(),
         metadata,
         proof,
     }
 }
 
 /// Label of the derived key behind this machine's network endpoint.
-const ENDPOINT_KEY_LABEL: &str = "tenzro/transport/endpoint";
+pub(crate) const ENDPOINT_KEY_LABEL: &str = "tenzro/transport/endpoint";
+
+/// The machine's derivation root, for the Ed25519 key of this node's iroh
+/// endpoint ([`ENDPOINT_KEY_LABEL`]). That key is the network library's key
+/// format: it names the peer and signs that a registration names this peer;
+/// it is never Tenzro authority.
+fn transport_key_root() -> Result<tenzro_device_key::derive::DerivationRoot> {
+    tenzro_device_key::derive::DerivationRoot::open_or_create()
+        .map_err(|e| NodeError::Config(format!("the node's transport key: {e}")))
+}
 
 impl TenzroNode {
     /// Create a new Tenzro Network node
@@ -2291,7 +2304,8 @@ impl TenzroNode {
             sla_direct_tx: None,
             sla_tally: Arc::new(crate::sla_attest::SlaTally::default()),
             validator_registry: None,
-            webauthn_validator: None,
+            keystore_validator: None,
+            login_relying_party: None,
             passkey_sessions: None,
             burn_rate_manager: None,
             policy_applier: None,
@@ -2444,7 +2458,7 @@ impl TenzroNode {
             roles_awaiting_bond: parking_lot::Mutex::new(Vec::new()),
             roles_unsupported: Vec::new(),
             storage_runtime: None,
-            custody_challenges: Arc::new(crate::passkey_rpc::CustodyChallengeStore::new(chain_id)),
+            custody_challenges: Arc::new(crate::custody_rpc::CustodyChallengeStore::new(chain_id)),
             node_visibility: Arc::new(RwLock::new(initial_visibility)),
             economic_policy: Arc::new(tenzro_token::EconomicPolicyManager::new()),
             cluster_identity: Arc::new(crate::cluster_identity::ClusterIdentity::new(chain_id)),
@@ -2757,11 +2771,11 @@ impl TenzroNode {
         // node account, which signs the transactions the node submits as
         // itself. A machine without one runs without it, and every path that
         // needs it refuses.
-        match tenzro_device_key::HardwareHybridSigner::open_or_create(
+        match tenzro_device_key::HardwareAccountSigner::open_or_create(
             crate::machine_admission::MACHINE_WALLET_KEY_LABEL,
         ) {
             Ok(signer) => {
-                let signer: Arc<dyn tenzro_crypto::composite::HybridSigner> = Arc::new(signer);
+                let signer: Arc<dyn tenzro_crypto::account_signature::AccountSigner> = Arc::new(signer);
                 self.identity_signer = Some(signer);
             }
             Err(e) => warn!(
@@ -2776,23 +2790,11 @@ impl TenzroNode {
         // announcements). On a TPM-less machine its roots are signed at the
         // provider set. A node with neither a key nor a provider set does not
         // start.
-        let pq_required_from_ms = match self.chain_state() {
-            Some(state) => tenzro_vm::native::network_param(
-                &state,
-                tenzro_vm::governance::PQ_LEG_REQUIRED_FROM_PARAM,
-            ),
-            None => tenzro_vm::governance::genesis_param(
-                tenzro_vm::governance::PQ_LEG_REQUIRED_FROM_PARAM,
-            ),
-        };
         self.batch_service = Some(
             tokio::task::spawn_blocking(move || {
                 crate::batch_signing::open_batch_service(
                     SESSION_KEY_LABEL,
-                    crate::batch_signing::BatchSigningParams {
-                        pq_required_from_ms,
-                        ..crate::batch_signing::BatchSigningParams::default()
-                    },
+                    crate::batch_signing::BatchSigningParams::default(),
                 )
             })
             .await
@@ -2830,8 +2832,8 @@ impl TenzroNode {
             // runs, the live epoch's validator set).
             if let Some(genesis) = &self.config.genesis {
                 for gv in &genesis.validators {
-                    match hex::decode(gv.node_key.trim_start_matches("0x")) {
-                        Ok(node_key) => registry.add_identity(node_key),
+                    match hex::decode(gv.ml_dsa_public_key.trim_start_matches("0x")) {
+                        Ok(key) => registry.add_identity(key),
                         Err(e) => warn!(
                             node_key = %gv.node_key,
                             "Skipping malformed genesis validator node key: {}", e
@@ -3135,13 +3137,15 @@ impl TenzroNode {
             return Ok(());
         };
         let node_keys = crate::keygen::NodeKeys::open(&self.config.data_dir)?;
-        let node_key: [u8; 32] = node_keys
-            .ed25519_public_key()?
-            .as_bytes()
-            .try_into()
-            .map_err(|_| NodeError::Config("the node key is not a 32-byte Ed25519 key".into()))?;
+        // The node key is the Ed25519 key of the node's iroh endpoint: the
+        // network library's key format, which names the peer and is not
+        // Tenzro authority.
+        let transport_root = transport_key_root()?;
+        let node_key: [u8; 32] = transport_root
+            .ed25519_public(ENDPOINT_KEY_LABEL)
+            .map_err(|e| NodeError::Config(format!("the node's transport key: {e}")))?;
         // The validator's ledger account: the address of the machine's
-        // hardware P-256 key (`tenzro_crypto::account_slot`).
+        // ML-DSA-65 account key (`tenzro_crypto::account_slot`).
         // This is the tx.from the stake escrow debits, so it must be funded
         // before boot.
         let address = Address::new(signer.public_key().account_slot());
@@ -3224,18 +3228,40 @@ impl TenzroNode {
             .await
             .map_err(|e| NodeError::Other(format!("self-register signing task: {e}")))??
         };
-        let node_key_proof = tenzro_crypto::Signer::sign(
-            &node_keys.ed25519_signer()?,
-            &tenzro_consensus::validator_key::node_key_registration_message(
+        // Both legs of a registration: the SLH-DSA key signs the same
+        // message the consensus key proves possession over.
+        let (slh_dsa_pubkey, slh_dsa_proof) = {
+            let message = tenzro_consensus::validator_key::registration_message(
                 address.as_bytes(),
                 validator_key.public_key(),
                 &node_key,
-            ),
-        )
-        .map_err(|e| {
-            NodeError::Config(format!("self-register: the node key refused to sign: {e}"))
-        })?
-        .to_bytes();
+            );
+            let legs = tokio::task::spawn_blocking(move || {
+                crate::validator_signer::slh_dsa_registration_legs(&message)
+            })
+            .await
+            .map_err(|e| NodeError::Other(format!("self-register signing task: {e}")))?;
+            match legs {
+                Ok(legs) => legs,
+                Err(e) => {
+                    warn!("Self-register: {e}");
+                    return Ok(());
+                }
+            }
+        };
+        let node_key_proof = transport_root
+            .ed25519_sign(
+                ENDPOINT_KEY_LABEL,
+                &tenzro_consensus::validator_key::node_key_registration_message(
+                    address.as_bytes(),
+                    validator_key.public_key(),
+                    &node_key,
+                ),
+            )
+            .map_err(|e| {
+                NodeError::Config(format!("self-register: the node key refused to sign: {e}"))
+            })?
+            .to_vec();
         let (vrf_key, vrf_key_proof) = {
             use tenzro_crypto::vrf::VrfProver as _;
             let prover = node_keys.vrf_prover()?;
@@ -3261,9 +3287,10 @@ impl TenzroNode {
             Nonce::from(nonce),
             TransactionType::RegisterValidator {
                 ml_dsa_pubkey: validator_key.public_key().ml_dsa.clone(),
-                p256_pubkey: validator_key.public_key().p256.clone(),
+                slh_dsa_pubkey,
                 node_key,
                 proof_of_possession,
+                slh_dsa_proof,
                 node_key_proof,
                 vrf_key,
                 vrf_key_proof,
@@ -3275,13 +3302,13 @@ impl TenzroNode {
             gas_price,
         );
         let tx_hash = tx.hash();
-        let composite = signer
+        let signature = signer
             .sign(
-                tenzro_crypto::composite::SignatureContext::Transaction,
+                tenzro_crypto::account_signature::SignatureContext::Transaction,
                 tx_hash.as_bytes(),
             )
             .map_err(|e| NodeError::Config(format!("self-register signing failed: {}", e)))?;
-        let signed_tx = SignedTransaction::new(tx, signer.public_key().p256.clone(), composite);
+        let signed_tx = SignedTransaction::new(tx, signer.public_key().ml_dsa.clone(), signature);
 
         match self.consensus() {
             Some(consensus) => consensus
@@ -3335,12 +3362,13 @@ impl TenzroNode {
             tokio::task::spawn_blocking(move || {
                 crate::validator_signer::key_rotation(
                     crate::validator_signer::RegisteredKey {
-                        key: (&entry.ml_dsa_pubkey, &entry.p256_pubkey),
-                        pending: pending.as_ref().map(|(m, e)| (m.as_slice(), e.as_slice())),
+                        key: &entry.ml_dsa_pubkey,
+                        pending: pending.as_deref(),
                     },
                     &*key,
                     address.as_bytes(),
                     &entry.node_key,
+                    crate::validator_signer::slh_dsa_registration_legs,
                 )
             })
             .await
@@ -3371,13 +3399,13 @@ impl TenzroNode {
             gas_limit,
             gas_price,
         );
-        let composite = signer
+        let signature = signer
             .sign(
-                tenzro_crypto::composite::SignatureContext::Transaction,
+                tenzro_crypto::account_signature::SignatureContext::Transaction,
                 tx.hash().as_bytes(),
             )
             .map_err(|e| NodeError::Config(format!("key rotation signing failed: {e}")))?;
-        let signed_tx = SignedTransaction::new(tx, signer.public_key().p256.clone(), composite);
+        let signed_tx = SignedTransaction::new(tx, signer.public_key().ml_dsa.clone(), signature);
         match self.consensus() {
             Some(consensus) => consensus
                 .submit_transaction(signed_tx.clone())
@@ -3448,13 +3476,13 @@ impl TenzroNode {
             .identity_signer()
             .ok_or_else(|| {
                 NodeError::Config(
-                    "no hybrid signer on this node — identity replication requires a \
+                    "no account signer on this node — identity replication requires a \
                      consensus node"
                         .to_string(),
                 )
             })?
             .clone();
-        // from = the account the signer's two keys derive, so the composite
+        // from = the account the signer's ML-DSA-65 key derives, so the
         // signature verifies against a matching from account.
         let from_addr = Address::new(signer.public_key().account_slot());
         let chain_id = self.config.chain_id();
@@ -3481,7 +3509,7 @@ impl TenzroNode {
                 key_type: payload.key_type,
                 wallet_id: payload.wallet_id,
                 wallet_address: payload.wallet_address,
-                pq_verifying_key: payload.pq_verifying_key,
+                slh_dsa_verifying_key: payload.slh_dsa_verifying_key,
                 metadata: payload.metadata,
                 proof: payload.proof,
             },
@@ -3489,13 +3517,13 @@ impl TenzroNode {
             gas_price,
         );
         let tx_hash = tx.hash();
-        let composite = signer
+        let signature = signer
             .sign(
-                tenzro_crypto::composite::SignatureContext::Transaction,
+                tenzro_crypto::account_signature::SignatureContext::Transaction,
                 tx_hash.as_bytes(),
             )
             .map_err(|e| NodeError::Config(format!("identity-register signing failed: {}", e)))?;
-        let signed_tx = SignedTransaction::new(tx, signer.public_key().p256.clone(), composite);
+        let signed_tx = SignedTransaction::new(tx, signer.public_key().ml_dsa.clone(), signature);
         let in_block_hash = signed_tx.clone().hash();
         let hash_str = format!("{}", in_block_hash);
 
@@ -3906,7 +3934,6 @@ impl TenzroNode {
         self.health_monitor.mark_healthy("storage");
         self.cluster_identity = Arc::new(crate::cluster_identity::ClusterIdentity::with_storage(
             store.clone() as Arc<dyn tenzro_storage::KvStore>,
-            self.http_surface.webauthn_rp_id(),
             self.chain_id(),
         ));
 
@@ -4449,21 +4476,21 @@ impl TenzroNode {
         //
         // Only same-key wallets are bound, so a wallet for some other key
         // stays watch-only rather than being handed this machine's key.
-        if let Ok(device_signer) = tenzro_device_key::HardwareHybridSigner::open_or_create(
+        if let Ok(device_signer) = tenzro_device_key::HardwareAccountSigner::open_or_create(
             crate::machine_admission::MACHINE_WALLET_KEY_LABEL,
         ) {
-            use tenzro_crypto::HybridSigner as _;
+            use tenzro_crypto::AccountSigner as _;
             use tenzro_wallet::WalletService;
-            let machine_p256 = device_signer.public_key().p256.clone();
-            let signer: std::sync::Arc<dyn tenzro_crypto::HybridSigner> =
+            let machine_key = device_signer.public_key().ml_dsa.clone();
+            let signer: std::sync::Arc<dyn tenzro_crypto::AccountSigner> =
                 std::sync::Arc::new(device_signer);
             let mut bound = 0usize;
             if let Ok(ids) = wallet_service.list_wallets().await {
                 for id in ids {
                     if let Ok(Some(w)) = wallet_service.get_wallet(&id).await
-                        && w.public_key.p256 == machine_p256
+                        && w.public_key.ml_dsa == machine_key
                     {
-                        wallet_service.set_hybrid_signer(id, signer.clone());
+                        wallet_service.set_signer(id, signer.clone());
                         bound += 1;
                     }
                 }
@@ -4501,7 +4528,7 @@ impl TenzroNode {
         };
 
         // The genesis committee. It is fixed by the genesis file and nothing
-        // else: every entry proves possession of its composite key over its
+        // else: every entry proves possession of its consensus key over its
         // address and endpoint.
         let genesis_validators = self
             .config
@@ -4549,7 +4576,6 @@ impl TenzroNode {
                 match registry.seed_genesis_active(
                     v.address,
                     v.public_key.ml_dsa.clone(),
-                    v.public_key.p256.clone(),
                     v.node_key,
                     v.address, // withdrawal == operator address by default at genesis
                     v.stake.saturating_mul(ONE_TNZO),
@@ -4660,10 +4686,8 @@ impl TenzroNode {
             self.identity_signer.as_ref(),
         ) && let Some(entry) = registry.get(&Address::new(account.public_key().account_slot()))
             && entry.status != tenzro_token::validator_registry::ValidatorRegistryStatus::Exited
-            && let Ok(registered) = tenzro_consensus::ValidatorPublicKey::new(
-                entry.ml_dsa_pubkey.clone(),
-                entry.p256_pubkey.clone(),
-            )
+            && let Ok(registered) =
+                tenzro_consensus::ValidatorPublicKey::new(entry.ml_dsa_pubkey.clone())
         {
             let keys = tokio::task::spawn_blocking(move || {
                 crate::validator_signer::validator_keys(configured, Some(&registered), |k| {
@@ -4686,9 +4710,10 @@ impl TenzroNode {
         if self.local_validator_address.is_none()
             && let Some(s) = signer.as_ref()
             && let Some(registry) = self.validator_registry.as_ref()
-            && let Some(entry) = registry.list().into_iter().find(|e| {
-                e.ml_dsa_pubkey == s.public_key().ml_dsa && e.p256_pubkey == s.public_key().p256
-            })
+            && let Some(entry) = registry
+                .list()
+                .into_iter()
+                .find(|e| e.ml_dsa_pubkey == s.public_key().ml_dsa)
         {
             self.local_validator_address = Some(entry.address);
         }
@@ -5140,7 +5165,7 @@ impl TenzroNode {
                     runtime: model_runtime,
                     gguf_path,
                     membership: self.cluster_identity.own_cluster(),
-                    signer: crate::identity_bootstrap::machine_signer(),
+                    machine_key: crate::identity_bootstrap::machine_ml_dsa_public(),
                 },
             );
         }
@@ -5335,7 +5360,7 @@ impl TenzroNode {
             // worth stamping.
             self.jurisdiction_signer = match self.records.clone() {
                 Some(signer) => {
-                    Some(tenzro_model::Ed25519JurisdictionSigner::new(signer).into_shared())
+                    Some(tenzro_model::RecordJurisdictionSigner::new(signer).into_shared())
                 }
                 None => {
                     tracing::warn!(
@@ -5382,19 +5407,18 @@ impl TenzroNode {
         if self.config.roles.is_validator()
             && let Some(network) = self.network.clone()
         {
-            match crate::keygen::NodeKeys::open(&self.config.data_dir) {
-                Ok(keys) => {
+            match self.validator_signer.clone() {
+                Some(signer) => {
                     let sink = crate::compute_index_reporter::spawn(
                         self.compute_observations.clone(),
-                        keys,
+                        signer,
                         network,
                     );
                     router_builder = router_builder.with_observation_sink(sink);
                 }
-                Err(e) => warn!(
-                    "No node key for compute observations ({}); this node will not \
-                     contribute to the price feed",
-                    e
+                None => warn!(
+                    "No validator key for compute observations; this node will not \
+                     contribute to the price feed"
                 ),
             }
         }
@@ -5942,7 +5966,12 @@ impl TenzroNode {
         if self.config.roles.is_validator() {
             let keys = crate::keygen::NodeKeys::open(&self.config.data_dir)?;
             let vrf_prover = keys.vrf_prover()?;
-            let issuer = keys.ed25519_public_key()?.to_address();
+            // The issuer is named by the VRF key its probes are stamped with.
+            let issuer = tenzro_crypto::PublicKey::new(
+                tenzro_crypto::KeyType::Ed25519,
+                keys.vrf_public_key()?.to_vec(),
+            )
+            .to_address();
             let sla_manager = Arc::new(tenzro_model::SlaManager::new(issuer, vrf_prover));
             self.sla_manager = Some(sla_manager.clone());
 
@@ -7046,25 +7075,22 @@ impl TenzroNode {
             a[19] = 0x20;
             a
         };
-        let webauthn_validator = if let Some(ref storage) = self.storage {
-            Arc::new(tenzro_vm::WebAuthnValidator::with_storage(
+        let keystore_validator = if let Some(ref storage) = self.storage {
+            Arc::new(tenzro_vm::KeystoreValidator::with_storage(
                 webauthn_module_addr,
-                webauthn_relying_party.clone(),
                 storage.clone() as Arc<dyn tenzro_storage::KvStore>,
             ))
         } else {
-            Arc::new(tenzro_vm::WebAuthnValidator::new(
-                webauthn_module_addr,
-                webauthn_relying_party.clone(),
-            ))
+            Arc::new(tenzro_vm::KeystoreValidator::new(webauthn_module_addr))
         };
-        self.webauthn_validator = Some(webauthn_validator);
+        self.keystore_validator = Some(keystore_validator);
+        self.login_relying_party = Some(webauthn_relying_party.clone());
 
         // Browser-mediated passkey sessions persist so a ceremony in flight
         // survives a restart.
         if let Some(ref storage) = self.storage {
             self.passkey_sessions = Some(Arc::new(
-                crate::passkey_rpc::PasskeySessionStore::with_storage(
+                crate::custody_rpc::PasskeySessionStore::with_storage(
                     storage.clone() as Arc<dyn tenzro_storage::KvStore>
                 ),
             ));
@@ -7148,6 +7174,7 @@ impl TenzroNode {
         // The advertisement policy. Shared rather than copied, so an operator
         // changing it at runtime takes effect on the next heartbeat.
         let event_loop = event_loop.with_node_visibility(self.node_visibility.clone());
+        let event_loop = event_loop.with_public_guard(self.public_guard());
 
         // Wire network_providers map for gossip-discovered provider merging
         let mut event_loop = event_loop.with_provider_discovery(self.network_providers.clone());
@@ -8053,7 +8080,7 @@ impl TenzroNode {
     }
 
     /// The machine's hardware identity key, if it has one.
-    pub fn identity_signer(&self) -> Option<&Arc<dyn tenzro_crypto::composite::HybridSigner>> {
+    pub fn identity_signer(&self) -> Option<&Arc<dyn tenzro_crypto::account_signature::AccountSigner>> {
         self.identity_signer.as_ref()
     }
 
@@ -8777,7 +8804,7 @@ impl TenzroNode {
     }
 
     /// Single-use challenges gating custody mutations.
-    pub fn custody_challenges(&self) -> &Arc<crate::passkey_rpc::CustodyChallengeStore> {
+    pub fn custody_challenges(&self) -> &Arc<crate::custody_rpc::CustodyChallengeStore> {
         &self.custody_challenges
     }
 
@@ -8794,11 +8821,43 @@ impl TenzroNode {
 
     /// The effective visibility of a model this node serves: its override when
     /// it has one, otherwise the node's visibility. `None` when not served.
+    ///
+    /// A model whose licence is non-commercial or research-only is never
+    /// `Public`: it resolves to `Gated` (see
+    /// [`crate::visibility_rpc::resolve_for_licence`]).
     pub fn model_visibility(&self, model_id: &str) -> Option<tenzro_types::Visibility> {
         let node = self.visibility();
-        self.served_models
-            .get(model_id)
-            .map(|e| tenzro_types::Visibility::resolve(*e.value(), node))
+        self.served_models.get(model_id).map(|e| {
+            crate::visibility_rpc::resolve_for_licence(
+                *e.value(),
+                node,
+                !crate::catalog_sync::non_commercial(self, model_id),
+            )
+        })
+    }
+
+    /// The effective visibility of `model_id` given an optional override,
+    /// licence applied. For models not (yet) in `served_models`.
+    pub fn effective_visibility(
+        &self,
+        model_id: &str,
+        resource_override: Option<tenzro_types::Visibility>,
+    ) -> tenzro_types::Visibility {
+        crate::visibility_rpc::resolve_for_licence(
+            resource_override,
+            self.visibility(),
+            !crate::catalog_sync::non_commercial(self, model_id),
+        )
+    }
+
+    /// A handle that answers "may this model be public?" without the node, for
+    /// the announcement loop. Reads the live catalog and registry.
+    pub fn public_guard(&self) -> crate::visibility_rpc::PublicGuard {
+        let catalog = self.catalog.clone();
+        let registry = self.model_registry.clone();
+        Arc::new(move |id: &str| {
+            !crate::catalog_sync::non_commercial_in(registry.as_ref(), &catalog.current(), id)
+        })
     }
 
     /// The cluster membership lists this node holds.
@@ -8915,9 +8974,10 @@ impl TenzroNode {
         }
         if served.serves_ai()
             && let Some(resolver) = &self.iroh_resolver
+            && let Some(identity) = &self.identity_transport
         {
             self.cluster_identity
-                .spawn_lan_discovery(resolver.endpoint().clone());
+                .spawn_lan_discovery(resolver.endpoint().clone(), identity.store().clone());
         }
     }
 
@@ -9016,14 +9076,21 @@ impl TenzroNode {
         self.validator_registry.as_ref()
     }
 
-    /// Returns the shared WebAuthnValidator (passkey-bound primary validator).
-    pub fn webauthn_validator(&self) -> Option<&Arc<tenzro_vm::WebAuthnValidator>> {
-        self.webauthn_validator.as_ref()
+    /// The validator of the ML-DSA-65 signatures of keystore keys.
+    pub fn keystore_validator(&self) -> Option<&Arc<tenzro_vm::KeystoreValidator>> {
+        self.keystore_validator.as_ref()
+    }
+
+    /// The relying party a passkey assertion is checked for as a login
+    /// factor of a session on this node. An assertion authorises no
+    /// transaction.
+    pub fn login_relying_party(&self) -> Option<&tenzro_crypto::webauthn::WebAuthnRelyingParty> {
+        self.login_relying_party.as_ref()
     }
 
     /// Returns the pending passkey auth-session store used by the
     /// browser-mediated CLI login flow.
-    pub fn passkey_sessions(&self) -> Option<&Arc<crate::passkey_rpc::PasskeySessionStore>> {
+    pub fn passkey_sessions(&self) -> Option<&Arc<crate::custody_rpc::PasskeySessionStore>> {
         self.passkey_sessions.as_ref()
     }
 
@@ -10491,7 +10558,7 @@ fn local_history(
 /// from the account of the node's hybrid signer, into the local mempool.
 fn report_checkpoint_equivocation(
     consensus: &Arc<ConsensusHandle>,
-    signer: &Arc<dyn tenzro_crypto::composite::HybridSigner>,
+    signer: &Arc<dyn tenzro_crypto::account_signature::AccountSigner>,
     storage: &Arc<RocksDbStore>,
     chain_id: u64,
     nonces: &crate::payment_rails::NonceReservation,
@@ -10511,29 +10578,19 @@ fn report_checkpoint_equivocation(
     .map(|_| ())
 }
 
-/// Submits `tx_type` from the account of the node's hybrid signer into the
-/// local mempool, numbered and admitted by the account's one allocator, and
-/// gossips it. Returns the nonce used, or `None` while the ML-DSA-65 key of
-/// the account is not enrolled yet (its enrolment is on its way; nothing
-/// else is admitted from the account before it has executed).
+/// Submits `tx_type` from the account of the node's signer into the local
+/// mempool, numbered and admitted by the account's one allocator, and
+/// gossips it. Returns the nonce used.
 pub(crate) fn submit_validator_transaction(
     consensus: &Arc<ConsensusHandle>,
-    signer: &Arc<dyn tenzro_crypto::composite::HybridSigner>,
+    signer: &Arc<dyn tenzro_crypto::account_signature::AccountSigner>,
     storage: &Arc<RocksDbStore>,
     chain_id: u64,
     nonces: &crate::payment_rails::NonceReservation,
     gossip: &crate::payment_rails::GossipSlot,
     tx_type: tenzro_types::transaction::TransactionType,
     gas_limit: u64,
-) -> Result<Option<u64>> {
-    // Every account transaction carries the ML-DSA-65 leg, checked against
-    // the key the account enrolled. The first transaction of a validator
-    // account is the enrolment of its hardware ML-DSA-65 key; nothing else
-    // is admitted from it until that has executed.
-    let kv: Arc<dyn KvStore> = storage.clone();
-    if !ensure_pq_key_enrolled(consensus, signer, &kv, chain_id, nonces, gossip)? {
-        return Ok(None);
-    }
+) -> Result<u64> {
     let address = Address::new(signer.public_key().account_slot());
     // A record the protocol asks for pays no fee, so it names no gas price
     // and needs nothing in the account.
@@ -10560,94 +10617,7 @@ pub(crate) fn submit_validator_transaction(
         },
     )?;
     crate::payment_rails::gossip_admitted(gossip, signed);
-    Ok(Some(nonce))
-}
-
-/// Whether the ML-DSA-65 key of `signer` is the one enrolled for its account
-/// on chain. When none is enrolled, submits the enrolment (proof of
-/// possession by that key, signed with both legs, paid for like any other
-/// transaction of the account) at most once per retry interval, and returns
-/// false until it has executed. A different key enrolled is an error: only
-/// the key holder rotates it.
-pub(crate) fn ensure_pq_key_enrolled(
-    consensus: &Arc<ConsensusHandle>,
-    signer: &Arc<dyn tenzro_crypto::composite::HybridSigner>,
-    storage: &Arc<dyn KvStore>,
-    chain_id: u64,
-    nonces: &crate::payment_rails::NonceReservation,
-    gossip: &crate::payment_rails::GossipSlot,
-) -> Result<bool> {
-    use tenzro_crypto::composite::SignatureContext;
-    use tenzro_types::account_signature::{AccountKeysOp, pq_enrollment_message};
-
-    let public = signer.public_key();
-    let key = public.pq.clone().ok_or_else(|| {
-        NodeError::Config("the validator account signer has no ML-DSA-65 key".to_string())
-    })?;
-    let state = tenzro_vm::StateAdapter::with_storage(storage.clone());
-    match tenzro_vm::account_keys::enrolled_pq_key(&state, &public.p256) {
-        Some(enrolled) if enrolled == key => return Ok(true),
-        Some(_) => {
-            return Err(NodeError::Config(
-                "the validator account has another ML-DSA-65 key enrolled than its signer holds"
-                    .to_string(),
-            ));
-        }
-        None => {}
-    }
-    // An enrolment of this key already waiting in the mempool is not
-    // submitted again: while the chain makes no blocks (no quorum yet) it
-    // cannot execute, and each further copy would only take the next nonce.
-    let address = Address::new(public.account_slot());
-    let pending = consensus.mempool().has_pending_from(&address, |s| {
-        matches!(
-            &s.transaction.tx_type,
-            tenzro_types::transaction::TransactionType::AccountKeys {
-                op: AccountKeysOp::EnrollPqKey { ml_dsa_public_key, .. },
-            } if *ml_dsa_public_key == key
-        )
-    });
-    if pending {
-        if nonces.enrolment_due() {
-            info!(
-                "the validator account ML-DSA-65 key enrolment is submitted and waiting to execute \
-                 (no block has included it yet, e.g. while waiting for quorum); not submitting another"
-            );
-        }
-        return Ok(false);
-    }
-    if !nonces.enrolment_due() {
-        return Ok(false);
-    }
-    let message = pq_enrollment_message(&public.account_slot(), &key);
-    let possession = signer
-        .sign(SignatureContext::PqKeyEnrollment, &message)
-        .map_err(|e| NodeError::Other(format!("signing the key enrolment: {e}")))?
-        .pq
-        .ok_or_else(|| {
-            NodeError::Other("the signer produced no ML-DSA-65 signature".to_string())
-        })?;
-    let gas_price = consensus.node_tx_gas_price();
-    let (nonce, signed) = nonces.admit_next(consensus, storage.clone(), &address, |nonce| {
-        let signed = sign_validator_transaction(
-            signer.as_ref(),
-            chain_id,
-            nonce,
-            tenzro_types::transaction::TransactionType::AccountKeys {
-                op: AccountKeysOp::EnrollPqKey {
-                    ml_dsa_public_key: key.clone(),
-                    possession: possession.clone(),
-                },
-            },
-            200_000,
-            gas_price,
-        )?;
-        consensus.submit_transaction(signed.clone())?;
-        Ok::<_, NodeError>((nonce, signed))
-    })?;
-    info!(nonce, "enrolling the validator account ML-DSA-65 key");
-    crate::payment_rails::gossip_admitted(gossip, signed);
-    Ok(false)
+    Ok(nonce)
 }
 
 /// A transaction from the validator's own account, signed with its keys. The
@@ -10655,7 +10625,7 @@ pub(crate) fn ensure_pq_key_enrolled(
 /// and self-stake name, which holds its funds, and the one the signatures
 /// prove control of.
 pub(crate) fn sign_validator_transaction(
-    signer: &dyn tenzro_crypto::composite::HybridSigner,
+    signer: &dyn tenzro_crypto::account_signature::AccountSigner,
     chain_id: u64,
     nonce: u64,
     tx_type: tenzro_types::transaction::TransactionType,
@@ -10676,13 +10646,13 @@ pub(crate) fn sign_validator_transaction(
     );
     let signature = signer
         .sign(
-            tenzro_crypto::composite::SignatureContext::Transaction,
+            tenzro_crypto::account_signature::SignatureContext::Transaction,
             tx.hash().as_bytes(),
         )
         .map_err(|e| NodeError::Other(format!("signing a validator transaction: {e}")))?;
     Ok(SignedTransaction::new(
         tx,
-        signer.public_key().p256.clone(),
+        signer.public_key().ml_dsa.clone(),
         signature,
     ))
 }
@@ -11335,7 +11305,9 @@ mod operator_account_tests {
             status: IdentityStatus::Active,
             wallet_address: wallet,
             wallet_id: String::new(),
-            pq_verifying_key: Vec::new(),
+            ml_dsa_key: Vec::new(),
+            slh_dsa_key: Vec::new(),
+            key_rotation: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             metadata: Default::default(),

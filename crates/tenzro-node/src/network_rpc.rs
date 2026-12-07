@@ -436,8 +436,11 @@ pub(crate) async fn handle_provider_scorecard(
     let key = norm(&hex_addr(&provider));
     let mut cards = serde_json::Map::new();
     if node.operator_payee().as_ref() == Some(&provider) {
-        let (served, _) =
-            crate::visibility_rpc::announced_models(&node.served_models, node.visibility());
+        let (served, _) = crate::visibility_rpc::announced_models(
+            &node.served_models,
+            node.visibility(),
+            &node.public_guard(),
+        );
         let pricing = node.provider_pricing.read();
         for m in served {
             let card = pricing.card_for(&m).clone();

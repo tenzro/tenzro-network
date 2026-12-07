@@ -164,6 +164,9 @@ pub struct Facts {
     /// Whether the three persistent handles are present. `None` when that
     /// could not be read (no `tpm2_getcap`, or the device is not usable yet).
     pub keys_provisioned: Option<bool>,
+    /// The four-letter TPM manufacturer id (`TPM2_PT_MANUFACTURER`), when it
+    /// could be read.
+    pub tpm_manufacturer: Option<String>,
     /// The package managers this machine has.
     pub package_managers: Vec<String>,
     /// Whether the clock is kept in step with a time server. `None` when the
@@ -217,6 +220,15 @@ impl Facts {
         } else {
             None
         };
+        let tpm_manufacturer = if tpm_device
+            && tpm_open_error.is_none()
+            && crate::commands::setup::which_on_path("tpm2_getcap").is_some()
+        {
+            command_stdout("tpm2_getcap", &["properties-fixed"])
+                .and_then(|out| parse_tpm_manufacturer(&out))
+        } else {
+            None
+        };
         let package_managers = PACKAGE_MANAGERS
             .iter()
             .filter(|m| crate::commands::setup::which_on_path(m).is_some())
@@ -248,10 +260,33 @@ impl Facts {
             missing_tools,
             node_binary: crate::commands::setup::locate_node_binary(),
             keys_provisioned,
+            tpm_manufacturer,
             package_managers,
             clock_synced,
             service,
         }
+    }
+}
+
+/// The `value:` quoted after `TPM2_PT_MANUFACTURER:` in `tpm2_getcap
+/// properties-fixed` output, trimmed of padding.
+fn parse_tpm_manufacturer(out: &str) -> Option<String> {
+    let mut lines = out.lines();
+    lines.find(|l| l.trim_start().starts_with("TPM2_PT_MANUFACTURER:"))?;
+    let value = lines.find(|l| l.trim_start().starts_with("value:"))?;
+    let v = value.split_once(':')?.1.trim().trim_matches('"').trim();
+    (!v.is_empty()).then(|| v.to_string())
+}
+
+/// What kind of chip a manufacturer id names, when it is not a discrete
+/// chip. Firmware TPMs keep the dictionary-attack counter in the board's
+/// flash, which an attacker holding the machine can roll back; a software
+/// TPM keeps all its state in a file.
+pub fn non_discrete_tpm(manufacturer: &str) -> Option<&'static str> {
+    match manufacturer.trim() {
+        "INTC" | "AMD" | "MSFT" | "QCOM" => Some("a firmware TPM"),
+        "IBM" | "SW" => Some("a software TPM"),
+        _ => None,
     }
 }
 
@@ -425,6 +460,22 @@ pub fn evaluate(f: &Facts) -> Vec<Check> {
         }
     }
 
+    if let Some(kind) = f.tpm_manufacturer.as_deref().and_then(non_discrete_tpm) {
+        checks.push(
+            Check::new(
+                "TPM chip",
+                Level::Warn,
+                format!(
+                    "this machine's TPM is {kind}: its failed-guess counter can be rolled back by anyone who holds the machine, so a PIN or passphrase on a key does not protect it."
+                ),
+            )
+            .fix(&[
+                "Keep the machine in your physical custody, and never gate a node key with a PIN or passphrase.",
+                "Tenzro node keys carry no PIN, so nothing here is guessable; the risk is the machine being taken.",
+            ]),
+        );
+    }
+
     // tpm2-tools are a Linux package; Windows has nothing to install.
     checks.extend((!cfg!(windows)).then(|| {
         if f.missing_tools.is_empty() {
@@ -574,6 +625,7 @@ mod tests {
             missing_tools: Vec::new(),
             node_binary: Some(PathBuf::from("/usr/local/bin/tenzro-node")),
             keys_provisioned: Some(false),
+            tpm_manufacturer: None,
             package_managers: vec!["apt-get".into()],
             clock_synced: Some(true),
             service: Some(Service {
@@ -679,6 +731,21 @@ mod tests {
         assert!(!needs_provision(&checks));
         f.secure_enclave = false;
         assert!(blocked(&evaluate(&f)));
+    }
+
+    #[test]
+    fn a_firmware_or_software_tpm_gets_a_custody_note_and_a_discrete_one_does_not() {
+        let out = "TPM2_PT_MANUFACTURER:\n  raw: 0x494E5443\n  value: \"INTC\"\n";
+        assert_eq!(parse_tpm_manufacturer(out).as_deref(), Some("INTC"));
+        let mut f = linux();
+        f.tpm_manufacturer = Some("INTC".into());
+        assert_eq!(level_of(&evaluate(&f), "TPM chip"), Level::Warn);
+        f.tpm_manufacturer = Some("SW".into());
+        assert_eq!(level_of(&evaluate(&f), "TPM chip"), Level::Warn);
+        assert_eq!(non_discrete_tpm("IFX"), None);
+        assert_eq!(non_discrete_tpm("NTC"), None);
+        f.tpm_manufacturer = Some("IFX".into());
+        assert!(evaluate(&f).iter().all(|c| c.label != "TPM chip"));
     }
 
     #[test]

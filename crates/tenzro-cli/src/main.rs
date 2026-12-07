@@ -17,7 +17,7 @@ use commands::{
     EmbedVideoCommand, EscrowCommand, EventsCommand, FinalityCommand, ForecastCommand,
     FundingCommand, GovernanceCommand, IdentityCommand, InferenceCommand, InsuranceCommand,
     IrohCommand, JoinCmd, MediaGenCommand, ModelCommand, NodeCommand, PaymentCommand,
-    Permit2Command, PqHybridCommand, ProvenanceCommand, ProviderCommand, RegistryCommand,
+    Permit2Command, AccountKeysCommand, ProvenanceCommand, ProviderCommand, RegistryCommand,
     RerankCommand, ReserveCommand, ScheduleCommand, SegmentCommand, SettleCommand, SetupCmd,
     SpeechCommand, SponsorCommand, StakeCommand, TeeCommand, TextSegmentCommand, TokenCommand,
     TrainingCommand, TranscribeCommand, TrustCommand, TxCommand, ValidatorCommand, VrfCommand,
@@ -330,9 +330,9 @@ enum Command {
     #[command(subcommand)]
     Settle(SettleCommand),
 
-    /// PQ-hybrid signing helper commands
+    /// An account's keys and the signature legs of its transactions
     #[command(subcommand)]
-    PqHybrid(PqHybridCommand),
+    AccountKeys(AccountKeysCommand),
 
     /// Node access: sign in for an access token; administer who may use a node
     #[command(subcommand)]
@@ -658,7 +658,7 @@ async fn cli_main() -> Result<()> {
         Command::Iroh(cmd) => cmd.execute().await?,
         Command::AdaptiveBurn(cmd) => cmd.execute().await?,
         Command::Settle(cmd) => cmd.execute().await?,
-        Command::PqHybrid(cmd) => cmd.execute().await?,
+        Command::AccountKeys(cmd) => cmd.execute().await?,
         Command::Access(cmd) => cmd.execute().await?,
         Command::Permit2(cmd) => cmd.execute().await?,
         Command::Urwa(cmd) => cmd.execute().await?,

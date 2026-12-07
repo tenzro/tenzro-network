@@ -50,7 +50,7 @@ pub enum Evidence {
         /// The payment id it settled under.
         payment_id: String,
     },
-    /// A reading signed by the device that measured it: the composite
+    /// A reading signed by the device that measured it: the ML-DSA-65
     /// signature over [`sensor_reading_digest`] is checked against the
     /// hardware key the device's identity registered.
     SensorData {
@@ -61,8 +61,8 @@ pub enum Evidence {
         payload_digest: [u8; 32],
         /// When it was measured, ms since the Unix epoch.
         measured_at_ms: u64,
-        /// The device's hardware composite signature over the reading digest.
-        signature: crate::account_signature::CompositeSignature,
+        /// The device's hardware key's signature over the reading digest.
+        signature: crate::account_signature::AccountSignature,
     },
     /// A finality proof: the journal the finality program committed for one
     /// checkpoint and a proof that it did, checked against the finality
@@ -110,13 +110,11 @@ impl Evidence {
             } = item
                 && (device_did.is_empty()
                     || device_did.len() > 256
-                    || signature
-                        .pq
-                        .as_ref()
-                        .is_some_and(|pq| pq.len() > MAX_SENSOR_PQ_SIG_LEN))
+                    || signature.ml_dsa.len() > MAX_SENSOR_PQ_SIG_LEN
+                    || signature.slh_dsa.is_some())
             {
                 return Err(
-                    "a sensor reading names a 1 to 256 byte DID and an ML-DSA-65 leg of at most 3309 bytes",
+                    "a sensor reading names a 1 to 256 byte DID and carries an ML-DSA-65 signature of at most 3309 bytes",
                 );
             }
         }

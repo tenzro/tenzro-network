@@ -1,8 +1,9 @@
 # @tenzro/device-key
 
-Hardware device keys for Node.js. The package opens a P-256 key held by this
-machine's TPM 2.0 (Linux, Windows) or Apple Secure Enclave (macOS) and offers
-two operations: read the public key and sign a 32-byte digest. The private key
+Hardware keys for Node.js. The package opens the ML-DSA-65 account key (Tenzro
+authority) and a P-256 device key (attestation evidence and ES256 for external
+protocols) held by or derived from this machine's TPM 2.0 (Linux, Windows) or
+Apple Secure Enclave (macOS): read the public key and sign. The private key
 is created inside the hardware and never leaves it: no function returns, imports or accepts private
 key material, and there is no software fallback. On a machine without a TPM or
 Secure Enclave, `DeviceKey.open` throws.
@@ -56,6 +57,11 @@ const signature = await key.signDigest(digest); // 64 bytes, r || s, low-S
   machine.
 - `signDigest` signs a SHA-256 digest you computed; it rejects any other
   length. The result is ECDSA P-256 as raw `r || s`.
+- `AccountKey.open(label)` opens the ML-DSA-65 key that signs as Tenzro
+  authority: `publicKey()` is its 1952-byte verifying key and
+  `sign(representative)` its 3309-byte signature over a message
+  representative. The P-256 `DeviceKey` is for attestation evidence and
+  ES256 in external protocols; no Tenzro verifier accepts its signature.
 - `attest()` is declared for evidence about the key's hardware. In this
   release neither backend produces any, so it rejects with an error that says
   so. Do not rely on it to prove where a key lives.

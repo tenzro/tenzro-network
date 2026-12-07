@@ -34,7 +34,7 @@ use tenzro_types::primitives::Address;
 fn apply_epoch_transition(registry: &ValidatorRegistry, em: &EpochManager, new_epoch: u64) {
     let plan = registry.compute_epoch_transition(new_epoch);
     let info = |entry: &tenzro_token::validator_registry::ValidatorRegistryEntry| {
-        let key = ValidatorPublicKey::new(entry.ml_dsa_pubkey.clone(), entry.p256_pubkey.clone())
+        let key = ValidatorPublicKey::new(entry.ml_dsa_pubkey.clone())
             .expect("registered keys are well formed");
         ValidatorInfo::new(entry.address, key, entry.node_key, entry.self_stake)
     };
@@ -76,9 +76,6 @@ fn fresh_validator_keys(seed: u8) -> (Address, ValidatorPublicKey, [u8; 32]) {
         tenzro_crypto::pq::MlDsaSigningKey::generate()
             .verifying_key_bytes()
             .to_vec(),
-        tenzro_crypto::P256KeyPair::generate()
-            .public_key_sec1()
-            .to_vec(),
     )
     .expect("well-formed key");
     (address, key, [seed; 32])
@@ -108,7 +105,6 @@ async fn full_lifecycle_register_activate_produce_exit() {
         .seed_genesis_active(
             genesis_addr,
             genesis_key.ml_dsa.clone(),
-            genesis_key.p256.clone(),
             genesis_endpoint,
             genesis_addr,
             DEFAULT_MIN_VALIDATOR_SELF_STAKE,
@@ -123,7 +119,6 @@ async fn full_lifecycle_register_activate_produce_exit() {
         .register_candidate(
             cand_addr,
             cand_key.ml_dsa.clone(),
-            cand_key.p256.clone(),
             cand_endpoint,
             cand_addr,
             DEFAULT_MIN_VALIDATOR_SELF_STAKE,
@@ -202,7 +197,6 @@ async fn jail_blocks_reactivation_until_governance() {
         .seed_genesis_active(
             v_addr,
             v_key.ml_dsa.clone(),
-            v_key.p256.clone(),
             v_endpoint,
             v_addr,
             DEFAULT_MIN_VALIDATOR_SELF_STAKE,
@@ -245,7 +239,6 @@ async fn jail_blocks_reactivation_until_governance() {
         .register_candidate(
             v_addr,
             v_key.ml_dsa,
-            v_key.p256,
             v_endpoint,
             v_addr,
             DEFAULT_MIN_VALIDATOR_SELF_STAKE,
@@ -290,7 +283,6 @@ async fn a_stake_increase_on_a_continuing_validator_reaches_consensus() {
         .seed_genesis_active(
             addr,
             key.ml_dsa.clone(),
-            key.p256.clone(),
             endpoint,
             addr,
             DEFAULT_MIN_VALIDATOR_SELF_STAKE,

@@ -15,21 +15,18 @@ use crate::{
 };
 
 /// Evidence that [`MultiVmRuntime::check_signature`] accepted a transaction's
-/// P-256 leg and account binding. Only that function constructs it; parallel
-/// block execution keeps it per transaction and hands a copy to every
-/// re-execution, which checks the ML-DSA-65 leg against the key the sender
-/// has enrolled in state.
-#[derive(Clone, Copy)]
+/// ML-DSA-65 signature. Only that function constructs it; parallel block
+/// execution keeps it per transaction and hands a copy to every
+/// re-execution, which checks the signing key against the sender's keystore
+/// and the SLH-DSA leg against the key enrolled in state.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct SignatureChecked {
-    /// The P-256 leg verified against `signing_digest`, so execution owes
-    /// the ML-DSA-65 check against the enrolled key.
-    pq_check_due: bool,
-    /// The P-256 key does not name the sender, so execution owes the check
-    /// that it is a passkey of the sender's keystore.
+    /// The ML-DSA-65 signature verified against `signing_digest`, so
+    /// execution owes the SLH-DSA check against the enrolled key.
+    slh_dsa_check_due: bool,
+    /// The signing key does not name the sender, so execution owes the check
+    /// that it is a key of the sender's keystore.
     keystore_signer: bool,
-    /// The signature has no P-256 leg, so execution owes the check that the
-    /// account has retired it.
-    p256_retirement_due: bool,
 }
 
 /// Multi-VM runtime that routes transactions to the appropriate executor
@@ -170,8 +167,7 @@ impl MultiVmRuntime {
         // than re-deriving a different one — that re-derivation was the
         // source of the hash-divergence bug.
         if let Some(ref signature) = tx.signature {
-            let classical = signature.has_classical_leg();
-            if !classical && signature.pq.is_none() {
+            if !signature.has_ml_dsa_leg() {
                 return Err(VmError::InvalidSignature);
             }
 
@@ -186,34 +182,18 @@ impl MultiVmRuntime {
 
             match tx.signing_digest.as_ref() {
                 Some(digest) => {
-                    use tenzro_crypto::composite::{SignatureContext, verify_classical_component};
+                    use tenzro_crypto::account_signature::{
+                        SignatureContext, verify_ml_dsa_component,
+                    };
 
-                    // A key that does not name the sender must be a passkey
-                    // of the sender's keystore. Execution checks that, and
-                    // verifies the assertion for the relying party the
-                    // keystore records for it, which only state knows.
-                    if !tenzro_crypto::controls_account(pk_bytes, &tx.from) {
-                        if !classical {
-                            return Err(VmError::InvalidSignature);
-                        }
-                        return Ok(SignatureChecked {
-                            pq_check_due: true,
-                            keystore_signer: true,
-                            p256_retirement_due: false,
-                        });
-                    }
-                    if !classical {
-                        return Ok(SignatureChecked {
-                            pq_check_due: true,
-                            keystore_signer: false,
-                            p256_retirement_due: true,
-                        });
-                    }
-                    verify_classical_component(
+                    // The ML-DSA-65 signature of the signing key is the
+                    // transaction's authority; nothing else is accepted in
+                    // its place.
+                    verify_ml_dsa_component(
                         pk_bytes,
                         SignatureContext::Transaction,
                         digest,
-                        &signature.classical,
+                        &signature.ml_dsa,
                     )
                     .map_err(|e| {
                         VmError::ExecutionFailed(format!(
@@ -221,14 +201,12 @@ impl MultiVmRuntime {
                             e
                         ))
                     })?;
-                    tracing::debug!(
-                        "Transaction P-256 leg verified for {}",
-                        hex::encode(tx.from.get(..8).unwrap_or(&tx.from))
-                    );
+                    // A key that does not name the sender must be a key of
+                    // the sender's keystore, which only state knows:
+                    // execution checks that.
                     return Ok(SignatureChecked {
-                        pq_check_due: true,
-                        keystore_signer: false,
-                        p256_retirement_due: false,
+                        slh_dsa_check_due: true,
+                        keystore_signer: !tenzro_crypto::controls_account(pk_bytes, &tx.from),
                     });
                 }
                 None => {
@@ -252,17 +230,16 @@ impl MultiVmRuntime {
             );
         }
         Ok(SignatureChecked {
-            pq_check_due: false,
+            slh_dsa_check_due: false,
             keystore_signer: false,
-            p256_retirement_due: false,
         })
     }
 
     /// The account that pays the fee in the sender's place, once the fee
     /// payer rule is live and the transaction names one: its consent as the
     /// signed transaction's memo carried it stands, the transaction is a
-    /// native one, and the ML-DSA-65 leg of the consent verifies against the
-    /// key the payer enrolled. `None` while the rule is dormant or when no
+    /// native one, and the SLH-DSA leg of the consent verifies against the
+    /// key the payer enrolled, when it has one. `None` while the rule is dormant or when no
     /// payer is named; an error when one is named and does not stand.
     fn fee_payer(tx: &VmTransaction, state: &dyn VmState) -> Result<Option<Vec<u8>>> {
         use crate::types::VmFeePayer;
@@ -285,13 +262,16 @@ impl MultiVmRuntime {
             return refuse("it is the sender");
         }
         // The consent spends the payer's balance, so it is held to the rule
-        // a transaction signature of that account is held to: the ML-DSA-65
-        // leg is required and verifies against the key the account enrolled.
-        // An account that has enrolled none signs nothing, and pays no fee
-        // for another.
-        let (expected, _) = crate::account_keys::pq_key_for(state, public_key, None);
-        let policy = tenzro_crypto::composite::PqPolicy::Required;
-        tenzro_crypto::fee_payer::verify_pq_leg(expected.as_deref(), digest, signature, policy)
+        // a transaction signature of that account is held to: its SLH-DSA
+        // leg verifies against the key the account enrolled, and is required
+        // once the account requires it.
+        let expected = crate::account_keys::enrolled_slh_dsa_key(state, public_key);
+        let policy = crate::account_keys::policy_for(
+            state,
+            account,
+            tenzro_crypto::account_signature::SlhDsaPolicy::WhenPresent,
+        );
+        tenzro_crypto::fee_payer::verify_slh_dsa_leg(expected.as_deref(), digest, signature, policy)
             .map_err(|e| VmError::InvalidTransaction(format!("Fee payer: {e}")))?;
         Ok(Some(account.clone()))
     }
@@ -304,45 +284,27 @@ impl MultiVmRuntime {
         state: &mut dyn VmState,
         checked: SignatureChecked,
     ) -> Result<ExecutionResult> {
-        // The ML-DSA-65 leg is checked against the key the sender enrolled
-        // in state, never one the transaction carries: once enrolled, a
-        // signature without that leg is refused, so a stolen P-256 key
-        // alone cannot spend the account.
+        // The SLH-DSA leg is checked against the key the signer enrolled in
+        // state, never one the transaction carries: once enrolled, a
+        // signature without that leg is refused.
         if checked.keystore_signer {
             let now_ms = crate::native::deterministic_now_ms(tx)?.max(0) as u64;
             crate::keystore::authorize_sender(state, tx, now_ms)
                 .map_err(|e| VmError::ExecutionFailed(format!("Transaction sender: {e}")))?;
         }
-        if checked.p256_retirement_due
-            && !tx
-                .public_key
-                .as_deref()
-                .is_some_and(|pk| crate::account_keys::p256_retired(state, pk))
-        {
-            return Err(VmError::ExecutionFailed(
-                "Transaction signature verification failed: no P-256 leg, and the account has \
-                 not retired it"
-                    .to_string(),
-            ));
-        }
-        if checked.pq_check_due
+        if checked.slh_dsa_check_due
             && let (Some(sig), Some(pk), Some(digest)) = (
                 tx.signature.as_ref(),
                 tx.public_key.as_ref(),
                 tx.signing_digest.as_ref(),
             )
         {
-            let (expected, mut policy) = crate::account_keys::tx_pq_key(state, tx, pk);
-            // An account that requires the ML-DSA-65 leg holds every key
-            // acting for it to it, a linked passkey included.
-            if crate::account_keys::pq_required(state, &tx.from) {
-                policy = tenzro_crypto::composite::PqPolicy::Required;
-            }
-            tenzro_crypto::composite::verify_pq_component(
+            let (expected, policy) = crate::account_keys::tx_slh_dsa_key(state, tx, pk);
+            tenzro_crypto::account_signature::verify_slh_dsa_component(
                 expected.as_deref(),
-                tenzro_crypto::composite::SignatureContext::Transaction,
+                tenzro_crypto::account_signature::SignatureContext::Transaction,
                 digest,
-                sig.pq.as_deref(),
+                sig.slh_dsa.as_deref(),
                 policy,
             )
             .map_err(|e| {

@@ -16,7 +16,7 @@ from typing import Any
 
 from ..rpc import RpcClient
 from ..typed_tx import TypedTransaction, TypedTxClient
-from ..wallet import HybridSigner
+from ..wallet import AccountSigner
 
 ROLES = ("payee", "publisher", "licensor", "referrer", "facilitator", "relayer", "solver", "prover", "refund")
 
@@ -290,7 +290,7 @@ def settlement_plan_tx(tx_type: dict[str, Any]) -> TypedTransaction:
 
 def sign_plan_payment(
     rpc: RpcClient,
-    signer: HybridSigner,
+    signer: AccountSigner,
     plan: dict[str, Any],
     accepted: dict[str, Any],
     resource: dict[str, Any] | None = None,

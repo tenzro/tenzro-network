@@ -35,7 +35,8 @@ _SQRT_M1 = pow(2, (_P - 1) // 4, _P)
 
 
 def _on_ed25519(b: bytes) -> bool:
-    """Whether 32 bytes decompress to a point of the Ed25519 curve."""
+    """Whether 32 bytes decompress to a point of the Ed25519 curve: an external-chain address check
+    (Solana and TON accounts are Ed25519 keys); nothing here signs or verifies."""
     y = int.from_bytes(b[:31] + bytes([b[31] & 0x7F]), "little")
     if y >= _P:
         return False
@@ -237,12 +238,12 @@ def encode_action(a: dict[str, Any]) -> bytes:
 
 def act_digest(caip2: str, account: bytes, seq: int, nonce: int, action: bytes) -> bytes:
     """The digest serving nodes sign for action ``nonce`` under grant ``seq`` of ``account`` (32 bytes) on ``caip2``."""
-    return sha256(b"tenzro/agent-act/v1", sha256(caip2.encode()), account, _be(seq, 8), _be(nonce, 8), action)
+    return sha256(b"tenzro/agent-act/v2", sha256(caip2.encode()), account, _be(seq, 8), _be(nonce, 8), action)
 
 
 def channel_voucher_digest(caip2: str, account: bytes, channel_id: int, cumulative: int) -> bytes:
     """The digest a serving node signs for a voucher paying ``cumulative`` on channel ``channel_id``."""
-    return sha256(b"tenzro/agent-channel/v1", sha256(caip2.encode()), account, _be(channel_id, 8), _be(cumulative, 16))
+    return sha256(b"tenzro/agent-channel/v2", sha256(caip2.encode()), account, _be(channel_id, 8), _be(cumulative, 16))
 
 
 def pay_data(payee: bytes, request_digest: bytes, quote_digest: bytes, usd_e6: int) -> bytes:

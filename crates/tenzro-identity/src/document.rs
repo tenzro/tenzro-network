@@ -9,6 +9,12 @@ use serde::{Deserialize, Serialize};
 /// published as multibase base58btc.
 pub const ML_DSA_65_METHOD_TYPE: &str = "MlDsa65VerificationKey2026";
 
+/// Verification method type of an SLH-DSA-SHAKE-192s (FIPS 205) verifying
+/// key, published as multibase base58btc: the second key of an identity
+/// root, which signs its registration and key rotations beside the
+/// ML-DSA-65 key.
+pub const SLH_DSA_METHOD_TYPE: &str = "SlhDsaShake192sVerificationKey2026";
+
 /// A W3C DID Document
 ///
 /// See: <https://www.w3.org/TR/did-core/>
@@ -46,7 +52,6 @@ impl DidDocument {
         Self {
             context: vec![
                 "https://www.w3.org/ns/did/v1".to_string(),
-                "https://w3id.org/security/suites/ed25519-2020/v1".to_string(),
                 "https://tenzro.com/ns/did".to_string(),
             ],
             id: id.into(),
@@ -65,16 +70,15 @@ impl DidDocument {
         self
     }
 
-    /// Adds a verification method. An ML-DSA-65 method goes ahead of the
-    /// classical ones, in `verificationMethod` and in each relationship it
-    /// serves, so a verifier that takes the first method it understands takes
-    /// the post-quantum one.
+    /// Adds a verification method. An ML-DSA-65 method goes ahead of every
+    /// other, in `verificationMethod` and in each relationship it serves, so
+    /// a verifier that takes the first method takes the identity's key.
     pub fn add_verification_method(&mut self, method: VerificationMethod) {
         let method_id = method.id.clone();
-        let post_quantum = method.is_post_quantum();
-        let place = |list: &mut Vec<String>, first_classical: usize| {
-            if post_quantum {
-                list.insert(first_classical, method_id.clone());
+        let ml_dsa = method.is_ml_dsa_65();
+        let place = |list: &mut Vec<String>, first_other: usize| {
+            if ml_dsa {
+                list.insert(first_other, method_id.clone());
             } else {
                 list.push(method_id.clone());
             }
@@ -82,24 +86,24 @@ impl DidDocument {
         for purpose in &method.purposes {
             match purpose {
                 VerificationPurpose::Authentication => {
-                    let at = self.leading_pq(&self.authentication);
+                    let at = self.leading_ml_dsa(&self.authentication);
                     place(&mut self.authentication, at);
                 }
                 VerificationPurpose::AssertionMethod => {
-                    let at = self.leading_pq(&self.assertion_method);
+                    let at = self.leading_ml_dsa(&self.assertion_method);
                     place(&mut self.assertion_method, at);
                 }
                 VerificationPurpose::KeyAgreement => {
-                    let at = self.leading_pq(&self.key_agreement);
+                    let at = self.leading_ml_dsa(&self.key_agreement);
                     place(&mut self.key_agreement, at);
                 }
             }
         }
-        if post_quantum {
+        if ml_dsa {
             let at = self
                 .verification_method
                 .iter()
-                .take_while(|m| m.is_post_quantum())
+                .take_while(|m| m.is_ml_dsa_65())
                 .count();
             self.verification_method.insert(at, method);
         } else {
@@ -109,20 +113,20 @@ impl DidDocument {
 
     /// How many entries at the front of `relationship` name ML-DSA-65
     /// methods.
-    fn leading_pq(&self, relationship: &[String]) -> usize {
+    fn leading_ml_dsa(&self, relationship: &[String]) -> usize {
         relationship
             .iter()
             .take_while(|id| {
                 self.verification_method
                     .iter()
-                    .any(|m| &m.id == *id && m.is_post_quantum())
+                    .any(|m| &m.id == *id && m.is_ml_dsa_65())
             })
             .count()
     }
 
     /// Whether the document publishes an ML-DSA-65 verification method.
-    pub fn has_post_quantum_method(&self) -> bool {
-        self.verification_method.iter().any(|m| m.is_post_quantum())
+    pub fn has_ml_dsa_65_method(&self) -> bool {
+        self.verification_method.iter().any(|m| m.is_ml_dsa_65())
     }
 
     /// The method a verifier should use for authentication: the first
@@ -148,7 +152,7 @@ pub struct VerificationMethod {
     pub id: String,
     /// The DID this method belongs to
     pub controller: String,
-    /// Method type (e.g., "Ed25519VerificationKey2020")
+    /// Method type (e.g., "MlDsa65VerificationKey2026")
     #[serde(rename = "type")]
     pub method_type: String,
     /// Public key in multibase encoding
@@ -181,8 +185,22 @@ impl VerificationMethod {
         }
     }
 
+    /// An SLH-DSA-SHAKE-192s method for the verifying key `key`. It serves
+    /// no relationship of its own: it is the second leg of what the
+    /// identity's ML-DSA-65 key signs as a root.
+    pub fn slh_dsa(id: impl Into<String>, controller: impl Into<String>, key: &[u8]) -> Self {
+        Self {
+            id: id.into(),
+            controller: controller.into(),
+            method_type: SLH_DSA_METHOD_TYPE.to_string(),
+            public_key_multibase: Some(format!("z{}", bs58::encode(key).into_string())),
+            public_key_jwk: None,
+            purposes: Vec::new(),
+        }
+    }
+
     /// Whether this is an ML-DSA-65 method.
-    pub fn is_post_quantum(&self) -> bool {
+    pub fn is_ml_dsa_65(&self) -> bool {
         self.method_type == ML_DSA_65_METHOD_TYPE
     }
 }
@@ -260,7 +278,7 @@ mod tests {
     #[test]
     fn an_ml_dsa_method_is_listed_first_in_every_relationship() {
         let mut doc = DidDocument::new("did:tenzro:human:alice");
-        let classical = |n: &str| VerificationMethod {
+        let external = |n: &str| VerificationMethod {
             id: format!("did:tenzro:human:alice#{n}"),
             controller: "did:tenzro:human:alice".to_string(),
             method_type: "Ed25519VerificationKey2020".to_string(),
@@ -271,10 +289,10 @@ mod tests {
                 VerificationPurpose::AssertionMethod,
             ],
         };
-        doc.add_verification_method(classical("key-1"));
-        assert!(!doc.has_post_quantum_method());
+        doc.add_verification_method(external("key-1"));
+        assert!(!doc.has_ml_dsa_65_method());
         doc.add_verification_method(VerificationMethod::ml_dsa_65(
-            "did:tenzro:human:alice#pq-key-1",
+            "did:tenzro:human:alice#key-ml-dsa",
             "did:tenzro:human:alice",
             &[7u8; 32],
             vec![
@@ -282,18 +300,18 @@ mod tests {
                 VerificationPurpose::AssertionMethod,
             ],
         ));
-        doc.add_verification_method(classical("key-2"));
+        doc.add_verification_method(external("key-2"));
 
-        assert!(doc.has_post_quantum_method());
+        assert!(doc.has_ml_dsa_65_method());
         assert_eq!(
             doc.verification_method[0].method_type,
             ML_DSA_65_METHOD_TYPE
         );
-        assert_eq!(doc.authentication[0], "did:tenzro:human:alice#pq-key-1");
-        assert_eq!(doc.assertion_method[0], "did:tenzro:human:alice#pq-key-1");
+        assert_eq!(doc.authentication[0], "did:tenzro:human:alice#key-ml-dsa");
+        assert_eq!(doc.assertion_method[0], "did:tenzro:human:alice#key-ml-dsa");
         assert_eq!(doc.authentication.len(), 3);
         let preferred = doc.preferred_authentication_method().unwrap();
-        assert!(preferred.is_post_quantum());
+        assert!(preferred.is_ml_dsa_65());
     }
 
     #[test]
@@ -356,7 +374,7 @@ mod tests {
         // Deserialize and verify
         let parsed: DidDocument = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.id, "did:tenzro:human:alice-uuid");
-        assert_eq!(parsed.context.len(), 3);
+        assert_eq!(parsed.context.len(), 2);
         assert_eq!(parsed.verification_method.len(), 1);
         assert_eq!(parsed.authentication.len(), 1);
     }

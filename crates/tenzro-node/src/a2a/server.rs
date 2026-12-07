@@ -1987,8 +1987,9 @@ pub(crate) mod tests {
         })
         .await
         .expect("node");
-        let id: Arc<dyn tenzro_crypto::composite::HybridSigner> =
-            Arc::new(tenzro_crypto::testing::TestHybridSigner::p256_only(41));
+        node.init_storage().await.expect("storage");
+        let id: Arc<dyn tenzro_crypto::account_signature::AccountSigner> =
+            Arc::new(tenzro_crypto::testing::TestAccountSigner::new(41));
         node.set_record_signer(tenzro_crypto::batch::ImmediateRecordSigner::new(id));
         let alice = TestSender::new(&format!("did:tenzro:machine:{}", hex::encode([0xa1; 32])));
         let bob = TestSender::new(&format!("did:tenzro:machine:{}", hex::encode([0xb0; 32])));
@@ -2644,8 +2645,8 @@ pub(crate) mod tests {
         })
         .await
         .expect("node");
-        let id: Arc<dyn tenzro_crypto::composite::HybridSigner> =
-            Arc::new(tenzro_crypto::testing::TestHybridSigner::p256_only(40));
+        let id: Arc<dyn tenzro_crypto::account_signature::AccountSigner> =
+            Arc::new(tenzro_crypto::testing::TestAccountSigner::new(40));
         node.set_record_signer(tenzro_crypto::batch::ImmediateRecordSigner::new(id));
         let state = build_a2a_state(
             Arc::new(node),

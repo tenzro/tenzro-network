@@ -344,8 +344,11 @@ pub(crate) async fn handle_list_providers(
     let now = chrono::Utc::now().timestamp_millis();
     let chain = crate::rpc::chain_state_of(node);
 
-    let (served, key_required_models) =
-        crate::visibility_rpc::announced_models(&node.served_models, node.visibility());
+    let (served, key_required_models) = crate::visibility_rpc::announced_models(
+        &node.served_models,
+        node.visibility(),
+        &node.public_guard(),
+    );
     if !served.is_empty() {
         let endpoint = node
             .iroh_resolver()
@@ -569,8 +572,11 @@ pub(crate) async fn handle_quote_inference(
     let chain = crate::rpc::chain_state_of(node);
 
     let mut offers = Vec::new();
-    let (served, _) =
-        crate::visibility_rpc::announced_models(&node.served_models, node.visibility());
+    let (served, _) = crate::visibility_rpc::announced_models(
+        &node.served_models,
+        node.visibility(),
+        &node.public_guard(),
+    );
     if served.iter().any(|m| m == model)
         && crate::verifiable_inference::offered_levels(node).contains(&level)
     {

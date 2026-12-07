@@ -16,7 +16,7 @@ Status: early (0.1.0). It is not a port of the Rust or TypeScript SDKs.
 | `GetBalanceAsync(address)` | `eth_getBalance` (latest) |
 | `CallAsync(method, params)` | any JSON-RPC method, raw result |
 
-Signing: `Composite` builds the composite message representative and account address Tenzro keys use, and `P256Signer` (an `ISigner`) makes the P-256 leg with any `ECDsa` key; on Windows `P256Signer.OpenOrCreatePlatformKey(name)` keeps that key in the TPM through the Microsoft Platform Crypto Provider; that path has not yet been run against a real TPM. It makes no ML-DSA-65 leg, which transactions and payment authorizations need, and nothing sends transactions yet.
+Signing: `AccountSigning` builds the ML-DSA-65 message representative and account address Tenzro keys use and verifies a signature; `MlDsaSigner` (an `ISigner`, `net10.0` only, needs a platform with ML-DSA) signs with a key made from a 32-byte seed. A passkey or a TPM only unlocks or unseals that seed; neither signs for the account. Nothing sends transactions yet.
 
 Targets: `net10.0` and `netstandard2.1`. Only `net10.0` is exercised by tests; `netstandard2.1` compiles but has not been run.
 
@@ -57,6 +57,6 @@ Live tests report as passed when `TENZRO_RPC_URL` is unset (xUnit 2 cannot skip 
 
 ## Not included yet
 
-Transactions, the ML-DSA-65 leg, `/status` REST (served on a different port than JSON-RPC), websockets, NuGet.org package.
+Transactions, the SLH-DSA leg of root objects, `/status` REST (served on a different port than JSON-RPC), websockets, NuGet.org package.
 
 License: Apache-2.0.

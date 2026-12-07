@@ -86,13 +86,13 @@ pub struct VerifyTeeAttestationRequest {
 pub struct VerifyTransactionRequest {
     /// Hex-encoded transaction hash (the signed message).
     pub tx_hash: String,
-    /// The sender's hardware P-256 key, x || y (64 bytes hex).
+    /// The sender's ML-DSA-65 account key (1952 bytes hex).
     pub sender: String,
-    /// The composite signature: `{classical: {form, ...}, pq?}`.
-    pub signature: tenzro_crypto::composite::CompositeSignature,
-    /// The ML-DSA-65 key the sender's account enrolled (1952 bytes hex), when
-    /// it enrolled one; the ML-DSA-65 leg is then required.
-    pub ml_dsa_public_key: Option<String>,
+    /// The account signature: `{ml_dsa, slh_dsa?}`, hex.
+    pub signature: tenzro_crypto::account_signature::AccountSignature,
+    /// The SLH-DSA key the sender's account enrolled (48 bytes hex), when it
+    /// enrolled one; an SLH-DSA leg on the signature is checked against it.
+    pub slh_dsa_public_key: Option<String>,
     /// Hex-encoded transaction data.
     pub data: Option<String>,
 }

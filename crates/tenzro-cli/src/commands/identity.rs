@@ -153,7 +153,7 @@ pub struct IdentityRegisterCmd {
     #[arg(long, required_if_eq("identity_type", "machine"))]
     controller: Option<String>,
 
-    /// Machine P-256 public key, hex x || y from its TPM or Secure Enclave
+    /// Machine ML-DSA-65 public key (hex) from its TPM or Secure Enclave
     #[arg(long, required_if_eq("identity_type", "machine"))]
     public_key: Option<String>,
 
@@ -193,7 +193,7 @@ pub(crate) const REGISTER_MACHINE_METHOD: &str = "tenzro_registerMachineIdentity
 /// controller and draws on its admission quota, so the node refuses it
 /// without that envelope.
 pub(crate) fn controller_signed_machine_request(
-    signer: &impl tenzro_crypto::composite::HybridSigner,
+    signer: &impl tenzro_crypto::account_signature::AccountSigner,
     controller: &str,
     public_key: &str,
     capabilities: &str,
@@ -843,7 +843,7 @@ impl IdentityRevokeToCmd {
 }
 
 /// Change an identity's keys on its root's authority. The change is JSON:
-/// `{"update":{"version":2,"ed25519":"<hex>","ml_dsa":"<hex>","next_commitment":null}}`
+/// `{"update":{"version":2,"ml_dsa":"<hex>","next_commitment":null}}`
 /// records the identity's next key (optionally committing to the one after
 /// it), `{"compromised":{"version":1}}` declares a recorded key compromised
 /// from now on, and `{"revoke_delegation":{"delegation_id":"<hex>"}}` revokes
@@ -890,11 +890,7 @@ fn unsigned_approval() -> tenzro_types::agent_terms::AgentTermsApproval {
         account: Vec::new(),
         nonce: [0; 16],
         root_public_key: Vec::new(),
-        signature: tenzro_types::account_signature::CompositeSignature::classical(
-            tenzro_types::account_signature::ClassicalProof::Raw {
-                signature: Vec::new(),
-            },
-        ),
+        signature: tenzro_types::account_signature::AccountSignature::default(),
     }
 }
 
@@ -1087,8 +1083,8 @@ pub enum IdentityRpcCommand {
     Service(IdentityServiceCmd),
     /// Show the service entries of a DID's document from consensus state (tenzro_getDidServices)
     Services(IdentityServicesCmd),
-    /// Hand the identity to a hardware ML-DSA-65 key (tenzro_rotateIdentityToPq)
-    RotateToPq(IdentityRotateToPqRpcCmd),
+    /// Replace the key of an identity root (tenzro_rotateIdentityKey)
+    RotateKey(IdentityRotateKeyCmd),
 }
 
 impl IdentityRpcCommand {
@@ -1102,7 +1098,7 @@ impl IdentityRpcCommand {
             Self::Service(cmd) => cmd.execute().await,
             Self::Services(cmd) => cmd.execute().await,
             Self::Update(cmd) => cmd.execute().await,
-            Self::RotateToPq(cmd) => cmd.execute().await,
+            Self::RotateKey(cmd) => cmd.execute().await,
         }
     }
 }
@@ -1398,67 +1394,59 @@ impl IdentityServicesCmd {
     }
 }
 
-/// Hand an identity's authority to this machine's hardware ML-DSA-65 key. The
-/// P-256 key the DID derives from signs the rotation, and the new key signs it
-/// to prove possession. Both are held in hardware; a machine whose hardware
-/// cannot hold an ML-DSA-65 key is refused.
+/// Replace the key of an identity root with another account key of this
+/// machine. The rotation names the key being replaced and the new key, and
+/// both keys sign it with ML-DSA-65 and SLH-DSA: an identity root is a
+/// long-lived object, so a key without an SLH-DSA key cannot rotate one.
 #[derive(Debug, clap::Parser)]
-pub struct IdentityRotateToPqRpcCmd {
+pub struct IdentityRotateKeyCmd {
     /// The DID to rotate
     #[arg(long)]
     did: String,
     /// The rotation's sequence number: one more than the last rotation (1 for the first)
     #[arg(long, default_value_t = 1)]
     sequence: u64,
-    /// The hardware key namespace of the signing account
+    /// The hardware key namespace of the key in force, the one being replaced
     #[arg(long, default_value = "client")]
     key_namespace: String,
+    /// The hardware key namespace of the new key
+    #[arg(long)]
+    new_key_namespace: String,
     /// RPC endpoint
     #[arg(long, default_value = "http://127.0.0.1:8545")]
     rpc: String,
 }
 
-impl IdentityRotateToPqRpcCmd {
+impl IdentityRotateKeyCmd {
     pub async fn execute(&self) -> anyhow::Result<()> {
-        use tenzro_identity::pq_rotation::{PqKeyBackend, PqRotation};
-        let label = format!("client/{}/ml-dsa-65", self.key_namespace);
-        let pq = tenzro_device_key::signer::open_or_create_ml_dsa(
-            &label,
-            tenzro_types::signature_scheme::SignatureScheme::MlDsa65P256,
-        )
-        .map_err(|e| anyhow::anyhow!("the new ML-DSA-65 key: {e}"))?;
-        let backend = match pq.backend() {
-            tenzro_device_key::HardwareBackend::Tpm => PqKeyBackend::Tpm,
-            tenzro_device_key::HardwareBackend::SecureEnclave => PqKeyBackend::SecureEnclave,
+        use tenzro_crypto::account_signature::AccountSigner as _;
+        use tenzro_identity::key_rotation::{KeyBackend, KeyRotation};
+        let replaced = crate::keystore::client_signer(&self.key_namespace)?;
+        let new = crate::keystore::client_signer(&self.new_key_namespace)?;
+        for (what, signer) in [("key in force", &replaced), ("new key", &new)] {
+            if signer.public_key().slh_dsa.is_none() {
+                anyhow::bail!(
+                    "the {what} has no SLH-DSA key: a rotation of an identity root is signed \
+                     with ML-DSA-65 and SLH-DSA by both keys, and this machine's hardware \
+                     signer derives no SLH-DSA-SHAKE-192s key"
+                );
+            }
+        }
+        let backend = match new.backend() {
+            tenzro_device_key::HardwareBackend::Tpm => KeyBackend::Tpm,
+            tenzro_device_key::HardwareBackend::SecureEnclave => KeyBackend::SecureEnclave,
             tenzro_device_key::HardwareBackend::RemoteTpm => {
-                anyhow::bail!("an ML-DSA-65 key is not held through a remote TPM")
+                anyhow::bail!("an identity key is not held through a remote TPM")
             }
             tenzro_device_key::HardwareBackend::AndroidKeystore => {
-                anyhow::bail!("an ML-DSA-65 key is not held in the Android Keystore by this build")
+                anyhow::bail!("an identity key is not held in the Android Keystore by this build")
             }
         };
-        let new_pq_key = pq
-            .verifying_key()
-            .map_err(|e| anyhow::anyhow!("reading the ML-DSA-65 key: {e}"))?;
-        let statement = PqRotation::statement(&self.did, &new_pq_key, backend, self.sequence);
-        let new_key_signature = pq
-            .sign(tenzro_crypto::pq::context::PQ_ROTATION, &statement)
-            .map_err(|e| anyhow::anyhow!("signing with the ML-DSA-65 key: {e}"))?;
-        let (_, authority_signature, _) =
-            crate::keystore::sign_p256(&self.key_namespace, &statement)?;
+        let rotation = KeyRotation::sign(&self.did, &replaced, &new, backend, self.sequence)
+            .map_err(|e| anyhow::anyhow!("signing the rotation: {e}"))?;
         let rpc = crate::rpc::RpcClient::new(&self.rpc);
         let result: serde_json::Value = rpc
-            .call(
-                "tenzro_rotateIdentityToPq",
-                serde_json::json!({
-                    "did": self.did,
-                    "new_pq_key": hex::encode(&new_pq_key),
-                    "backend": backend.as_str(),
-                    "sequence": self.sequence,
-                    "authority_signature": hex::encode(authority_signature),
-                    "new_key_signature": hex::encode(new_key_signature),
-                }),
-            )
+            .call("tenzro_rotateIdentityKey", serde_json::to_value(&rotation)?)
             .await?;
         crate::output::print_json(&result)
     }
@@ -1467,8 +1455,8 @@ impl IdentityRotateToPqRpcCmd {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tenzro_crypto::composite::HybridSigner as _;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::account_signature::AccountSigner as _;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
     use tenzro_identity::envelope::{
         TenzroDidEnvelope, params_hash, request_binding, verify_envelope_with_key,
     };
@@ -1480,7 +1468,7 @@ mod tests {
     /// own envelope verifier reads it.
     #[test]
     fn a_machine_registration_carries_the_controllers_envelope() {
-        let controller = TestHybridSigner::p256_only(0x41);
+        let controller = TestAccountSigner::new(0x41);
         let request = controller_signed_machine_request(
             &controller,
             CONTROLLER,
@@ -1497,11 +1485,11 @@ mod tests {
         assert_eq!(env.did, CONTROLLER);
         assert_eq!(env.method, REGISTER_MACHINE_METHOD);
         assert_eq!(env.params_hash, params_hash(&request_binding(&request)));
-        verify_envelope_with_key(&env, &controller.public_key().p256)
+        verify_envelope_with_key(&env, &controller.public_key().ml_dsa)
             .expect("the controller's key verifies it");
-        let other = TestHybridSigner::p256_only(0x43);
+        let other = TestAccountSigner::new(0x43);
         assert!(
-            verify_envelope_with_key(&env, &other.public_key().p256).is_err(),
+            verify_envelope_with_key(&env, &other.public_key().ml_dsa).is_err(),
             "no other key verifies it"
         );
 
@@ -1698,7 +1686,7 @@ mod identity_keys_tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("approval.json");
         let mut approval = unsigned_approval();
-        approval.root_public_key = vec![3; 64];
+        approval.root_public_key = vec![3; 1952];
         std::fs::write(&file, serde_json::to_vec(&approval).unwrap()).unwrap();
         let approved = identity_key_op(did, &revoke, did, Some(&file)).unwrap();
         assert_eq!(approved.target(), op.target());
@@ -1728,9 +1716,13 @@ mod identity_keys_tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("approval.json");
         let mut approval = unsigned_approval();
-        approval.root_public_key = vec![3; 64];
+        approval.root_public_key = vec![3; 1952];
         std::fs::write(&file, serde_json::to_vec(&approval).unwrap()).unwrap();
         assert!(succession_op(root, root, None, Some(&file)).is_err());
         assert!(succession_op(root, "did:tenzro:human:bb", None, Some(&file)).is_ok());
+        // An approval that names a P-256 key approves nothing.
+        approval.root_public_key = vec![3; 64];
+        std::fs::write(&file, serde_json::to_vec(&approval).unwrap()).unwrap();
+        assert!(succession_op(root, "did:tenzro:human:bb", None, Some(&file)).is_err());
     }
 }

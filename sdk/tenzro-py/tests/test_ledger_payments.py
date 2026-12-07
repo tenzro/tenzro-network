@@ -3,7 +3,7 @@
 import copy
 
 import pytest
-from conftest import fixture
+from conftest import FakeAccountSigner, fixture
 
 from tenzro.payments.ledger import (
     ExpectedPayment,
@@ -120,15 +120,9 @@ class FakeNode:
         raise AssertionError(method)
 
 
-class Signer:
-    def p256_public_key(self):
-        return bytes([3]) * 64
-
-    def ml_dsa_public_key(self):
-        return None
-
-    def sign_composite(self, m_prime):
-        return bytes([1]) * 64, None
+class Signer(FakeAccountSigner):
+    def __init__(self):
+        super().__init__(bytes([3]) * 1952)
 
 
 def test_pay_signs_the_chosen_asset_relays_and_verifies():

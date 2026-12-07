@@ -7,10 +7,10 @@
  */
 import type { RpcClient } from "@tenzro/core";
 import {
-  type HybridSigner,
+  type AccountSigner,
   accountAddress,
-  compositeMessageRepresentative,
-  compositeSignatureJson,
+  messageRepresentative,
+  accountSignatureJson,
 } from "@tenzro/core";
 import type { PaymentChallenge } from "@tenzro/core";
 import {
@@ -27,8 +27,8 @@ import {
   type ResourceInfo,
 } from "./x402";
 
-/** A composite signature in the network's JSON form: the P-256 leg, and the ML-DSA-65 leg when present. */
-type CompositeSignatureJson = { classical: { form: string; signature: string }; pq?: string };
+/** An account signature in the network's JSON form: the ML-DSA-65 signature, and the SLH-DSA leg when present. */
+type AccountSignatureJson = { ml_dsa: string; slh_dsa?: string };
 
 /** Pays requirements it supports, returning the payload's `payload` field. */
 export interface Payer {
@@ -120,7 +120,7 @@ export class AgentChannelPayer implements Payer {
     const signed = (await this.rpc.call("tenzro_agentVoucher", {
       channel_id: this.channelId,
       cumulative_amount: next.toString(),
-    })) as { voucher: { signature: CompositeSignatureJson; agent: { agent_did: string; machine_did: string; as_of_ms: number } } };
+    })) as { voucher: { signature: AccountSignatureJson; agent: { agent_did: string; machine_did: string; as_of_ms: number } } };
     this.cumulative = next;
     return agentVoucherCredential(r, this.channelId, next, charge, signed.voucher, globalThis.crypto.randomUUID());
   }
@@ -132,7 +132,7 @@ export function agentVoucherCredential(
   channelId: string,
   cumulative: bigint,
   charge: bigint,
-  voucher: { signature: CompositeSignatureJson; agent: { agent_did: string; machine_did: string; as_of_ms: number } },
+  voucher: { signature: AccountSignatureJson; agent: { agent_did: string; machine_did: string; as_of_ms: number } },
   credentialId: string,
 ): Record<string, unknown> {
   return {
@@ -154,7 +154,7 @@ export function agentVoucherCredential(
   };
 }
 
-/** Context of the composite signature over a payment authorization. */
+/** Context of the account signature over a payment authorization. */
 export const PAYMENT_AUTHORIZATION_CONTEXT = new TextEncoder().encode("tenzro/payment/authorization");
 
 const hexOf = (b: Uint8Array): string => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
@@ -205,10 +205,10 @@ function tenzroAddress(value: string): Uint8Array {
 /**
  * The account a payer pays from: `account` (20 or 32 bytes of hex) when the
  * caller names one, such as the shared account a wallet's linked passkeys
- * act for, otherwise the account the signer's P-256 key names.
+ * act for, otherwise the account the signer's ML-DSA-65 key names.
  */
-async function payingAccount(signer: HybridSigner, account?: string): Promise<Uint8Array> {
-  return account === undefined ? accountAddress(signer.p256PublicKey()) : tenzroAddress(account);
+async function payingAccount(signer: AccountSigner, account?: string): Promise<Uint8Array> {
+  return account === undefined ? accountAddress(signer.mlDsaPublicKey()) : tenzroAddress(account);
 }
 
 /** The fields a payment authorization covers. */
@@ -289,11 +289,11 @@ async function authorizationPreimage(f: AuthorizationFields): Promise<Uint8Array
 
 /**
  * The message a payer signs to authorize `maxAmount` against a
- * `tenzro-hybrid` requirement for `resourceUrl`, exactly as the facilitator
+ * `tenzro-mldsa65` requirement for `resourceUrl`, exactly as the facilitator
  * rebuilds it: the chain, the challenge id, payer and payee, the ceiling, the
  * asset, and the request digest of the resource.
  */
-export async function hybridAuthorizationMessage(
+export async function accountAuthorizationMessage(
   r: PaymentRequirement,
   resourceUrl: string,
   payer: Uint8Array,
@@ -355,18 +355,18 @@ export interface PaymentCredential {
   payer_address: string;
   amount: bigint;
   asset: string;
-  signature: ReturnType<typeof compositeSignatureJson>;
+  signature: ReturnType<typeof accountSignatureJson>;
   extra: Record<string, string>;
 }
 
 /**
- * Sign a credential for `challenge` with the payer's hardware key. The charge
+ * Sign a credential for `challenge` with the payer's ML-DSA-65 hardware key. The charge
  * is the challenge amount; `maxAmount` is the ceiling signed (defaults to the
  * charge), recorded as `upto_max` when above it (a metered credential).
  */
 export async function signChallengeCredential(
   challenge: PaymentChallenge,
-  signer: HybridSigner,
+  signer: AccountSigner,
   payerDid: string = "",
   maxAmount?: bigint,
   account?: string,
@@ -374,11 +374,11 @@ export async function signChallengeCredential(
   const amount = BigInt(challenge.amount);
   const ceiling = maxAmount ?? amount;
   if (ceiling < amount) throw new Error(`maxAmount ${ceiling} is below the challenge amount ${amount}`);
-  const publicKey = signer.p256PublicKey();
+  const publicKey = signer.mlDsaPublicKey();
   const payer = await payingAccount(signer, account);
   const message = await challengeAuthorizationMessage(challenge, payer, ceiling);
-  const mPrime = await compositeMessageRepresentative(PAYMENT_AUTHORIZATION_CONTEXT, message);
-  const [signature, pqSignature] = await signer.signComposite(mPrime);
+  const mPrime = await messageRepresentative(PAYMENT_AUTHORIZATION_CONTEXT, message);
+  const legs = await signer.signAccount(mPrime);
   const extra: Record<string, string> = { public_key: hexOf(publicKey) };
   if (ceiling !== amount) extra["upto_max"] = ceiling.toString();
   return {
@@ -389,37 +389,37 @@ export async function signChallengeCredential(
     payer_address: hexOf(payer),
     amount,
     asset: challenge.asset,
-    signature: compositeSignatureJson(signature, pqSignature),
+    signature: accountSignatureJson(legs),
     extra,
   };
 }
 
-/** A payer paying `tenzro-hybrid` requirements with its hardware key. */
-export class HybridPayer implements Payer {
+/** A payer paying `tenzro-mldsa65` requirements with its hardware key. */
+export class AccountPayer implements Payer {
   /**
    * @param signer the payer's hardware signer
    * @param payerDid the payer's DID, when one stands behind the key
-   * @param account the account paid from, 20 or 32 bytes of hex: a passkey
-   *   account whose keystore links the signer's passkey; by default the
-   *   account the signer's P-256 key names
+   * @param account the account paid from, 20 or 32 bytes of hex: an account
+   *   whose keystore holds the signer's key; by default the account the
+   *   signer's ML-DSA-65 key names
    */
   constructor(
-    private readonly signer: HybridSigner,
+    private readonly signer: AccountSigner,
     private readonly payerDid: string = "",
     private readonly account?: string,
   ) {}
 
   supports(r: PaymentRequirement): boolean {
-    return r.scheme === "tenzro-hybrid" && /^tenzro:\d+$/.test(r.network);
+    return r.scheme === "tenzro-mldsa65" && /^tenzro:\d+$/.test(r.network);
   }
 
   async pay(r: PaymentRequirement, resource: ResourceInfo): Promise<unknown> {
-    const publicKey = this.signer.p256PublicKey();
+    const publicKey = this.signer.mlDsaPublicKey();
     const payer = await payingAccount(this.signer, this.account);
     const amount = BigInt(r.amount);
-    const message = await hybridAuthorizationMessage(r, resource.url, payer, amount);
-    const mPrime = await compositeMessageRepresentative(PAYMENT_AUTHORIZATION_CONTEXT, message);
-    const [signature, pqSignature] = await this.signer.signComposite(mPrime);
+    const message = await accountAuthorizationMessage(r, resource.url, payer, amount);
+    const mPrime = await messageRepresentative(PAYMENT_AUTHORIZATION_CONTEXT, message);
+    const legs = await this.signer.signAccount(mPrime);
     return {
       credential_id: globalThis.crypto.randomUUID(),
       challenge_id: challengeIdOf(r) ?? "",
@@ -428,7 +428,7 @@ export class HybridPayer implements Payer {
       payer_address: hexOf(payer),
       amount,
       asset: r.asset,
-      signature: compositeSignatureJson(signature, pqSignature),
+      signature: accountSignatureJson(legs),
       extra: { public_key: hexOf(publicKey) },
     };
   }

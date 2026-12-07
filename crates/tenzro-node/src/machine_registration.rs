@@ -37,7 +37,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
 use tenzro_types::transaction::TransactionType;
 use tokio::time::Instant;
 
@@ -161,30 +161,31 @@ fn backoff(failures: u32) -> Duration {
 /// transaction. The same registration `tenzro validator register-machine`
 /// builds.
 pub fn registration(
-    signer: &dyn HybridSigner,
+    signer: &dyn AccountSigner,
     wallet: [u8; 32],
     metadata: BTreeMap<String, String>,
 ) -> Result<(String, TransactionType), String> {
-    use tenzro_types::account_signature::{ClassicalProof, CompositeSignature};
+    use tenzro_types::account_signature::AccountSignature;
     use tenzro_types::identity::{RegisterIdentityPayload, RegistrationProof};
 
     let public = signer.public_key().clone();
-    let sec1 = [&[0x04u8][..], &public.p256].concat();
-    let did = tenzro_types::did_derivation::machine_did(&sec1);
+    let identity_key = public.ml_dsa.clone();
+    let did = tenzro_types::did_derivation::machine_did(&identity_key);
     let mut payload = RegisterIdentityPayload {
         did: did.clone(),
         identity_type: "machine".into(),
         display_name: "machine root".into(),
-        controller_pubkey: sec1,
-        key_type: "P-256".into(),
+        controller_pubkey: identity_key,
+        key_type: "ML-DSA-65".into(),
         wallet_id: format!("0x{}", hex::encode(wallet)),
         wallet_address: tenzro_types::primitives::Address::new(wallet),
-        pq_verifying_key: public.pq.clone().unwrap_or_default(),
+        slh_dsa_verifying_key: public
+            .slh_dsa
+            .clone()
+            .ok_or("an identity root registers with its SLH-DSA key; this signer has none")?,
         metadata,
         proof: RegistrationProof::Hardware {
-            signature: CompositeSignature::classical(ClassicalProof::Raw {
-                signature: Vec::new(),
-            }),
+            signature: AccountSignature::new(Vec::new()),
         },
     };
     let statement = tenzro_types::identity::registration_statement(&payload);
@@ -207,7 +208,7 @@ pub fn registration(
             key_type: payload.key_type,
             wallet_id: payload.wallet_id,
             wallet_address: payload.wallet_address,
-            pq_verifying_key: payload.pq_verifying_key,
+            slh_dsa_verifying_key: payload.slh_dsa_verifying_key,
             metadata: payload.metadata,
             proof: payload.proof,
         },
@@ -217,7 +218,7 @@ pub fn registration(
 /// The TPM attestation a machine root records with its registration, so the
 /// chain admits the TPM under the machine's one identity.
 fn attestation_metadata(
-    signer: &tenzro_device_key::HardwareHybridSigner,
+    signer: &tenzro_device_key::HardwareAccountSigner,
     did: &str,
     identity_key: &[u8],
 ) -> Result<BTreeMap<String, String>, AttestError> {
@@ -244,7 +245,7 @@ fn attestation_metadata(
 /// its key does not attest for it or the TPM failed [`ATTESTATION_ATTEMPTS`]
 /// times (the node attaches it later if it can).
 fn registration_metadata(
-    signer: &tenzro_device_key::HardwareHybridSigner,
+    signer: &tenzro_device_key::HardwareAccountSigner,
     did: &str,
     identity_key: &[u8],
     failures: u32,
@@ -267,7 +268,7 @@ fn registration_metadata(
 /// TPM that holds its identity key: this machine's, or the one of the
 /// machine that holds the key for it.
 fn attest(
-    signer: &tenzro_device_key::HardwareHybridSigner,
+    signer: &tenzro_device_key::HardwareAccountSigner,
     did: &str,
     identity_key: &[u8],
     nonce: [u8; 32],
@@ -317,15 +318,26 @@ fn local_attestation(
 }
 
 /// Whether the identity key `signer` holds is in another machine's TPM.
-fn held_elsewhere(signer: &tenzro_device_key::HardwareHybridSigner) -> bool {
+fn held_elsewhere(signer: &tenzro_device_key::HardwareAccountSigner) -> bool {
     signer.backend() == tenzro_device_key::HardwareBackend::RemoteTpm
 }
 
 /// Whether a TPM stands behind `signer`: this machine's, on a platform that
 /// has one, or the one of the machine that holds the key. A Secure Enclave
 /// has no attestation for a machine root to record.
-fn tpm_backed(signer: &tenzro_device_key::HardwareHybridSigner) -> bool {
+fn tpm_backed(signer: &tenzro_device_key::HardwareAccountSigner) -> bool {
     held_elsewhere(signer) || cfg!(any(target_os = "linux", windows))
+}
+
+/// Opens this machine's identity key as an identity root holds it: the
+/// ML-DSA-65 key its machine DID derives from with the SLH-DSA-SHAKE-192s
+/// key beside it. A root registers with both keys and signs with both legs,
+/// so the key opened without the second one builds no registration.
+pub fn identity_signer() -> Result<tenzro_device_key::HardwareAccountSigner, String> {
+    tenzro_device_key::HardwareAccountSigner::open_or_create_with_slh_dsa(
+        tenzro_types::did_derivation::MACHINE_KEY_LABEL,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Registers this node's machine identity, as soon as the chain has
@@ -342,13 +354,7 @@ pub fn spawn(node: Arc<TenzroNode>) {
         let Ok(wallet) = <[u8; 32]>::try_from(submitter.address().as_bytes()) else {
             return;
         };
-        let signer = match tokio::task::spawn_blocking(|| {
-            tenzro_device_key::HardwareHybridSigner::open_or_create(
-                tenzro_types::did_derivation::MACHINE_KEY_LABEL,
-            )
-            .map_err(|e| e.to_string())
-        })
-        .await
+        let signer = match tokio::task::spawn_blocking(identity_signer).await
         {
             Ok(Ok(signer)) => Arc::new(signer),
             Ok(Err(e)) => {
@@ -361,8 +367,8 @@ pub fn spawn(node: Arc<TenzroNode>) {
             }
         };
         let did = {
-            let sec1 = [&[0x04u8][..], &signer.public_key().p256].concat();
-            tenzro_types::did_derivation::machine_did(&sec1)
+            let identity_key = signer.public_key().ml_dsa.clone();
+            tenzro_types::did_derivation::machine_did(&identity_key)
         };
         let observe = {
             let (node, did) = (node.clone(), did.clone());
@@ -374,9 +380,9 @@ pub fn spawn(node: Arc<TenzroNode>) {
                 let (signer, submitter) = (signer.clone(), submitter.clone());
                 async move {
                     let tx = tokio::task::spawn_blocking(move || {
-                        let sec1 = [&[0x04u8][..], &signer.public_key().p256].concat();
-                        let did = tenzro_types::did_derivation::machine_did(&sec1);
-                        let metadata = registration_metadata(&signer, &did, &sec1, failures)?;
+                        let identity_key = signer.public_key().ml_dsa.clone();
+                        let did = tenzro_types::did_derivation::machine_did(&identity_key);
+                        let metadata = registration_metadata(&signer, &did, &identity_key, failures)?;
                         registration(&*signer, wallet, metadata).map(|(_, tx)| tx)
                     })
                     .await
@@ -466,7 +472,7 @@ where
 /// keep the gas.
 async fn attach_attestation(
     node: &Arc<TenzroNode>,
-    signer: Arc<tenzro_device_key::HardwareHybridSigner>,
+    signer: Arc<tenzro_device_key::HardwareAccountSigner>,
     submitter: Arc<crate::payment_rails::LedgerSubmitter>,
     did: String,
 ) {
@@ -496,7 +502,7 @@ async fn attach_attestation(
                         &*signer,
                         wallet.as_bytes(),
                         nonce,
-                        |did, sec1, challenge| match attest(&signer, did, sec1, challenge) {
+                        |did, identity_key, challenge| match attest(&signer, did, identity_key, challenge) {
                             Ok(att) => {
                                 attested = Some(att.clone());
                                 Ok(att)
@@ -557,7 +563,7 @@ pub const ATTACH_GAS: u64 = 300_000;
 /// identity key is `signer`, sent by `sender` at `account_nonce`: `attest`
 /// quotes the chain challenge for that nonce (DID, identity key, challenge).
 pub fn attachment(
-    signer: &dyn HybridSigner,
+    signer: &dyn AccountSigner,
     sender: &[u8],
     account_nonce: u64,
     attest: impl FnOnce(
@@ -566,10 +572,10 @@ pub fn attachment(
         [u8; 32],
     ) -> Result<tenzro_tee::tpm_attest::MachineAttestation, String>,
 ) -> Result<TransactionType, String> {
-    let sec1 = [&[0x04u8][..], &signer.public_key().p256].concat();
-    let did = tenzro_types::did_derivation::machine_did(&sec1);
+    let identity_key = signer.public_key().ml_dsa.clone();
+    let did = tenzro_types::did_derivation::machine_did(&identity_key);
     let challenge = tenzro_types::identity::attach_attestation_nonce(&did, sender, account_nonce);
-    let att = attest(&did, &sec1, challenge)?;
+    let att = attest(&did, &identity_key, challenge)?;
     let attestation = serde_json::to_string(&att).map_err(|e| e.to_string())?;
     let statement = tenzro_types::identity::attach_attestation_statement(&did, &attestation);
     let signature = signer
@@ -716,8 +722,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_refused_submission_is_retried_with_growing_delays_until_it_lands() {
-        // The key enrolment is pending for the first three attempts, as it is
-        // on a node that has only just started finalizing.
+        // The submission is refused for the first three attempts, as it is on
+        // a node that has only just started finalizing.
         let chain = Chain::new(0, 1);
         let attempts = Arc::new(AtomicU32::new(0));
         let stamps = Arc::new(parking_lot::Mutex::new(Vec::<Instant>::new()));
@@ -735,7 +741,7 @@ mod tests {
                     let n = a.fetch_add(1, Ordering::SeqCst);
                     assert_eq!(failures, n.min(3), "the submitter is told how many failed");
                     if n < 3 {
-                        return Err(crate::payment_rails::PQ_ENROLMENT_PENDING.to_string());
+                        return Err("the node has not finalized a block yet".to_string());
                     }
                     c.submissions.fetch_add(1, Ordering::SeqCst);
                     Ok("0xdef".to_string())
@@ -805,8 +811,8 @@ mod tests {
 
     #[test]
     fn the_registration_is_the_one_the_vm_authorizes() {
-        use tenzro_crypto::composite::testing::TestHybridSigner;
-        let signer = TestHybridSigner::hybrid(7);
+        use tenzro_crypto::account_signature::testing::TestAccountSigner;
+        let signer = TestAccountSigner::with_slh_dsa(7);
         let wallet = [9u8; 32];
         let (did, tx) = registration(&signer, wallet, BTreeMap::new()).unwrap();
         assert!(did.starts_with("did:tenzro:machine:"));
@@ -822,19 +828,43 @@ mod tests {
         };
         assert_eq!(identity_type, "machine");
         assert_eq!(wallet_address.as_bytes(), &wallet[..]);
-        assert_eq!(controller_pubkey[0], 0x04);
+        assert_eq!(controller_pubkey, tenzro_crypto::account_signature::AccountSigner::public_key(&signer).ml_dsa);
         assert!(matches!(
             proof,
             tenzro_types::identity::RegistrationProof::Hardware { .. }
         ));
     }
 
+    /// The key the node opens for its machine identity is the key of an
+    /// identity root: the registration it builds carries the SLH-DSA key the
+    /// chain asks of a root, beside the key the machine DID derives from.
+    #[test]
+    #[cfg_attr(
+        not(windows),
+        ignore = "opens this machine's hardware key (TPM 2.0); run under a TPM emulator with --ignored"
+    )]
+    fn the_identity_key_the_node_opens_registers_as_a_root() {
+        let signer = identity_signer().expect("the machine identity key");
+        let (did, tx) = registration(&signer, [9u8; 32], BTreeMap::new())
+            .expect("a registration built with the key the node opens");
+        let TransactionType::RegisterIdentity {
+            controller_pubkey,
+            slh_dsa_verifying_key,
+            ..
+        } = tx
+        else {
+            panic!("not a RegisterIdentity")
+        };
+        assert_eq!(did, tenzro_types::did_derivation::machine_did(&controller_pubkey));
+        assert_eq!(slh_dsa_verifying_key.len(), 48);
+    }
+
     /// An attach is due only while the registered root carries no TPM
     /// attestation; a record that is absent or unreadable is left alone.
     #[test]
     fn an_attach_is_due_only_for_a_root_without_its_attestation() {
-        use tenzro_crypto::composite::testing::TestHybridSigner;
-        let signer = TestHybridSigner::hybrid(7);
+        use tenzro_crypto::account_signature::testing::TestAccountSigner;
+        let signer = TestAccountSigner::with_slh_dsa(7);
         let (_, tx) = registration(&signer, [9u8; 32], BTreeMap::new()).unwrap();
         let TransactionType::RegisterIdentity {
             did,
@@ -844,7 +874,7 @@ mod tests {
             key_type,
             wallet_id,
             wallet_address,
-            pq_verifying_key,
+            slh_dsa_verifying_key,
             metadata,
             proof,
         } = tx
@@ -859,7 +889,7 @@ mod tests {
             key_type,
             wallet_id,
             wallet_address,
-            pq_verifying_key,
+            slh_dsa_verifying_key,
             metadata,
             proof,
         };
@@ -890,15 +920,15 @@ mod tests {
     /// statement over that DID and attestation.
     #[test]
     fn the_attach_answers_the_challenge_of_the_nonce_it_is_sent_at() {
-        use tenzro_crypto::composite::testing::TestHybridSigner;
-        let signer = TestHybridSigner::hybrid(7);
+        use tenzro_crypto::account_signature::testing::TestAccountSigner;
+        let signer = TestAccountSigner::with_slh_dsa(7);
         let sender = [5u8; 32];
-        let sec1 = [&[0x04u8][..], &signer.public_key().p256].concat();
-        let did = tenzro_types::did_derivation::machine_did(&sec1);
+        let identity_key = signer.public_key().ml_dsa.clone();
+        let did = tenzro_types::did_derivation::machine_did(&identity_key);
         let expected = tenzro_types::identity::attach_attestation_nonce(&did, &sender, 41);
         let tx = attachment(&signer, &sender, 41, |d, key, challenge| {
             assert_eq!(d, did);
-            assert_eq!(key, &sec1[..]);
+            assert_eq!(key, &identity_key[..]);
             assert_eq!(challenge, expected);
             Ok(tenzro_tee::tpm_attest::MachineAttestation {
                 evidence: tenzro_tee::tpm_attest::TpmEvidence {
@@ -922,15 +952,15 @@ mod tests {
         let att: tenzro_tee::tpm_attest::MachineAttestation =
             serde_json::from_str(&op.attestation).unwrap();
         assert_eq!(att.nonce, expected.to_vec());
-        let signature: tenzro_crypto::composite::CompositeSignature =
+        let signature: tenzro_crypto::account_signature::AccountSignature =
             serde_json::from_value(serde_json::to_value(&op.signature).unwrap()).unwrap();
         assert!(
-            tenzro_crypto::composite::verify_composite(
+            tenzro_crypto::account_signature::verify_account_signature(
                 signer.public_key(),
                 SignatureContext::IdentityRegistration,
                 &op.statement(),
                 &signature,
-                tenzro_crypto::composite::PqPolicy::Required,
+                tenzro_crypto::account_signature::SlhDsaPolicy::WhenPresent,
             )
             .is_ok(),
             "the identity key's signature over the attach statement verifies"
@@ -1019,10 +1049,33 @@ mod tests {
             Audit, Grant, KeyStore, Policy, Provider, RemoteTpmSigner, Transport, refusal,
         };
         use tenzro_device_key::{
-            DeviceSignature, HardwareBackend, HardwareHybridSigner, HardwareSigner,
+            DeviceSignature, HardwareBackend, HardwareAccountSigner, HardwareSigner,
         };
 
         const LABEL: &str = "pi-1";
+
+        /// The ML-DSA-65 authority key of a machine, derived in software.
+        struct SoftMlDsa(tenzro_device_key::DerivationRoot);
+        impl tenzro_device_key::signer::HardwareMlDsaSigner for SoftMlDsa {
+            fn backend(&self) -> HardwareBackend {
+                HardwareBackend::RemoteTpm
+            }
+            fn label(&self) -> &str {
+                LABEL
+            }
+            fn scheme(&self) -> tenzro_types::signature_scheme::SignatureScheme {
+                tenzro_types::signature_scheme::SignatureScheme::MlDsa65
+            }
+            fn verifying_key(&self) -> tenzro_device_key::Result<Vec<u8>> {
+                self.0.ml_dsa65_public(LABEL)
+            }
+            fn sign(&self, ctx: &[u8], message: &[u8]) -> tenzro_device_key::Result<Vec<u8>> {
+                // A test leaks the context the derivation API wants to be
+                // static; there are a handful of them.
+                let ctx: &'static [u8] = Box::leak(ctx.to_vec().into_boxed_slice());
+                self.0.ml_dsa65_sign(LABEL, ctx, message)
+            }
+        }
 
         struct Soft(SigningKey);
         impl HardwareSigner for Soft {
@@ -1078,7 +1131,7 @@ mod tests {
         }
 
         /// The identity signer of a machine whose key `holder` holds.
-        fn signer(attests_for: Option<&str>, older: bool) -> HardwareHybridSigner {
+        fn signer(attests_for: Option<&str>, older: bool) -> HardwareAccountSigner {
             let mut provider = Provider::new(
                 Keys,
                 NoAudit,
@@ -1090,7 +1143,7 @@ mod tests {
                             derived: false,
                         },
                     )]),
-                    allowed_prefixes: vec![tenzro_crypto::composite::COMPOSITE_PREFIX.to_vec()],
+                    allowed_prefixes: vec![tenzro_crypto::account_signature::SIGNATURE_PREFIX.to_vec()],
                     allow_prehash: false,
                     per_minute: 10_000,
                     requests_per_minute: 100_000,
@@ -1106,12 +1159,18 @@ mod tests {
                 );
             }
             let p256 = RemoteTpmSigner::open(Holder { provider, older }, LABEL).unwrap();
-            HardwareHybridSigner::from_parts(Box::new(p256), None).unwrap()
+            let ml_dsa = SoftMlDsa(tenzro_device_key::DerivationRoot::for_tests([60; 32]));
+            let slh_dsa = tenzro_device_key::DerivedSlhDsaSigner::on_root(
+                tenzro_device_key::DerivationRoot::for_tests([60; 32]),
+                &HardwareAccountSigner::slh_dsa_label(LABEL),
+            );
+            HardwareAccountSigner::from_parts_with_slh_dsa(Box::new(p256), Box::new(ml_dsa), slh_dsa)
+                .unwrap()
         }
 
-        fn root(signer: &HardwareHybridSigner) -> (String, Vec<u8>) {
-            let sec1 = [&[0x04u8][..], &signer.public_key().p256].concat();
-            (tenzro_types::did_derivation::machine_did(&sec1), sec1)
+        fn root(signer: &HardwareAccountSigner) -> (String, Vec<u8>) {
+            let identity_key = signer.public_key().ml_dsa.clone();
+            (tenzro_types::did_derivation::machine_did(&identity_key), identity_key)
         }
 
         /// The holder's TPM attests the machine root at registration when

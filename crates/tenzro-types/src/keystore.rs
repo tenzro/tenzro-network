@@ -1,39 +1,47 @@
 //! The keystore of a passkey account, held in consensus state.
 //!
-//! A passkey account is the user's devices plus this record on the ledger:
-//! which passkeys may act for the account and how it recovers when they are
-//! lost. Every node holds the same record under the state root, so any linked
-//! device can act through any node, and the account survives every site and
-//! every node that ever served it.
+//! A passkey account is the user's ML-DSA-65 keys plus this record on the
+//! ledger: which keys may act for the account and how it recovers when they
+//! are lost. A passkey is the device that unlocks one of those keys: its PRF
+//! output derives or unwraps the key's seed. The record keeps what is known
+//! of that passkey (relying party, credential id, AAGUID, backup flags) for
+//! sign-in lookup and for counting independent roots of control. That is
+//! evidence about where a key lives, never authority: every approval is an
+//! ML-DSA-65 signature by a key in the record. Every node holds the same
+//! record under the state root, so any linked device can act through any
+//! node, and the account survives every site and every node that ever served
+//! it.
 //!
 //! # Address and genesis
 //!
-//! The account address commits to its first passkey, its identity and a
-//! salt (see [`smart_account_address`]); it never changes when devices
-//! change. Until the first [`KeystoreUpdate`] the record is implied: the
-//! first passkey alone ([`KeystoreRecord::genesis`]). The first update names
-//! that passkey in its [`KeystoreAnchor`], and the anchor is accepted only
-//! when it derives the account, so nobody can claim an address their key
-//! does not derive.
+//! The account address commits to its first key, the id of the passkey that
+//! unlocks it, its identity and a salt (see [`smart_account_address`]); it
+//! never changes when devices change. Until the first [`KeystoreUpdate`] the
+//! record is implied: the first key alone ([`KeystoreRecord::genesis`]). The
+//! first update names that key in its [`KeystoreAnchor`], and the anchor is
+//! accepted only when it derives the account, so nobody can claim an address
+//! their key does not derive.
 //!
 //! # Authority
 //!
-//! Every change is approved by a passkey already in the record, over a
-//! digest that names the chain, the account, the commitment of the record
-//! being changed and the change ([`keystore_digest`]). The same passkey
-//! derives the same account on every chain, so the chain id keeps an
-//! approval made on one chain from applying on another. The commitment moves
-//! with every change, so an approval applies once. Any one linked passkey may
-//! approve; a passkey added while the account holds fewer than
+//! Every change is approved by a key already in the record, over a digest
+//! that names the chain, the account, the commitment of the record being
+//! changed and the change ([`keystore_digest`]). The same key derives the
+//! same account on every chain, so the chain id keeps an approval made on
+//! one chain from applying on another. The commitment moves with every
+//! change, so an approval applies once. Any one linked key may approve; a
+//! key added while the account holds fewer than
 //! [`SPEND_MIN_INDEPENDENT_ROOTS`] independent roots signs at once but counts
-//! as a root only after [`ADD_DEVICE_WAIT_MS`], during which any other
-//! passkey can remove it. Recovery is approved by the account's recovery
-//! signers and completes after a wait any passkey can cancel.
+//! as a root only after [`ADD_DEVICE_WAIT_MS`], during which any other key
+//! can remove it. Recovery is approved by the account's recovery signers and
+//! completes after a wait any key can cancel.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::account_signature::CompositeSignature;
+use crate::account_signature::{
+    AccountSignature, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN,
+};
 use crate::device_binding::{Aaguid, CredentialProvenance, CustodyCredential, independent_roots};
 use crate::remote_grant::hex_bytes;
 
@@ -61,11 +69,11 @@ pub fn valid_rp_id(rp_id: &str) -> bool {
         })
 }
 
-/// Independent roots of control an account needs before its passkeys may
+/// Independent roots of control an account needs before its keys may
 /// spend from it.
 pub const SPEND_MIN_INDEPENDENT_ROOTS: usize = 2;
 
-/// How long a passkey added below [`SPEND_MIN_INDEPENDENT_ROOTS`] waits
+/// How long a key added below [`SPEND_MIN_INDEPENDENT_ROOTS`] waits
 /// before it counts as a root, at genesis: the governed
 /// `keystore.add_device_wait_ms` starts here.
 pub const ADD_DEVICE_WAIT_MS: u64 = 48 * 60 * 60 * 1000;
@@ -80,7 +88,7 @@ pub const RECOVERY_WAIT_KEY_MS: u64 = 48 * 60 * 60 * 1000;
 /// (`keystore.recovery_wait_other_ms`): the longest.
 pub const RECOVERY_WAIT_EMAIL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
-/// Most passkeys one account holds.
+/// Most keys one account holds.
 pub const MAX_CREDENTIALS: usize = 16;
 /// Most recovery signers one account holds.
 pub const MAX_RECOVERY_SIGNERS: usize = 8;
@@ -89,10 +97,10 @@ pub const MAX_CREDENTIAL_ID_LEN: usize = 1023;
 /// Longest label, in bytes.
 pub const MAX_LABEL_LEN: usize = 64;
 
-const RECORD_DOMAIN: &[u8] = b"tenzro/keystore-record/v1";
-const UPDATE_DOMAIN: &[u8] = b"tenzro/keystore-update/v1";
+const RECORD_DOMAIN: &[u8] = b"tenzro/keystore-record/v2";
+const UPDATE_DOMAIN: &[u8] = b"tenzro/keystore-update/v2";
 
-/// The human DID a passkey's P-256 key (`x || y`) derives.
+/// The human DID an ML-DSA-65 key derives.
 pub fn human_did(public_key: &[u8]) -> String {
     format!(
         "did:tenzro:human:{}",
@@ -100,9 +108,9 @@ pub fn human_did(public_key: &[u8]) -> String {
     )
 }
 
-/// The address of the passkey account whose first passkey is
-/// `credential_id` with key `public_key`, as wallet number `salt` of its
-/// identity: the first 20 bytes of
+/// The address of the passkey account whose first key is the ML-DSA-65 key
+/// `public_key`, unlocked by the passkey `credential_id`, as wallet number
+/// `salt` of its identity: the first 20 bytes of
 /// `SHA-256(factory ‖ SHA-256(key ‖ credential id ‖ DID) ‖ salt)`.
 pub fn smart_account_address(public_key: &[u8], credential_id: &[u8], salt: u64) -> [u8; 20] {
     let did = human_did(public_key);
@@ -132,33 +140,35 @@ pub fn credential_index_key(rp_id: &str, credential_id: &[u8]) -> [u8; 32] {
         .into()
 }
 
-/// One passkey that may act for the account. Public material only.
+/// One ML-DSA-65 key that may act for the account, with the record of the
+/// passkey that unlocks it. Public material only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeystoreCredential {
-    /// The relying party the passkey is registered on: any wallet
-    /// provider's domain. Its assertions must carry this RP's `rpIdHash` and
-    /// come from this domain or a subdomain of it.
+    /// The relying party the passkey that unlocks the key is registered on:
+    /// any wallet provider's domain. A sign-in checks that passkey's
+    /// assertions against it as a login factor; it carries no authority.
     pub rp_id: String,
-    /// WebAuthn credential id.
+    /// WebAuthn credential id of the passkey that unlocks the key.
     #[serde(with = "hex_bytes")]
     pub credential_id: Vec<u8>,
-    /// P-256 public key, `x || y`.
+    /// ML-DSA-65 public key, 1952 bytes.
     #[serde(with = "hex_bytes")]
     pub public_key: Vec<u8>,
-    /// Authenticator model, or sync provider for a synced passkey.
+    /// The passkey's authenticator model, or sync provider for a synced
+    /// passkey.
     #[serde(with = "hex_bytes")]
     pub aaguid: Vec<u8>,
-    /// BE: the key may be replicated by a sync provider.
+    /// BE: the passkey may be replicated by a sync provider.
     pub backup_eligible: bool,
-    /// BS: the key was replicated when it was added.
+    /// BS: the passkey was replicated when it was added.
     pub backup_state: bool,
-    /// Block time (ms) from which the passkey counts as a root of control.
+    /// Block time (ms) from which the key counts as a root of control.
     /// Zero: at once. Set by the chain, never by the request.
     pub counts_as_root_from_ms: u64,
     /// The holder's name for the device. Carries no authority.
     pub label: String,
-    /// Block time (ms) the passkey joined the keystore on chain: the
-    /// account's first change for the passkey it derives from. Set by the
+    /// Block time (ms) the key joined the keystore on chain: the
+    /// account's first change for the key it derives from. Set by the
     /// chain, never by the request; zero until then.
     #[serde(default)]
     pub added_at_ms: u64,
@@ -178,20 +188,20 @@ impl KeystoreCredential {
         }
     }
 
-    /// Whether the passkey counts as a root of control at `now_ms`.
+    /// Whether the key counts as a root of control at `now_ms`.
     pub fn counts_at(&self, now_ms: u64) -> bool {
         self.counts_as_root_from_ms <= now_ms
     }
 
     fn check(&self) -> Result<(), &'static str> {
         if !valid_rp_id(&self.rp_id) {
-            return Err("a passkey names its relying party as a lowercase DNS name");
+            return Err("a credential names its passkey's relying party as a lowercase DNS name");
         }
         if self.credential_id.is_empty() || self.credential_id.len() > MAX_CREDENTIAL_ID_LEN {
             return Err("a credential id is 1 to 1023 bytes");
         }
-        if self.public_key.len() != 64 {
-            return Err("a passkey's P-256 key is 64 bytes, x || y");
+        if self.public_key.len() != ML_DSA_65_PUBLIC_KEY_LEN {
+            return Err("a credential's key is a 1952-byte ML-DSA-65 key");
         }
         if self.aaguid.len() != 16 {
             return Err("an AAGUID is 16 bytes");
@@ -225,23 +235,23 @@ impl CustodyCredential for KeystoreCredential {
     }
 }
 
-/// How many of the account's passkeys must approve a change to its
-/// keystore. Under [`SecondFactorPolicy::TwoCredentials`] one passkey alone
+/// How many of the account's keys must approve a change to its
+/// keystore. Under [`SecondFactorPolicy::TwoCredentials`] one key alone
 /// cannot act for the account at all: its transactions and its approvals as
 /// an agent root are refused, and it spends only through user operations
-/// both passkeys sign.
+/// both keys sign.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SecondFactorPolicy {
-    /// Any one passkey approves (default).
+    /// Any one key approves (default).
     #[default]
     SingleCredential,
-    /// Two different passkeys approve.
+    /// Two different keys approve.
     TwoCredentials,
 }
 
 impl SecondFactorPolicy {
-    /// Passkeys that must approve.
+    /// Keys that must approve.
     pub fn required_signatures(&self) -> usize {
         match self {
             Self::SingleCredential => 1,
@@ -283,18 +293,19 @@ impl RecoveryRole {
 /// One key that may approve the account's recovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoverySigner {
-    /// For a passkey, the relying party it is registered on; empty for a TPM
-    /// or Secure Enclave key, which signs in raw form.
+    /// For a key a passkey unlocks, the relying party that passkey is
+    /// registered on; empty for a key held in or sealed to a TPM or Secure
+    /// Enclave.
     pub rp_id: String,
-    /// P-256 key, `x || y`: a passkey, or a TPM or Secure Enclave key.
+    /// ML-DSA-65 public key, 1952 bytes.
     #[serde(with = "hex_bytes")]
     pub public_key: Vec<u8>,
-    /// AAGUID of a passkey; zeros for a TPM or Secure Enclave key.
+    /// AAGUID of the passkey; zeros for a TPM or Secure Enclave key.
     #[serde(with = "hex_bytes")]
     pub aaguid: Vec<u8>,
-    /// BE of a passkey.
+    /// BE of the passkey.
     pub backup_eligible: bool,
-    /// BS of a passkey.
+    /// BS of the passkey.
     pub backup_state: bool,
     /// What the signer is.
     pub role: RecoveryRole,
@@ -305,16 +316,16 @@ pub struct RecoverySigner {
 impl RecoverySigner {
     fn check(&self) -> Result<(), &'static str> {
         if !self.rp_id.is_empty() && !valid_rp_id(&self.rp_id) {
-            return Err("a recovery passkey names its relying party as a lowercase DNS name");
+            return Err("a recovery signer names its passkey's relying party as a lowercase DNS name");
         }
-        if self.public_key.len() != 64 {
-            return Err("a recovery signer's P-256 key is 64 bytes, x || y");
+        if self.public_key.len() != ML_DSA_65_PUBLIC_KEY_LEN {
+            return Err("a recovery signer's key is a 1952-byte ML-DSA-65 key");
         }
         if self.aaguid.len() != 16 {
             return Err("an AAGUID is 16 bytes");
         }
         if self.backup_state && !self.backup_eligible {
-            return Err("a key cannot be backed up without being backup eligible");
+            return Err("a passkey cannot be backed up without being backup eligible");
         }
         if self.label.len() > MAX_LABEL_LEN {
             return Err("a label is at most 64 bytes");
@@ -353,11 +364,11 @@ impl CustodyCredential for RecoverySigner {
 /// The account's one-time recovery code: only a commitment to it is on
 /// chain ([`recovery_code_commitment`]); the code itself is a 32-byte
 /// secret the holder keeps, downloaded or written down. It is off until the
-/// account's passkeys set it. Using it takes two steps so nobody who sees it
-/// can use it first: a claim binding the code to the passkey that will join
+/// account's keys set it. Using it takes two steps so nobody who sees it
+/// can use it first: a claim binding the code to the key that will join
 /// ([`recovery_code_claim`]), sent and paid by another account, then, after
 /// the governed reveal delay and before the claim expires, the code and that
-/// passkey. That starts a recovery any linked passkey can cancel during its
+/// key. That starts a recovery any linked key can cancel during its
 /// wait, and spends the code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryCode {
@@ -367,7 +378,7 @@ pub struct RecoveryCode {
 }
 
 const RECOVERY_CODE_DOMAIN: &[u8] = b"tenzro/keystore/recovery-code/v1";
-const RECOVERY_CLAIM_DOMAIN: &[u8] = b"tenzro/keystore/recovery-claim/v1";
+const RECOVERY_CLAIM_DOMAIN: &[u8] = b"tenzro/keystore/recovery-claim/v2";
 
 /// The commitment the account holds on chain `chain_id` for recovery code
 /// `code`.
@@ -382,7 +393,7 @@ pub fn recovery_code_commitment(chain_id: u64, account: &[u8], code: &[u8]) -> [
 }
 
 /// The claim on chain `chain_id` that binds recovery code `code` to the
-/// passkey `credential`.
+/// key `credential`.
 pub fn recovery_code_claim(
     chain_id: u64,
     account: &[u8],
@@ -404,7 +415,7 @@ pub fn recovery_code_claim(
 /// A recovery the recovery signers approved, waiting out its delay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingRecovery {
-    /// The passkey that replaces the account's passkeys when the recovery
+    /// The key that replaces the account's keys when the recovery
     /// completes, once `feature.recovery_rotation.activation_epoch` is in
     /// force.
     pub credential: KeystoreCredential,
@@ -422,15 +433,15 @@ pub struct KeystoreRecord {
     /// The account address, 20 bytes.
     #[serde(with = "hex_bytes")]
     pub account: Vec<u8>,
-    /// The identity that owns it: the human DID of its first passkey.
+    /// The identity that owns it: the human DID of its first key.
     pub owner_did: String,
     /// Which wallet of that identity this is.
     pub salt: u64,
     /// Zero for the implied genesis record; one more per change.
     pub version: u64,
-    /// The passkeys that may act for the account, ordered by credential id.
+    /// The keys that may act for the account, ordered by credential id.
     pub credentials: Vec<KeystoreCredential>,
-    /// How many passkeys approve a change.
+    /// How many keys approve a change.
     pub policy: SecondFactorPolicy,
     /// The keys that may approve a recovery.
     pub recovery_signers: Vec<RecoverySigner>,
@@ -444,7 +455,7 @@ pub struct KeystoreRecord {
 
 impl KeystoreRecord {
     /// The implied record of an account before its first change: the
-    /// anchor's passkey alone.
+    /// anchor's key alone.
     pub fn genesis(anchor: &KeystoreAnchor) -> Self {
         let address = smart_account_address(&anchor.public_key, &anchor.credential_id, anchor.salt);
         Self {
@@ -482,19 +493,19 @@ impl KeystoreRecord {
             .into()
     }
 
-    /// The passkey with P-256 key `public_key`.
+    /// The credential with ML-DSA-65 key `public_key`.
     pub fn credential_by_key(&self, public_key: &[u8]) -> Option<&KeystoreCredential> {
         self.credentials.iter().find(|c| c.public_key == public_key)
     }
 
-    /// The passkey with id `credential_id`.
+    /// The credential whose passkey has id `credential_id`.
     pub fn credential_by_id(&self, credential_id: &[u8]) -> Option<&KeystoreCredential> {
         self.credentials
             .iter()
             .find(|c| c.credential_id == credential_id)
     }
 
-    /// Independent roots among the passkeys that count at `now_ms`.
+    /// Independent roots among the keys that count at `now_ms`.
     pub fn independent_roots_at(&self, now_ms: u64) -> usize {
         let counting: Vec<&KeystoreCredential> = self
             .credentials
@@ -504,30 +515,30 @@ impl KeystoreRecord {
         independent_roots(&counting)
     }
 
-    /// Whether the account's passkeys may spend at `now_ms`.
+    /// Whether the account's keys may spend at `now_ms`.
     pub fn may_spend(&self, now_ms: u64) -> bool {
         self.independent_roots_at(now_ms) >= SPEND_MIN_INDEPENDENT_ROOTS
     }
 }
 
-/// The first passkey of an account, named by the account's first change so
+/// The first key of an account, named by the account's first change so
 /// the chain can check that it derives the account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeystoreAnchor {
-    /// The relying party the passkey is registered on.
+    /// The relying party the passkey that unlocks the key is registered on.
     pub rp_id: String,
-    /// WebAuthn credential id.
+    /// WebAuthn credential id of the passkey that unlocks the key.
     #[serde(with = "hex_bytes")]
     pub credential_id: Vec<u8>,
-    /// P-256 public key, `x || y`.
+    /// ML-DSA-65 public key, 1952 bytes.
     #[serde(with = "hex_bytes")]
     pub public_key: Vec<u8>,
-    /// AAGUID from its registration.
+    /// AAGUID from the passkey's registration.
     #[serde(with = "hex_bytes")]
     pub aaguid: Vec<u8>,
-    /// BE from its registration.
+    /// BE from the passkey's registration.
     pub backup_eligible: bool,
-    /// BS from its registration.
+    /// BS from the passkey's registration.
     pub backup_state: bool,
     /// Which wallet of the identity.
     pub salt: u64,
@@ -537,18 +548,18 @@ pub struct KeystoreAnchor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeystoreOp {
-    /// Link a passkey. The update carries its proof of possession.
+    /// Link a key. The update carries its proof of possession.
     AddCredential {
-        /// The passkey; `counts_as_root_from_ms` is set by the chain.
+        /// The key; `counts_as_root_from_ms` is set by the chain.
         credential: KeystoreCredential,
     },
-    /// Unlink a passkey. At least one stays.
+    /// Unlink a key. At least one stays.
     RemoveCredential {
         /// Its credential id.
         #[serde(with = "hex_bytes")]
         credential_id: Vec<u8>,
     },
-    /// Set how many passkeys approve a change. Two needs two passkeys.
+    /// Set how many keys approve a change. Two needs two keys.
     SetPolicy {
         /// The policy.
         policy: SecondFactorPolicy,
@@ -563,18 +574,18 @@ pub enum KeystoreOp {
     },
     /// Start a recovery approved by the recovery signers. Once its wait has
     /// passed, and `feature.recovery_rotation.activation_epoch` is in force,
-    /// `credential` replaces every passkey of the account. The update
-    /// carries the new passkey's proof of possession.
+    /// `credential` replaces every key of the account. The update
+    /// carries the new key's proof of possession.
     StartRecovery {
-        /// The passkey the account is left with.
+        /// The key the account is left with.
         credential: KeystoreCredential,
     },
     /// Cancel the pending recovery.
     CancelRecovery,
-    /// Complete the pending recovery after its wait: its passkey joins the
+    /// Complete the pending recovery after its wait: its key joins the
     /// account, and once `feature.recovery_rotation.activation_epoch` is in force it
-    /// becomes the account's only passkey and the policy returns to one
-    /// passkey.
+    /// becomes the account's only key and the policy returns to one
+    /// key.
     FinishRecovery,
     /// Set the one-time recovery code's commitment, or turn it off with
     /// none.
@@ -582,7 +593,7 @@ pub enum KeystoreOp {
         /// [`recovery_code_commitment`] of the new code.
         commitment: Option<RecoveryCodeCommitment>,
     },
-    /// Claim the recovery code for a passkey without revealing either:
+    /// Claim the recovery code for a key without revealing either:
     /// [`recovery_code_claim`]. Sent and paid by another account; needs no
     /// approval and changes nothing in the record.
     ClaimRecoveryCode {
@@ -590,16 +601,16 @@ pub enum KeystoreOp {
         #[serde(with = "hex_bytes")]
         claim: Vec<u8>,
     },
-    /// Reveal the recovery code and the passkey it was claimed for, starting
+    /// Reveal the recovery code and the key it was claimed for, starting
     /// a recovery that, after its wait and once
     /// `feature.recovery_rotation.activation_epoch` is in force, replaces
-    /// every passkey of the account with that passkey. The update carries
-    /// the passkey's proof of possession.
+    /// every key of the account with that key. The update carries
+    /// the key's proof of possession.
     RecoverWithCode {
         /// The code.
         #[serde(with = "hex_bytes")]
         code: Vec<u8>,
-        /// The passkey the account is left with.
+        /// The key the account is left with.
         credential: KeystoreCredential,
     },
 }
@@ -659,7 +670,7 @@ impl KeystoreOp {
         out
     }
 
-    /// The passkey the change adds, which must prove possession.
+    /// The key the change adds, which must prove possession.
     pub fn new_credential(&self) -> Option<&KeystoreCredential> {
         match self {
             Self::AddCredential { credential }
@@ -670,23 +681,23 @@ impl KeystoreOp {
     }
 }
 
-/// One signature approving a change: by a passkey of the account, or for a
-/// recovery by a recovery signer.
+/// One ML-DSA-65 signature approving a change: by a key of the account, or
+/// for a recovery by a recovery signer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeystoreApproval {
-    /// The signer's P-256 key, `x || y`.
+    /// The signer's ML-DSA-65 key, 1952 bytes.
     #[serde(with = "hex_bytes")]
     pub public_key: Vec<u8>,
-    /// Its signature over [`KeystoreUpdate::digest`]: a passkey signs a
-    /// WebAuthn assertion with user verification under the account-owner
-    /// context; a recovery signer signs under the recovery-approval context.
-    pub signature: CompositeSignature,
+    /// Its signature over [`KeystoreUpdate::digest`]: a key of the account
+    /// signs under the account-owner context; a recovery signer signs under
+    /// the recovery-approval context.
+    pub signature: AccountSignature,
 }
 
 /// A change to an account's keystore, carried by a transaction any account
 /// may send and pay for: the authority is in the approvals, never in the
 /// sender. A transaction the account itself sends, signed by one of its
-/// passkeys, counts as that passkey's approval.
+/// keys, counts as that key's approval.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeystoreUpdate {
     /// The chain the change is for. A chain refuses a change made for
@@ -695,7 +706,7 @@ pub struct KeystoreUpdate {
     /// The account, 20 bytes.
     #[serde(with = "hex_bytes")]
     pub account: Vec<u8>,
-    /// The first passkey, required exactly when the account has no record
+    /// The first key, required exactly when the account has no record
     /// on chain yet.
     pub anchor: Option<KeystoreAnchor>,
     /// Commitment of the record being changed; for an account with no
@@ -706,10 +717,9 @@ pub struct KeystoreUpdate {
     pub op: KeystoreOp,
     /// Signatures over [`Self::digest`].
     pub approvals: Vec<KeystoreApproval>,
-    /// For a change that adds a passkey: that passkey's WebAuthn assertion
-    /// with user verification over [`Self::digest`] under the account-owner
-    /// context.
-    pub possession: Option<CompositeSignature>,
+    /// For a change that adds a key: that key's ML-DSA-65 signature over
+    /// [`Self::digest`] under the account-owner context.
+    pub possession: Option<AccountSignature>,
 }
 
 impl KeystoreUpdate {
@@ -736,7 +746,7 @@ impl KeystoreUpdate {
         }
         if let Some(anchor) = &self.anchor
             && (!valid_rp_id(&anchor.rp_id)
-                || anchor.public_key.len() != 64
+                || anchor.public_key.len() != ML_DSA_65_PUBLIC_KEY_LEN
                 || anchor.aaguid.len() != 16
                 || anchor.credential_id.is_empty()
                 || anchor.credential_id.len() > MAX_CREDENTIAL_ID_LEN
@@ -745,15 +755,26 @@ impl KeystoreUpdate {
             return Err("a malformed keystore anchor");
         }
         for a in &self.approvals {
-            if a.public_key.len() != 64 {
-                return Err("an approval names a 64-byte P-256 key");
+            if a.public_key.len() != ML_DSA_65_PUBLIC_KEY_LEN
+                || a.signature.ml_dsa.len() != ML_DSA_65_SIGNATURE_LEN
+            {
+                return Err(
+                    "an approval names a 1952-byte ML-DSA-65 key and carries its 3309-byte signature",
+                );
             }
+        }
+        if self
+            .possession
+            .as_ref()
+            .is_some_and(|p| p.ml_dsa.len() != ML_DSA_65_SIGNATURE_LEN)
+        {
+            return Err("a proof of possession is a 3309-byte ML-DSA-65 signature");
         }
         match &self.op {
             KeystoreOp::AddCredential { credential } | KeystoreOp::StartRecovery { credential } => {
                 credential.check()?;
                 if self.possession.is_none() {
-                    return Err("adding a passkey needs its proof of possession");
+                    return Err("adding a key needs its proof of possession");
                 }
             }
             KeystoreOp::RemoveCredential { credential_id } => {
@@ -788,7 +809,7 @@ impl KeystoreUpdate {
                 }
                 credential.check()?;
                 if self.possession.is_none() {
-                    return Err("adding a passkey needs its proof of possession");
+                    return Err("adding a key needs its proof of possession");
                 }
             }
             KeystoreOp::SetPolicy { .. }
@@ -796,7 +817,7 @@ impl KeystoreUpdate {
             | KeystoreOp::FinishRecovery => {}
         }
         if self.op.new_credential().is_none() && self.possession.is_some() {
-            return Err("a proof of possession belongs only to a change that adds a passkey");
+            return Err("a proof of possession belongs only to a change that adds a key");
         }
         Ok(())
     }
@@ -858,7 +879,7 @@ mod tests {
         KeystoreAnchor {
             rp_id: "tenzro.com".to_string(),
             credential_id: vec![7; 16],
-            public_key: vec![9; 64],
+            public_key: vec![9; 1952],
             aaguid: vec![0; 16],
             backup_eligible: true,
             backup_state: true,
@@ -867,7 +888,7 @@ mod tests {
     }
 
     #[test]
-    fn the_genesis_record_is_the_first_passkey_at_its_derived_address() {
+    fn the_genesis_record_is_the_first_key_at_its_derived_address() {
         let a = anchor();
         let g = KeystoreRecord::genesis(&a);
         assert_eq!(
@@ -886,19 +907,19 @@ mod tests {
     /// The vector wallets check their own derivation against.
     #[test]
     fn the_address_and_identity_match_the_shared_vector() {
-        let key = [0x11u8; 64];
+        let key = [0x11u8; 1952];
         let credential = [0x22u8; 16];
         assert_eq!(
             human_did(&key),
-            "did:tenzro:human:f7ee7b699f1ecc0948fc09b1f084f3b1740e645c242e245442f6b8899f0d8360"
+            "did:tenzro:human:b43365479bbe509f5ee55d9fbf4c92512986b8cdde14ad4d03df9a9fca8025c9"
         );
         assert_eq!(
             hex::encode(smart_account_address(&key, &credential, 0)),
-            "584cea8771076642829ddfab5ef731a3c3df9a92"
+            "2ee6cd61ad6286a6fd6726a7bc604b52843ad101"
         );
         assert_eq!(
             hex::encode(smart_account_address(&key, &credential, 1)),
-            "3727a36a5d0491d76eb580c9c6307e6d65764f19"
+            "ca3a8c7e20f0cfe134dd7c4d74a7bd0a650bfb0e"
         );
     }
 
@@ -933,7 +954,7 @@ mod tests {
         let mut g = KeystoreRecord::genesis(&anchor());
         let mut second = g.credentials[0].clone();
         second.credential_id = vec![8; 16];
-        second.public_key = vec![10; 64];
+        second.public_key = vec![10; 1952];
         g.credentials.push(second.clone());
         assert_eq!(g.independent_roots_at(0), 1);
         let mut bound = second;
@@ -944,6 +965,77 @@ mod tests {
         g.credentials.push(bound);
         assert!(!g.may_spend(99));
         assert!(g.may_spend(100));
+    }
+
+    #[test]
+    fn a_p256_key_or_signature_is_refused_everywhere_a_key_is_named() {
+        let update = |anchor: KeystoreAnchor, op: KeystoreOp| KeystoreUpdate {
+            chain_id: 1337,
+            account: vec![1; 20],
+            anchor: Some(anchor),
+            previous_commitment: vec![0; 32],
+            op,
+            approvals: Vec::new(),
+            possession: None,
+        };
+        let credential = |key: Vec<u8>| {
+            let mut c = KeystoreRecord::genesis(&anchor()).credentials[0].clone();
+            c.public_key = key;
+            c
+        };
+        let add = |key: Vec<u8>| {
+            let mut u = update(
+                anchor(),
+                KeystoreOp::AddCredential {
+                    credential: credential(key),
+                },
+            );
+            u.possession = Some(AccountSignature::new(vec![3; 3309]));
+            u
+        };
+        add(vec![10; 1952]).validate().unwrap();
+        assert!(add(vec![10; 64]).validate().is_err());
+
+        let mut p256_anchor = anchor();
+        p256_anchor.public_key = vec![9; 64];
+        assert!(update(p256_anchor, KeystoreOp::CancelRecovery).validate().is_err());
+
+        let approved = |key: Vec<u8>, signature: Vec<u8>| {
+            let mut u = update(anchor(), KeystoreOp::CancelRecovery);
+            u.approvals.push(KeystoreApproval {
+                public_key: key,
+                signature: AccountSignature::new(signature),
+            });
+            u
+        };
+        approved(vec![9; 1952], vec![3; 3309]).validate().unwrap();
+        assert!(approved(vec![9; 64], vec![3; 3309]).validate().is_err());
+        assert!(approved(vec![9; 1952], vec![3; 64]).validate().is_err());
+
+        let mut possession = add(vec![10; 1952]);
+        possession.possession = Some(AccountSignature::new(vec![3; 64]));
+        assert!(possession.validate().is_err());
+
+        let signer = |key: Vec<u8>| RecoverySigner {
+            rp_id: String::new(),
+            public_key: key,
+            aaguid: vec![0; 16],
+            backup_eligible: false,
+            backup_state: false,
+            role: RecoveryRole::RecoveryKey,
+            label: String::new(),
+        };
+        let recovery = |key: Vec<u8>| {
+            update(
+                anchor(),
+                KeystoreOp::SetRecovery {
+                    signers: vec![signer(key)],
+                    threshold: 1,
+                },
+            )
+        };
+        recovery(vec![12; 1952]).validate().unwrap();
+        assert!(recovery(vec![12; 64]).validate().is_err());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 import { TypedTxClient } from "@tenzro/core";
-import type { HybridSigner, RpcClient } from "@tenzro/core";
+import type { AccountSigner, RpcClient } from "@tenzro/core";
 
 // ── Parameter types ──
 
@@ -10,7 +10,7 @@ export interface DeployContractParams {
   /** ABI-encoded constructor arguments, appended to the code. */
   constructorArgs?: Uint8Array;
   /**
-   * Hex deployer account; by default the account the signer's P-256 key
+   * Hex deployer account; by default the account the signer's ML-DSA-65 key
    * names.
    */
   from?: string;
@@ -64,7 +64,7 @@ export class ContractClient {
    * signature covers the code, the arguments, the nonce, the chain and the
    * sender; the contract is created when a block executes it.
    */
-  async deploy(signer: HybridSigner, params: DeployContractParams): Promise<DeployResult> {
+  async deploy(signer: AccountSigner, params: DeployContractParams): Promise<DeployResult> {
     return (await new TypedTxClient(this.rpc).sendVia('tenzro_deployContract', signer, {
       kind: 'ContractDeploy',
       fields: {

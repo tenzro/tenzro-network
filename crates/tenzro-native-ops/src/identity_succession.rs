@@ -79,7 +79,7 @@ pub fn agent_successor_slot(agent_did: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tenzro_types::account_signature::{ClassicalProof, CompositeSignature};
+    use tenzro_types::account_signature::AccountSignature;
     use tenzro_types::agent_terms::AgentTermsApproval;
 
     fn op() -> IdentitySuccessionOp {
@@ -90,10 +90,8 @@ mod tests {
             approval: AgentTermsApproval {
                 account: vec![1; 32],
                 nonce: [2; 16],
-                root_public_key: vec![3; 64],
-                signature: CompositeSignature::classical(ClassicalProof::Raw {
-                    signature: vec![4; 64],
-                }),
+                root_public_key: vec![3; 1952],
+                signature: AccountSignature::new(vec![4; 3309]),
             },
         }
     }

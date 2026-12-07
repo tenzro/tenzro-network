@@ -147,6 +147,8 @@ pub mod memory_budget;
 #[cfg(feature = "engine")]
 pub mod model_host;
 #[cfg(feature = "engine")]
+pub mod ds4_serve;
+#[cfg(feature = "engine")]
 pub mod moe_compute;
 #[cfg(feature = "moe-cuda")]
 pub mod moe_compute_cuda;
@@ -245,7 +247,7 @@ pub use hf_download::{
     PeerHint, SourcePolicy,
 };
 pub use jurisdiction::{
-    Ed25519JurisdictionSigner, IdentityKeyCheck, IdentityKeyJurisdictionSigner, JurisdictionError,
+    RecordJurisdictionSigner, IdentityKeyCheck, IdentityKeyJurisdictionSigner, JurisdictionError,
     JurisdictionSigner, SharedJurisdictionSigner, check_receipt_satisfies_pin, verify_receipt,
     verify_response_receipt,
 };

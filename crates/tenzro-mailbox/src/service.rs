@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tenzro_crypto::{
-    CompositePublicKey, CompositeSignature, HybridSigner, PqPolicy, SignatureContext,
-    verify_composite, verify_composite_for,
+    AccountPublicKey, AccountSignature, AccountSigner, SlhDsaPolicy, SignatureContext,
+    verify_account_signature,
 };
 use tenzro_types::did_services::MAX_DID_LEN;
 use tenzro_types::payment_authorization::{
@@ -103,8 +103,9 @@ impl MailboxConfig {
             auth_window_ms: 60_000,
             claim_margin_ms: HOUR_MS,
             max_capability_lifetime_ms: 30 * 24 * HOUR_MS,
-            // A post-quantum MLS key package signed by a composite DID key
-            // (ML-DSA-65 alone signs 3.3 KB) is about 10 KB as uploaded.
+            // A post-quantum MLS key package signed by a DID key (an
+            // ML-DSA-65 key is 2 KB and its signature 3.3 KB) is about 12 KB
+            // as uploaded.
             prekey_price: rate_per_byte_hour.saturating_mul(16 * 1024),
             max_prekey_bytes: 16 * 1024,
             max_prekeys_per_recipient: 100,
@@ -122,16 +123,6 @@ impl MailboxConfig {
             .checked_mul(u128::from(size))?
             .checked_mul(u128::from(lifetime_s.div_ceil(3600)))
     }
-}
-
-/// The keys a P-256 key signs with for an account or a DID.
-#[derive(Debug, Clone)]
-pub struct SigningKey {
-    /// The P-256 key and the ML-DSA-65 key enrolled for it.
-    pub key: CompositePublicKey,
-    /// The relying party a passkey assertion by it must be for, when a
-    /// keystore links it.
-    pub rp_id: Option<String>,
 }
 
 /// An escrow as consensus state has it.
@@ -153,23 +144,24 @@ pub struct EscrowView {
 /// a node's public interface can make.
 #[async_trait]
 pub trait Ledger: Send + Sync {
-    /// The keys the P-256 key `public_key` signs with for `account`, as a
-    /// signature by it is judged in a block, or `None` when it does not act
-    /// for the account.
+    /// The keys the ML-DSA-65 key `public_key` signs with for `account` (it
+    /// and the SLH-DSA key enrolled beside it, if any), as a signature by
+    /// it is judged in a block, or `None` when it does not act for the
+    /// account.
     async fn account_key(
         &self,
         public_key: &[u8],
         account: &[u8; 32],
-    ) -> Result<Option<SigningKey>, MailboxError>;
+    ) -> Result<Option<AccountPublicKey>, MailboxError>;
 
-    /// The keys the P-256 key `public_key` signs with for `did`: the key the
+    /// The keys the ML-DSA-65 key `public_key` signs with for `did`: the key the
     /// DID resolves to, or one its account's keystore links. `None` when it
     /// does not act for the DID, or the DID is unknown or revoked.
     async fn did_key(
         &self,
         did: &str,
         public_key: &[u8],
-    ) -> Result<Option<SigningKey>, MailboxError>;
+    ) -> Result<Option<AccountPublicKey>, MailboxError>;
 
     /// The escrow `escrow_id`, if it exists and is open.
     async fn escrow(&self, escrow_id: &[u8; 32]) -> Result<Option<EscrowView>, MailboxError>;
@@ -180,7 +172,7 @@ pub trait Ledger: Send + Sync {
 pub struct MailboxInfo {
     /// The operator's service key: it signs receipts, and a recipient pins
     /// it beside the mailbox's address in its DID document.
-    pub operator_key: CompositePublicKey,
+    pub operator_key: AccountPublicKey,
     /// The account an escrow must name as payee, hex.
     pub payee: String,
     /// The chain whose escrows pay the mailbox.
@@ -240,7 +232,7 @@ impl State {
 pub struct Mailbox {
     pub(crate) config: MailboxConfig,
     pub(crate) ledger: Arc<dyn Ledger>,
-    pub(crate) signer: Arc<dyn HybridSigner>,
+    pub(crate) signer: Arc<dyn AccountSigner>,
     pub(crate) state: Mutex<State>,
     lookups: Mutex<Lookups>,
 }
@@ -357,18 +349,13 @@ pub(crate) fn entry_id(
 }
 
 pub(crate) fn verify(
-    key: &CompositePublicKey,
-    rp_id: Option<&str>,
+    key: &AccountPublicKey,
     context: SignatureContext,
     message: &[u8],
-    signature: &CompositeSignature,
-    policy: PqPolicy,
+    signature: &AccountSignature,
+    policy: SlhDsaPolicy,
 ) -> bool {
-    match rp_id {
-        Some(rp_id) => verify_composite_for(rp_id, key, context, message, signature, policy),
-        None => verify_composite(key, context, message, signature, policy),
-    }
-    .is_ok()
+    verify_account_signature(key, context, message, signature, policy).is_ok()
 }
 
 impl Mailbox {
@@ -380,7 +367,7 @@ impl Mailbox {
         config: MailboxConfig,
         root: &Path,
         ledger: Arc<dyn Ledger>,
-        signer: Arc<dyn HybridSigner>,
+        signer: Arc<dyn AccountSigner>,
         now_ms: u64,
     ) -> Result<Self, MailboxError> {
         if config.rate_per_byte_hour == 0 && !config.allow_free {
@@ -514,7 +501,7 @@ impl Mailbox {
             expires_at_ms: now_ms + deposit.lifetime_s * 1000,
             escrow_id,
             charge,
-            signature: CompositeSignature::default(),
+            signature: AccountSignature::default(),
         };
         receipt.signature = self
             .signer
@@ -584,12 +571,11 @@ impl Mailbox {
             voucher.attribution.as_ref(),
         );
         if !verify(
-            &key.key,
-            key.rp_id.as_deref(),
+            &key,
             SignatureContext::EscrowVoucher,
             &message,
             &voucher.signature,
-            PqPolicy::Required,
+            SlhDsaPolicy::WhenPresent,
         ) {
             return Err(unpaid("the voucher signature does not verify"));
         }
@@ -597,23 +583,23 @@ impl Mailbox {
     }
 
     /// The key `public_key` names for `recipient`, and how much of a
-    /// signature by it must verify: a tag's own composite key, both halves;
-    /// a DID's key as its document or keystore has it, its ML-DSA half when
-    /// it has one.
+    /// signature by it must verify: a tag's own key; a DID's key as its
+    /// document or keystore has it, with its SLH-DSA signature when it
+    /// carries one.
     async fn recipient_key(
         &self,
         recipient: &str,
         public_key: &[u8],
-    ) -> Result<Option<(SigningKey, PqPolicy)>, MailboxError> {
+    ) -> Result<Option<(AccountPublicKey, SlhDsaPolicy)>, MailboxError> {
         if recipient.starts_with(TAG_PREFIX) {
             return Ok(tag_key(recipient, public_key)
-                .map(|key| (SigningKey { key, rp_id: None }, PqPolicy::Required)));
+                .map(|key| (key, SlhDsaPolicy::WhenPresent)));
         }
         Ok(self
             .ledger
             .did_key(recipient, public_key)
             .await?
-            .map(|k| (k, PqPolicy::WhenPresent)))
+            .map(|k| (k, SlhDsaPolicy::WhenPresent)))
     }
 
     /// Checks that `auth` is the recipient's own request for `action` on
@@ -632,7 +618,7 @@ impl Mailbox {
             ));
         }
         let message = auth_preimage(
-            &self.signer.public_key().p256,
+            &self.signer.public_key().ml_dsa,
             action,
             &auth.did,
             entry_id,
@@ -644,8 +630,7 @@ impl Mailbox {
             .await?
             .is_some_and(|(k, policy)| {
                 verify(
-                    &k.key,
-                    k.rp_id.as_deref(),
+                    &k,
                     SignatureContext::Mailbox,
                     &message,
                     &auth.signature,
@@ -680,7 +665,7 @@ impl Mailbox {
         binding: &[u8; 32],
     ) -> Result<bool, MailboxError> {
         let message = sender_preimage(
-            &self.signer.public_key().p256,
+            &self.signer.public_key().ml_dsa,
             &proof.did,
             escrow_id,
             binding,
@@ -691,12 +676,11 @@ impl Mailbox {
             .await?
             .is_some_and(|k| {
                 verify(
-                    &k.key,
-                    k.rp_id.as_deref(),
+                    &k,
                     SignatureContext::Mailbox,
                     &message,
                     &proof.signature,
-                    PqPolicy::WhenPresent,
+                    SlhDsaPolicy::WhenPresent,
                 )
             }))
     }
@@ -736,7 +720,7 @@ impl Mailbox {
                 _ => Err(refused("the depositor is not one the recipient named")),
             };
         };
-        if capability.operator_key != self.signer.public_key().p256 {
+        if capability.operator_key != self.signer.public_key().ml_dsa {
             return Err(refused("the capability is for another mailbox"));
         }
         if capability.recipient_did != deposit.recipient_did {
@@ -770,8 +754,7 @@ impl Mailbox {
             .await?
             .is_some_and(|(k, policy)| {
                 verify(
-                    &k.key,
-                    k.rp_id.as_deref(),
+                    &k,
                     SignatureContext::Mailbox,
                     &capability.preimage(),
                     &capability.signature,

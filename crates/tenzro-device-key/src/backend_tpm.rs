@@ -1366,8 +1366,8 @@ mod tests {
             .and_then(|mut d| d.supports_algorithm(tpm_wire::TPM2_ALG_MLDSA))
             .unwrap();
         for (set, scheme) in [
-            (tpm_wire::TPM2_MLDSA_65, SignatureScheme::MlDsa65P256),
-            (tpm_wire::TPM2_MLDSA_87, SignatureScheme::MlDsa87P384),
+            (tpm_wire::TPM2_MLDSA_65, SignatureScheme::MlDsa65),
+            (tpm_wire::TPM2_MLDSA_87, SignatureScheme::MlDsa87),
         ] {
             let kind = ChildKind::MlDsa(set);
             let label = format!("tenzro-test-mldsa-{set}");

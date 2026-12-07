@@ -551,13 +551,12 @@ impl RouteFramework {
             "verifiers",
             &digest,
             &d.committee,
-            &d.committee_pq,
         )?;
         match &route.blessing {
             Some(blessing) => {
-                verify_committee(blessing, "blessing", &digest, &d.blessing, &d.blessing_pq)?
+                verify_committee(blessing, "blessing", &digest, &d.blessing)?
             }
-            None if !d.blessing.is_empty() || !d.blessing_pq.is_empty() => {
+            None if !d.blessing.is_empty() => {
                 return Err(refuse(
                     "blessing signatures on a route without a blessing committee",
                 ));

@@ -3,10 +3,10 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
-use tenzro_crypto::testing::TestHybridSigner;
-use tenzro_crypto::{HybridSigner, SignatureContext};
+use tenzro_crypto::testing::TestAccountSigner;
+use tenzro_crypto::{AccountPublicKey, AccountSigner, SignatureContext};
 use tenzro_mailbox::{
-    Deposit, EscrowView, Ledger, Mailbox, MailboxConfig, MailboxError, SigningKey, deposit_binding,
+    Deposit, EscrowView, Ledger, Mailbox, MailboxConfig, MailboxError, deposit_binding,
 };
 use tenzro_types::payment_authorization::{EscrowVoucher, escrow_voucher_preimage};
 
@@ -20,7 +20,7 @@ const RECIPIENT: &str = "did:tenzro:human:bob";
 
 /// Escrows by id; the payer's key acts for its own account.
 struct FakeLedger {
-    payer: TestHybridSigner,
+    payer: TestAccountSigner,
     escrows: Mutex<HashMap<[u8; 32], EscrowView>>,
 }
 
@@ -30,17 +30,14 @@ impl Ledger for FakeLedger {
         &self,
         public_key: &[u8],
         account: &[u8; 32],
-    ) -> Result<Option<SigningKey>, MailboxError> {
+    ) -> Result<Option<AccountPublicKey>, MailboxError> {
         let key = self.payer.public_key();
         Ok(
-            (key.p256 == public_key && key.account_slot() == *account).then(|| SigningKey {
-                key: key.clone(),
-                rp_id: None,
-            }),
+            (key.ml_dsa == public_key && key.account_slot() == *account).then(|| key.clone()),
         )
     }
 
-    async fn did_key(&self, _: &str, _: &[u8]) -> Result<Option<SigningKey>, MailboxError> {
+    async fn did_key(&self, _: &str, _: &[u8]) -> Result<Option<AccountPublicKey>, MailboxError> {
         Ok(None)
     }
 
@@ -51,7 +48,7 @@ impl Ledger for FakeLedger {
 
 /// A deposit of a 1 KiB message for one hour under escrow `escrow_id`,
 /// whose voucher promises `total`.
-fn deposit(payer: &TestHybridSigner, escrow_id: [u8; 32], fill: u8, total: u128) -> Deposit {
+fn deposit(payer: &TestAccountSigner, escrow_id: [u8; 32], fill: u8, total: u128) -> Deposit {
     let sealed = vec![fill; 1024];
     let sha: [u8; 32] = Sha256::digest(&sealed).into();
     let binding = deposit_binding(RECIPIENT, &sha, 3600);
@@ -64,7 +61,7 @@ fn deposit(payer: &TestHybridSigner, escrow_id: [u8; 32], fill: u8, total: u128)
             escrow_id,
             cumulative_amount: total,
             binding,
-            public_key: payer.public_key().p256.clone(),
+            public_key: payer.public_key().ml_dsa.clone(),
             signature: payer
                 .sign(SignatureContext::EscrowVoucher, &message)
                 .expect("sign"),
@@ -96,7 +93,7 @@ impl Submit for FakeSubmit {
         if names_refused {
             anyhow::bail!("the ledger refused the claim");
         }
-        assert_eq!(tx.gas_limit, tenzro_mailbox::claim_gas(claims.len()));
+        assert_eq!(tx.gas_limit, Some(tenzro_mailbox::claim_gas(claims.len())));
         self.accepted.lock().expect("lock").push(claims.len());
         Ok(())
     }
@@ -110,10 +107,10 @@ async fn charged_mailbox(
     Arc<FakeLedger>,
     Mailbox,
     tempfile::TempDir,
-    TestHybridSigner,
+    TestAccountSigner,
 ) {
-    let operator = Arc::new(TestHybridSigner::hybrid(1));
-    let payer = TestHybridSigner::hybrid(2);
+    let operator = Arc::new(TestAccountSigner::new(1));
+    let payer = TestAccountSigner::new(2);
     let escrow = || EscrowView {
         payer: payer.public_key().account_slot(),
         payee: operator.public_key().account_slot(),
@@ -122,7 +119,7 @@ async fn charged_mailbox(
         expires_at_ms: NOW + 86_400_000,
     };
     let ledger = Arc::new(FakeLedger {
-        payer: TestHybridSigner::hybrid(2),
+        payer: TestAccountSigner::new(2),
         escrows: Mutex::new((1..=escrows).map(|id| ([id; 32], escrow())).collect()),
     });
     let dir = tempfile::tempdir().expect("dir");

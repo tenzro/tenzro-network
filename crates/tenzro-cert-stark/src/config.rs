@@ -59,7 +59,7 @@ const JOHNSON_M: f64 = 16.0;
 /// Bits in the challenge field.
 const CHALLENGE_BITS: f64 = 320.0;
 /// Domain separator of the transcript.
-const TRANSCRIPT_LABEL: &[u8] = b"tenzro/compact-certificate";
+const TRANSCRIPT_LABEL: &[u8] = b"tenzro/compact-certificate/2";
 
 /// Bits one FRI query contributes in the Johnson-bound regime.
 fn bits_per_query() -> f64 {

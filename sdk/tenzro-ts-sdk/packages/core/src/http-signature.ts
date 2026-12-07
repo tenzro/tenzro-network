@@ -4,7 +4,9 @@
  *
  * The node serving an agent signs each outbound request with the agent's
  * hardware-held P-256 key in the Web Bot Auth profile
- * (`alg="ecdsa-p256-sha256"`, label `tenzro`, tag `web-bot-auth`). The
+ * (`alg="ecdsa-p256-sha256"`, label `tenzro`, tag `web-bot-auth`). RFC 9421
+ * and Web Bot Auth fix that algorithm: this is an external protocol format,
+ * never Tenzro account authority. The
  * signature covers the request line, the body's `Content-Digest`, the
  * `Signature-Agent` header (the agent's key directory, which every node
  * derives from the agent's terms in consensus state), the `Tenzro-Agent`

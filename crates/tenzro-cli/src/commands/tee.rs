@@ -215,7 +215,12 @@ impl TeeVerifyCmd {
             .unwrap_or(false);
         if valid {
             output::print_success("Attestation is valid!");
-            for field in ["vendor", "measurement_hex", "tcb_status"] {
+            for field in [
+                "vendor",
+                "measurement_hex",
+                "tcb_status",
+                "hardware_custody",
+            ] {
                 if let Some(v) = result.get(field).and_then(|v| v.as_str()) {
                     output::print_field(field, v);
                 }

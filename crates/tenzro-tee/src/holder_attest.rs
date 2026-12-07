@@ -59,16 +59,28 @@ impl AttestingTpm for LocalTpm {
 pub struct HolderAttestor<T>(pub T);
 
 impl<T: AttestingTpm> HolderAttestor<T> {
-    /// The answer to `request` about the held key `key` (uncompressed SEC1).
-    pub fn answer(&self, key: &[u8], request: &[u8]) -> Result<Vec<u8>> {
+    /// The answer to `request`. The request names the machine's ML-DSA-65
+    /// identity key, which the quote is bound to; the key the holder holds
+    /// under the asking client's label (`_held_key`, its P-256 hardware key)
+    /// is not the identity.
+    pub fn answer(&self, _held_key: &[u8], request: &[u8]) -> Result<Vec<u8>> {
         let encode = |e: serde_json::Error| fail(e.to_string());
-        let did = machine_did(key);
-        match request.split_first() {
-            Some((&REQUEST_ADMISSION, nonce)) if nonce.len() == 32 => {
-                let nonce: [u8; 32] = nonce.try_into().expect("32 bytes");
-                serde_json::to_vec(&self.0.admit(&did, key, nonce)?).map_err(encode)
+        let identity_key = |key: &[u8]| -> Result<Vec<u8>> {
+            if key.len() != tenzro_crypto::pq::ML_DSA_65_VK_LEN {
+                return Err(fail("the request names no ML-DSA-65 identity key"));
             }
-            Some((&REQUEST_POSSESSION, draw)) if draw.len() == 48 => {
+            Ok(key.to_vec())
+        };
+        match request.split_first() {
+            Some((&REQUEST_ADMISSION, rest)) if rest.len() > 32 => {
+                let key = identity_key(&rest[32..])?;
+                let did = machine_did(&key);
+                let nonce: [u8; 32] = rest[..32].try_into().expect("32 bytes");
+                serde_json::to_vec(&self.0.admit(&did, &key, nonce)?).map_err(encode)
+            }
+            Some((&REQUEST_POSSESSION, rest)) if rest.len() > 48 => {
+                let draw = &rest[..48];
+                let did = machine_did(&identity_key(&rest[48..])?);
                 let epoch = u64::from_be_bytes(draw[..8].try_into().expect("8 bytes"));
                 let round = u64::from_be_bytes(draw[8..16].try_into().expect("8 bytes"));
                 let mix: [u8; 32] = draw[16..].try_into().expect("32 bytes");
@@ -96,7 +108,7 @@ pub fn admission(
     key: &[u8],
     nonce: [u8; 32],
 ) -> Result<MachineAttestation> {
-    let request = [&[REQUEST_ADMISSION][..], &nonce].concat();
+    let request = [&[REQUEST_ADMISSION][..], &nonce, key].concat();
     let answer = ask(&request).map_err(|e| fail(format!("the key's holder: {e}")))?;
     let att: MachineAttestation = serde_json::from_slice(&answer)
         .map_err(|e| fail(format!("the holder's attestation does not parse: {e}")))?;
@@ -128,6 +140,7 @@ pub fn possession(
         &epoch.to_be_bytes(),
         &round.to_be_bytes(),
         mix,
+        key,
     ]
     .concat();
     let answer = ask(&request).map_err(|e| fail(format!("the key's holder: {e}")))?;
@@ -163,35 +176,36 @@ mod tests {
     use crate::tpm_attest::tests::SoftTpm;
     use tenzro_device_key::remote::Attestor;
 
-    fn key(seed: u8) -> [u8; 65] {
-        p256::ecdsa::SigningKey::from_slice(&[seed; 32])
+    /// The ML-DSA-65 identity key the quote is bound to.
+    fn key(seed: u8) -> Vec<u8> {
+        tenzro_crypto::MlDsaSigningKey::from_seed(&[seed; 32])
             .unwrap()
-            .verifying_key()
-            .to_sec1_point(false)
-            .as_bytes()
-            .try_into()
-            .unwrap()
+            .verifying_key_bytes()
+            .to_vec()
     }
 
-    /// The holder answering for the key `held`.
-    fn holder(held: [u8; 65]) -> impl Fn(&[u8]) -> std::result::Result<Vec<u8>, String> {
+    /// The key the holder holds for the asking client (its P-256 key).
+    const HELD: [u8; 65] = [4; 65];
+
+    /// The holder answering requests about the identity key they name.
+    fn holder() -> impl Fn(&[u8]) -> std::result::Result<Vec<u8>, String> {
         move |request| {
             HolderAttestor(SoftTpm::new(70))
-                .attest(&held, request)
+                .attest(&HELD, request)
                 .map_err(|e| e.to_string())
         }
     }
 
     #[test]
-    fn the_holders_tpm_attests_the_machine_root_of_the_key_it_holds() {
+    fn the_holders_tpm_attests_the_machine_root_of_the_key_it_is_asked_about() {
         let key = key(33);
-        let att = admission(holder(key), &key, [4; 32]).unwrap();
+        let att = admission(holder(), &key, [4; 32]).unwrap();
         assert!(crate::identity_evidence::tpm_evidence_binds(
             &machine_did(&key),
             &key,
             &att
         ));
-        let quoted = possession(holder(key), &key, 6, 11, &[5; 32]).unwrap();
+        let quoted = possession(holder(), &key, 6, 11, &[5; 32]).unwrap();
         assert_eq!(quoted.ak_public, att.evidence.ak_public);
         verify_quote(
             &quoted,
@@ -200,23 +214,21 @@ mod tests {
         .unwrap();
     }
 
-    /// Whatever a client asks, the holder's TPM signs statements about the
-    /// key it holds for that client: an answer about another key's machine
-    /// root does not pass as one about this client's.
+    /// A request that names no ML-DSA-65 identity key is refused.
     #[test]
-    fn an_answer_about_another_key_is_refused() {
-        let (mine, other) = (key(33), key(34));
-        admission(holder(other), &mine, [4; 32]).unwrap_err();
-        possession(holder(other), &mine, 6, 11, &[5; 32]).unwrap_err();
+    fn a_request_without_an_identity_key_is_refused() {
+        let attestor = HolderAttestor(SoftTpm::new(70));
+        let request = [&[REQUEST_ADMISSION][..], &[4u8; 32], &[1u8; 65]].concat();
+        attestor.attest(&HELD, &request).unwrap_err();
     }
 
     #[test]
     fn an_answer_to_another_nonce_or_epoch_is_refused() {
         let key = key(33);
-        let stale = admission(holder(key), &key, [4; 32]).unwrap();
+        let stale = admission(holder(), &key, [4; 32]).unwrap();
         let replay = |_: &[u8]| Ok(serde_json::to_vec(&stale).unwrap());
         admission(replay, &key, [9; 32]).unwrap_err();
-        let old = possession(holder(key), &key, 6, 11, &[5; 32]).unwrap();
+        let old = possession(holder(), &key, 6, 11, &[5; 32]).unwrap();
         let replay = |_: &[u8]| Ok(serde_json::to_vec(&old).unwrap());
         possession(replay, &key, 7, 11, &[5; 32]).unwrap_err();
     }
@@ -224,10 +236,10 @@ mod tests {
     #[test]
     fn a_request_that_is_neither_kind_is_refused() {
         let attestor = HolderAttestor(SoftTpm::new(70));
-        attestor.attest(&key(33), &[]).unwrap_err();
-        attestor.attest(&key(33), &[3; 33]).unwrap_err();
+        attestor.attest(&HELD, &[]).unwrap_err();
+        attestor.attest(&HELD, &[3; 33]).unwrap_err();
         attestor
-            .attest(&key(33), &[REQUEST_ADMISSION; 20])
+            .attest(&HELD, &[REQUEST_ADMISSION; 20])
             .unwrap_err();
     }
 }

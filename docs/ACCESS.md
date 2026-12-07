@@ -570,6 +570,15 @@ tenzro model serve house-model --private
 
 The three flags are mutually exclusive; with none the model follows the node.
 
+### Licence limit
+
+A model whose licence tier is non-commercial or research-only is never public.
+`tenzro model serve <id> --public` (and the same override on every other model
+loader) is refused with an error naming the tier; use `--gated` or `--private`.
+When the node's visibility is `public`, such a model resolves to `gated`: it is
+announced as key-required and only callers the access policy names may use it.
+`--accept-non-commercial` still lets the operator load and use it themselves.
+
 ### How it is enforced
 
 Every HTTP route but the JSON-RPC root passes the access policy as middleware,

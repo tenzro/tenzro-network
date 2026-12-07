@@ -44,11 +44,11 @@ fn default_rpc_url(override_url: Option<&str>) -> String {
 pub enum PasskeyCommand {
     /// Create a passkey account via the browser (gcloud-style login)
     Login(LoginCmd),
-    /// Enroll a passkey-bound smart account from pre-acquired ceremony output
+    /// Enroll the account key a passkey unlocks, from pre-acquired ceremony output
     Enroll(EnrollCmd),
     /// Show an account's keystore from consensus state
     Keystore(KeystoreCmd),
-    /// Show the keys a P-256 key signs with for an account, as a block
+    /// Show the key an account key signs with for an account, as a block
     /// judges a signature by it
     SigningKey(SigningKeyCmd),
     /// Find the accounts whose keystore links a passkey credential id
@@ -81,19 +81,20 @@ fn authorization(text: &str) -> Result<Value> {
 
 #[derive(Debug, Args)]
 pub struct EnrollCmd {
-    /// Raw or SEC1 P-256 public key hex
+    /// The account key: the ML-DSA-65 verifying key derived from the
+    /// passkey's PRF output, hex (1952 bytes)
     #[arg(long)]
-    pub passkey_pubkey_hex: String,
-    /// Opaque credential ID returned by the platform authenticator
+    pub account_public_key_hex: String,
+    /// The SLH-DSA-SHAKE-192s verifying key enrolled with it, hex (48 bytes)
+    #[arg(long)]
+    pub slh_dsa_public_key_hex: String,
+    /// The id of the passkey credential that unlocks the key, as the
+    /// platform authenticator returned it
     #[arg(long)]
     pub credential_id_hex: String,
-    /// The ML-DSA-65 verifying key of the hardware that holds the passkey,
-    /// hex; the authorization carries its signature over the same challenge
-    #[arg(long)]
-    pub ml_dsa_public_key_hex: String,
     /// The registration's `authenticatorData`, hex, as
-    /// `navigator.credentials.create()` returned it; required for a first
-    /// wallet (salt 0)
+    /// `navigator.credentials.create()` returned it: provenance of the
+    /// passkey, required for a first wallet (salt 0)
     #[arg(long)]
     pub registration_authenticator_data_hex: Option<String>,
     /// The relying party the passkey is registered on (the wallet
@@ -101,9 +102,8 @@ pub struct EnrollCmd {
     #[arg(long)]
     pub rp_id: Option<String>,
     /// Proof of possession (JSON), `{challenge_id, credential_id_hex,
-    /// assertion, ml_dsa_signature_hex}` for an `enroll_passkey` custody
-    /// challenge: the assertion signing its `webauthn_challenge` and the
-    /// ML-DSA-65 key signing the same challenge
+    /// signature}`: the signature of the keys being enrolled over the
+    /// custody challenge, ML-DSA-65 and SLH-DSA
     #[arg(long)]
     pub authorization: Option<String>,
     /// Optional display name
@@ -118,12 +118,12 @@ impl EnrollCmd {
     async fn execute(&self, rpc: &RpcClient) -> Result<()> {
         let result: Value = rpc
             .call(
-                "tenzro_enrollPasskey",
+                "tenzro_enrollAccountKey",
                 json!({
                     "display_name": self.display_name,
-                    "passkey_public_key_hex": self.passkey_pubkey_hex,
+                    "account_public_key_hex": self.account_public_key_hex,
+                    "slh_dsa_public_key_hex": self.slh_dsa_public_key_hex,
                     "credential_id_hex": self.credential_id_hex,
-                    "ml_dsa_public_key_hex": self.ml_dsa_public_key_hex,
                     "authorization": self.authorization.as_deref().map(authorization).transpose()?,
                     "registration_authenticator_data_hex": self.registration_authenticator_data_hex,
                     "rp_id": self.rp_id,
@@ -131,7 +131,7 @@ impl EnrollCmd {
                 }),
             )
             .await?;
-        println!("Passkey enrollment");
+        println!("Account key enrollment");
         output::print_field(
             "DID",
             result.get("did").and_then(|v| v.as_str()).unwrap_or("?"),
@@ -361,7 +361,7 @@ pub struct KeystoreCmd {
     /// The account, 20-byte hex
     pub account: String,
     /// For an account with no keystore on chain: its anchor (the JSON
-    /// `tenzro_enrollPasskey` returned, or a file holding it)
+    /// `tenzro_enrollAccountKey` returned, or a file holding it)
     #[arg(long)]
     pub anchor: Option<String>,
 }
@@ -379,10 +379,10 @@ impl KeystoreCmd {
     }
 }
 
-/// The keys a P-256 key signs with for an account.
+/// The key an account key signs with for an account.
 #[derive(Debug, Args)]
 pub struct SigningKeyCmd {
-    /// The P-256 public key, `x || y`, hex
+    /// The ML-DSA-65 public key, hex
     pub public_key: String,
     /// The account it would sign for, hex
     pub account: String,

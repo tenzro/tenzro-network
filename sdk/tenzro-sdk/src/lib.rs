@@ -266,7 +266,7 @@ pub use governance::{
     sponsor_operator_stable_proposal, sponsor_validator_bond_proposal, verify_governance_receipt,
 };
 pub use identity::{
-    IdentityClient, IdentityInfo, IdentityType, PqRotationKey, RegisterHumanParams,
+    IdentityClient, IdentityInfo, IdentityType, RegisterHumanParams,
 };
 #[cfg(feature = "inference")]
 pub use inference::{
@@ -324,7 +324,7 @@ pub use types::{
 pub use validator::{
     ListValidatorsResult, OperatorCounts, ValidatorClient, ValidatorRegistryEntry, ValidatorStatus,
 };
-pub use wallet::{AssetBalance, HybridSigner, WalletBalance, WalletClient};
+pub use wallet::{AssetBalance, AccountSigner, WalletBalance, WalletClient};
 #[cfg(feature = "chain")]
 pub use zk::{
     AttestedFinalityProof, CircuitInfo, TeeZkProofResult, TeeZkVerifyResult, ZkClient, ZkProof,

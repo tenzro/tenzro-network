@@ -346,10 +346,10 @@ mod tests {
     /// it went out with the provisioner it happened to build its wallet from.
     #[test]
     fn test_build_with_wallet() {
-        use tenzro_crypto::HybridSigner;
+        use tenzro_crypto::AccountSigner;
         let wallet = Wallet::new(
             crate::WalletId::new(),
-            tenzro_crypto::composite::testing::TestHybridSigner::p256_only(4)
+            tenzro_crypto::account_signature::testing::TestAccountSigner::new(4)
                 .public_key()
                 .clone(),
         );

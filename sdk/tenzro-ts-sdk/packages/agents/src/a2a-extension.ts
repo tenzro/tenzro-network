@@ -11,18 +11,15 @@
  * SHA-256 of the RFC 8785 canonical params with the envelope keys removed.
  * The node shows a task only to the DID that opened it.
  *
- * An account that enrolled an ML-DSA-65 key also signs the preimage with
- * it, as the ML-DSA-65 leg of a composite under `A2A_ENVELOPE_CONTEXT`, sent
- * in a sixth key (`ENVELOPE_PQ_SIGNATURE_KEY`). The node requires that leg
- * from such an account and refuses it from any other.
- *
- * A passkey cannot sign an envelope: it signs WebAuthn client data, never a
- * message of the caller's choosing. An identity whose only key is a passkey
- * makes these calls from a device bound to it whose key is in a TPM or
- * Secure Enclave, with that device's account as the sender.
+ * The signature is the sender account's ML-DSA-65 signature over the
+ * message representative of the preimage under `A2A_ENVELOPE_CONTEXT`; the
+ * public key is the 1952-byte ML-DSA-65 key that names the account. An
+ * account that enrolled an SLH-DSA key also sends that leg in a sixth key
+ * (`ENVELOPE_SLH_DSA_SIGNATURE_KEY`); the node requires it from such an
+ * account and refuses it from any other.
  */
 
-import { compositeMessageRepresentative } from '@tenzro/core';
+import { messageRepresentative, type AccountSigner, ML_DSA_65_PUBLIC_KEY_LEN } from '@tenzro/core';
 
 /** Extension URI the agent card lists as required. */
 export const TENZRO_DID_ENVELOPE_EXTENSION_URI = 'https://tenzro.com/a2a/extensions/did-envelope';
@@ -30,10 +27,10 @@ export const TENZRO_DID_ENVELOPE_EXTENSION_URI = 'https://tenzro.com/a2a/extensi
 /** Metadata key carrying the sender's `did:tenzro:` DID. */
 export const ENVELOPE_SENDER_KEY = 'tenzro.a2a.envelope.sender';
 
-/** Metadata key carrying the signing public key (hex; 32 bytes Ed25519, 33 bytes secp256k1). */
+/** Metadata key carrying the sender account's ML-DSA-65 public key (hex, 1952 bytes). */
 export const ENVELOPE_PUBLIC_KEY_KEY = 'tenzro.a2a.envelope.public_key';
 
-/** Metadata key carrying the signature (hex). */
+/** Metadata key carrying the ML-DSA-65 signature (hex, 3309 bytes). */
 export const ENVELOPE_SIGNATURE_KEY = 'tenzro.a2a.envelope.signature';
 
 /** Metadata key carrying the single-use nonce (hex, 16 bytes). */
@@ -42,10 +39,10 @@ export const ENVELOPE_NONCE_KEY = 'tenzro.a2a.envelope.nonce';
 /** Metadata key carrying the signing time in unix milliseconds. */
 export const ENVELOPE_TIMESTAMP_KEY = 'tenzro.a2a.envelope.timestamp';
 
-/** Metadata key carrying the ML-DSA-65 leg, hex. */
-export const ENVELOPE_PQ_SIGNATURE_KEY = 'tenzro.a2a.envelope.pq_signature';
+/** Metadata key carrying the SLH-DSA leg, hex. */
+export const ENVELOPE_SLH_DSA_SIGNATURE_KEY = 'tenzro.a2a.envelope.pq_signature';
 
-/** Signature context of the ML-DSA-65 leg. */
+/** Signature context of the envelope signature. */
 export const A2A_ENVELOPE_CONTEXT = new TextEncoder().encode('tenzro/a2a/envelope');
 
 /** The envelope fields read from a message's metadata. */
@@ -94,24 +91,10 @@ export function extractTenzroDidEnvelope(
   return { sender, publicKey, signature, nonce, timestampMs };
 }
 
-/** The hardware P-256 key of the account a task call is made as. */
-export interface EnvelopeSigner {
-  /** The public key, `x || y` (64 bytes). */
-  publicKey(): Uint8Array;
-  /** `r || s` (64 bytes) over SHA-256 of `message`. */
-  sign(message: Uint8Array): Promise<Uint8Array>;
-  /**
-   * For an account that enrolled an ML-DSA-65 key: the ML-DSA-65 leg over
-   * `mPrime` (built by `compositeMessageRepresentative`) with the FIPS 204
-   * context string `COMPOSITE_LABEL_MLDSA65_P256`.
-   */
-  mlDsaLeg?(mPrime: Uint8Array): Promise<Uint8Array>;
-}
-
 /** Who a task call is made as: the DID and the key that signs for it. */
 export interface EnvelopeSender {
   did: string;
-  signer: EnvelopeSigner;
+  signer: AccountSigner;
 }
 
 const ENVELOPE_KEYS = [
@@ -120,7 +103,7 @@ const ENVELOPE_KEYS = [
   ENVELOPE_SIGNATURE_KEY,
   ENVELOPE_NONCE_KEY,
   ENVELOPE_TIMESTAMP_KEY,
-  ENVELOPE_PQ_SIGNATURE_KEY,
+  ENVELOPE_SLH_DSA_SIGNATURE_KEY,
 ];
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
@@ -174,27 +157,25 @@ export async function signEnvelope<P extends Record<string, unknown>>(
   params: P,
   sender: EnvelopeSender,
 ): Promise<P> {
-  const publicKey = sender.signer.publicKey();
-  if (publicKey.length !== 64) throw new Error(`the envelope key must be a P-256 key x || y (64 bytes), got ${publicKey.length}`);
+  const publicKey = sender.signer.mlDsaPublicKey();
+  if (publicKey.length !== ML_DSA_65_PUBLIC_KEY_LEN) {
+    throw new Error(`the envelope key must be an ML-DSA-65 key (${ML_DSA_65_PUBLIC_KEY_LEN} bytes), got ${publicKey.length}`);
+  }
   const nonce = toHex(globalThis.crypto.getRandomValues(new Uint8Array(16)));
   const timestampMs = Date.now();
   const digest = await paramsDigestHex(method, params);
   const preimage = envelopePreimage(audienceDid, method, envelopeTaskId(method, params), sender.did, nonce, timestampMs, digest);
-  const signature = await sender.signer.sign(new TextEncoder().encode(preimage));
-  if (signature.length !== 64) throw new Error(`the envelope signature must be r || s (64 bytes), got ${signature.length}`);
+  const legs = await sender.signer.signAccount(await messageRepresentative(A2A_ENVELOPE_CONTEXT, new TextEncoder().encode(preimage)));
   const out = JSON.parse(JSON.stringify(params)) as JsonObject;
   const holder = isMessageMethod(method) ? out.message : out;
   if (!isObject(holder)) throw new Error(`${method} params have no object to carry the envelope`);
   const metadata = isObject(holder.metadata) ? holder.metadata : {};
   metadata[ENVELOPE_SENDER_KEY] = sender.did;
   metadata[ENVELOPE_PUBLIC_KEY_KEY] = toHex(publicKey);
-  metadata[ENVELOPE_SIGNATURE_KEY] = toHex(signature);
+  metadata[ENVELOPE_SIGNATURE_KEY] = toHex(legs.mlDsa);
   metadata[ENVELOPE_NONCE_KEY] = nonce;
   metadata[ENVELOPE_TIMESTAMP_KEY] = timestampMs;
-  if (sender.signer.mlDsaLeg) {
-    const mPrime = await compositeMessageRepresentative(A2A_ENVELOPE_CONTEXT, new TextEncoder().encode(preimage));
-    metadata[ENVELOPE_PQ_SIGNATURE_KEY] = toHex(await sender.signer.mlDsaLeg(mPrime));
-  }
+  if (legs.slhDsa) metadata[ENVELOPE_SLH_DSA_SIGNATURE_KEY] = toHex(legs.slhDsa);
   holder.metadata = metadata;
   return out as unknown as P;
 }

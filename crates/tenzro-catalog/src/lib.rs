@@ -19,7 +19,7 @@ pub mod store;
 
 pub use entry::{
     CatalogEntry, Component, ComponentLicence, EntryDependency, EntryError, Licence, LicencePart,
-    Loader, ModelSpec, Source, SourceCheckpoint, ViewFile,
+    Loader, ModelSpec, SafetensorsModelEntry, Source, SourceCheckpoint, ViewFile,
 };
 pub use store::{Catalog, CatalogCell};
 
@@ -673,7 +673,15 @@ pub enum ModelArchitecture {
     Granite,
     GraniteH,
     Laguna,
+    /// Amazon Ergo, served by the Praecise engine's ds4 backend.
+    Ergo,
     Inkling,
+    /// Inkling 2 (`inkling2`): Thinking Machines' mixture-of-experts line
+    /// with image input (Inkling 2 Small).
+    Inkling2,
+    /// Inkling 2 Mini (`inkling2_loop`): the looped variant, whose middle
+    /// layers run three passes per token with a KV cache per pass.
+    Inkling2Loop,
     /// Mamba: a selective state-space model with no attention and no KV
     /// cache; its per-sequence state is a fixed-size recurrence.
     Mamba,
@@ -690,6 +698,11 @@ pub enum ModelArchitecture {
     /// `mistral4`, which has neither the indexer nor the sharing.
     MistralLarge4,
     Beam,
+    /// K2 Horizon (`k2-horizon`): IFM's dense and mixture-of-values-attention
+    /// mixture-of-experts line.
+    K2Horizon,
+    /// PaddleOCR-VL (`paddleocr`): the document-parsing vision-language model.
+    PaddleOcr,
     Hy4,
     Flint,
     Spark25,
@@ -742,11 +755,16 @@ impl std::fmt::Display for ModelArchitecture {
             Self::Granite => write!(f, "granite"),
             Self::GraniteH => write!(f, "granite-h"),
             Self::Laguna => write!(f, "laguna"),
+            Self::Ergo => write!(f, "ergo"),
             Self::Inkling => write!(f, "inkling"),
+            Self::Inkling2 => write!(f, "inkling2"),
+            Self::Inkling2Loop => write!(f, "inkling2-loop"),
             Self::Mamba => write!(f, "mamba"),
             Self::NemotronH => write!(f, "nemotron-h"),
             Self::MistralLarge4 => write!(f, "mistral-large4"),
             Self::Beam => write!(f, "beam"),
+            Self::K2Horizon => write!(f, "k2-horizon"),
+            Self::PaddleOcr => write!(f, "paddleocr"),
             Self::Hy4 => write!(f, "hy4"),
             Self::Flint => write!(f, "flint"),
             Self::Spark25 => write!(f, "spark25"),
@@ -791,11 +809,16 @@ impl ModelArchitecture {
             Self::Granite => &["granite", "granitemoe"],
             Self::GraniteH => &["granite", "granitehybrid"],
             Self::Laguna => &["laguna"],
+            Self::Ergo => &["ergo"],
             Self::Inkling => &["inkling"],
+            Self::Inkling2 => &["inkling2"],
+            Self::Inkling2Loop => &["inkling2_loop"],
             Self::Mamba => &["mamba", "mamba2"],
             Self::NemotronH => &["nemotron_h", "nemotron_h_moe"],
             Self::MistralLarge4 => &["mistral-large4"],
             Self::Beam => &["beam"],
+            Self::K2Horizon => &["k2-horizon"],
+            Self::PaddleOcr => &["paddleocr"],
             Self::Hy4 => &["hy_v4"],
             Self::Flint => &["flint"],
             Self::Spark25 => &["spark2_5"],

@@ -52,13 +52,14 @@ class TlsProvider(unittest.TestCase):
         self.assertEqual(check.missing(metadata("build"), read=lambda path: "fn main() {}"), [])
 
 
-    def test_every_workspace_in_the_tree_is_checked_vendored_crates_aside(self):
+    def test_every_workspace_in_the_tree_is_checked_vendored_crates_and_the_fuzz_harness_aside(self):
         manifests = {
             "Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n',
             "crates/net/Cargo.toml": '[package]\nname = "net"\n',
             "sdk/service/Cargo.toml": '[package]\nname = "service"\n\n[workspace]\n',
             "sdk/service/nested/Cargo.toml": "[workspace]\nresolver = \"3\"\n",
             "vendor/iroh/Cargo.toml": "[workspace]\n",
+            "fuzz/Cargo.toml": "[workspace]\n",
             "docs/Cargo.toml": '[package]\nname = "x"\n# [workspace] is mentioned, not declared\n',
         }
         self.assertEqual(

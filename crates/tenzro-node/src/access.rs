@@ -1080,6 +1080,10 @@ pub(crate) async fn handle_challenge(
 /// from, one registered on it, or for a delegated agent the key a serving
 /// machine holds for it under its Terms, `serving`) signed `message` (ECDSA
 /// P-256 raw r||s over SHA-256 of the message, or Ed25519 over the message).
+///
+/// This is a login factor for a machine's own hardware key: a successful
+/// answer yields only an access token tagged as a hardware-key credential and
+/// never an account signature, so it is not Tenzro authority.
 fn verify_device_answer(
     node: &TenzroNode,
     did: &str,
@@ -1155,45 +1159,41 @@ pub(crate) async fn handle_issue(
         .ok_or_else(|| refused("this node issues no access tokens"))?;
     let pending = node.access().challenges.take(id).map_err(refused)?;
     let (did, credential, passkey_only) = match str_param(proof, "kind")? {
-        "passkey" => {
+        "account_key" => {
             let validator = node
-                .webauthn_validator()
-                .ok_or_else(|| refused("this node verifies no passkeys"))?;
+                .keystore_validator()
+                .ok_or_else(|| refused("this node verifies no account keys"))?;
             let registry = node
                 .identity_registry()
                 .ok_or_else(|| refused("no identity registry"))?;
             let account = proof.get("account_address").and_then(Value::as_str);
-            let login = crate::mcp::oauth::PasskeyLogin {
+            let login = crate::mcp::oauth::KeyLogin {
                 account_address: account.unwrap_or_default(),
                 credential_id_b64: str_param(proof, "credential_id")?,
-                authenticator_data_b64: str_param(proof, "authenticator_data")?,
-                client_data_json_b64: str_param(proof, "client_data_json")?,
-                signature_b64: str_param(proof, "signature")?,
-                ml_dsa_signature_hex: proof.get("ml_dsa_signature").and_then(Value::as_str),
+                ml_dsa_signature_hex: str_param(proof, "ml_dsa_signature")?,
             };
             let active = |did: &str| {
                 registry
                     .resolve(did)
                     .is_ok_and(|i| i.status == tenzro_identity::IdentityStatus::Active)
             };
-            let pq_key = |did: &str| registry.resolve(did).ok().map(|i| i.pq_verifying_key);
-            let (did, post_quantum) = match account {
-                Some(_) => crate::mcp::oauth::verify_passkey_login_for_pairing(
+            let rp_id = node.http_surface().webauthn_rp_id();
+            let did = match account {
+                Some(_) => crate::mcp::oauth::verify_key_login(
                     validator,
+                    rp_id,
                     &pending.challenge,
                     &login,
                     active,
                     |account| crate::mcp::oauth::registered_genesis_key(registry, account),
-                    pq_key,
                 ),
                 // No account named: the node finds it from the credential.
-                None => crate::mcp::oauth::verify_passkey_login_by_credential(
+                None => crate::mcp::oauth::verify_key_login_by_credential(
                     validator,
                     &pending.challenge,
-                    node.http_surface().webauthn_rp_id(),
+                    rp_id,
                     &login,
                     active,
-                    pq_key,
                 ),
             }
             .map_err(refused)?;
@@ -1201,10 +1201,10 @@ pub(crate) async fn handle_issue(
                 && did != *expected
             {
                 return Err(refused(format!(
-                    "that passkey signs in {did}, not {expected}"
+                    "that key signs in {did}, not {expected}"
                 )));
             }
-            (did, crate::admin_audit::Credential::Passkey, !post_quantum)
+            (did, crate::admin_audit::Credential::Passkey, false)
         }
         "device" => {
             let did = pending.did.clone().ok_or_else(|| {

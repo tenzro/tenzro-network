@@ -15,27 +15,28 @@
 
 use super::{ProvenanceError, ProvenanceSigner, hash_content};
 use std::sync::Arc;
-use tenzro_crypto::composite::HybridSigner;
+use tenzro_crypto::account_signature::AccountSigner;
 use tenzro_types::ContentProvenanceManifest;
 use tenzro_types::primitives::{Address, Timestamp};
 
 /// The `algorithm` a hardware-signed manifest carries.
-pub const PROVENANCE_ALGORITHM: &str = "ecdsa-p256";
+pub const PROVENANCE_ALGORITHM: &str = "ml-dsa-65";
 
-/// Provenance signer that stamps manifests with an ECDSA-P256 signature made
-/// by the P-256 leg of the machine's hardware identity key.
+/// Provenance signer that stamps manifests with the ML-DSA-65 signature of
+/// the machine's identity key, under
+/// [`tenzro_crypto::SignatureContext::ContentProvenance`].
 ///
 /// Each provider node owns its signer and signs every inference response it
-/// returns. The signer's SEC1 public key lands inside the manifest itself
+/// returns. The signer's ML-DSA-65 public key lands inside the manifest itself
 /// (`signer_public_key`) so any third party can verify `signature` against
 /// `canonical_preimage()` without consulting the node.
 pub struct HardwareProvenanceSigner {
-    inner: Arc<dyn HybridSigner>,
+    inner: Arc<dyn AccountSigner>,
 }
 
 impl HardwareProvenanceSigner {
     /// Wrap the machine's hardware identity signer.
-    pub fn new(signer: Arc<dyn HybridSigner>) -> Self {
+    pub fn new(signer: Arc<dyn AccountSigner>) -> Self {
         Self { inner: signer }
     }
 
@@ -54,9 +55,7 @@ impl ProvenanceSigner for HardwareProvenanceSigner {
         output: &[u8],
         assertion: &str,
     ) -> Result<ContentProvenanceManifest, ProvenanceError> {
-        // Uncompressed SEC1: the identity's `x || y` behind the 0x04 tag.
-        let mut public_key = vec![0x04];
-        public_key.extend_from_slice(&self.inner.public_key().p256);
+        let public_key = self.inner.public_key().ml_dsa.clone();
         // Build the manifest first with an empty signature, then compute the
         // canonical preimage from the populated fields and sign that, so the
         // signed bytes can never drift from what verifiers re-compute.
@@ -74,8 +73,9 @@ impl ProvenanceSigner for HardwareProvenanceSigner {
         let preimage = manifest.canonical_preimage();
         manifest.signature = self
             .inner
-            .sign_external(&preimage)
-            .map_err(|e| ProvenanceError::SignatureFailure(e.to_string()))?;
+            .sign(tenzro_crypto::SignatureContext::ContentProvenance, &preimage)
+            .map_err(|e| ProvenanceError::SignatureFailure(e.to_string()))?
+            .ml_dsa;
 
         Ok(manifest)
     }
@@ -88,7 +88,7 @@ mod tests {
 
     fn signer() -> HardwareProvenanceSigner {
         HardwareProvenanceSigner::new(Arc::new(
-            tenzro_crypto::testing::TestHybridSigner::p256_only(5),
+            tenzro_crypto::testing::TestAccountSigner::new(5),
         ))
     }
 
@@ -109,16 +109,16 @@ mod tests {
         assert_eq!(manifest.content_hash, hash_content(output));
 
         verify_manifest(&manifest).expect("freshly signed manifest must verify");
-        let identity = tenzro_crypto::testing::TestHybridSigner::p256_only(5);
+        let identity = tenzro_crypto::testing::TestAccountSigner::new(5);
         super::super::verify_response_manifest(
             &manifest,
             output,
             "gpt-4-test",
-            Some(HybridSigner::public_key(&identity)),
+            Some(AccountSigner::public_key(&identity)),
         )
         .expect("the manifest names the registered identity key");
-        let other = tenzro_crypto::testing::TestHybridSigner::p256_only(6);
-        for registered in [Some(HybridSigner::public_key(&other)), None] {
+        let other = tenzro_crypto::testing::TestAccountSigner::new(6);
+        for registered in [Some(AccountSigner::public_key(&other)), None] {
             assert!(matches!(
                 super::super::verify_response_manifest(&manifest, output, "gpt-4-test", registered),
                 Err(ProvenanceError::KeyMismatch)
@@ -159,12 +159,13 @@ mod tests {
         assert!(matches!(err, ProvenanceError::VerificationFailed));
     }
 
+    /// A manifest that claims an ECDSA P-256 signature is refused.
     #[test]
-    fn unknown_algorithm_rejected() {
+    fn a_p256_manifest_is_refused() {
         let mut manifest = signer()
             .sign("m", Address::default(), b"x", ASSERTION_AI_GENERATED)
             .unwrap();
-        manifest.algorithm = "ml-dsa-65".to_string();
+        manifest.algorithm = "ecdsa-p256".to_string();
         let err = verify_manifest(&manifest).unwrap_err();
         assert!(matches!(err, ProvenanceError::UnsupportedAlgorithm(_)));
     }

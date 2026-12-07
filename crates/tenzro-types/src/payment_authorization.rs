@@ -23,15 +23,12 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::account_signature::CompositeSignature;
+use crate::account_signature::AccountSignature;
 use crate::primitives::Address;
 
 /// Domain tag prefixed to every payment-authorization preimage, so the
 /// signature can never be replayed as any other Tenzro signature.
 pub const PAYMENT_AUTHORIZATION_DOMAIN: &[u8] = b"tenzro/payment-authorization";
-
-/// Length of a payer's P-256 public key (`x || y`).
-pub const P256_PUBLIC_KEY_LEN: usize = 64;
 
 /// The payer's signature over [`payment_authorization_preimage`], carried on
 /// the settlement transaction.
@@ -40,7 +37,7 @@ pub const P256_PUBLIC_KEY_LEN: usize = 64;
 /// (`tenzro_crypto::account_address`); an enrolled ML-DSA-65 key never moves it. The signature is a composite
 /// signature under the payment-authorization context. The ML-DSA-65 leg is
 /// checked against the key the payer account has enrolled in chain state
-/// ([`crate::account_signature::enrolled_pq_key_storage_key`]), never a key
+/// ([`crate::account_signature::enrolled_slh_dsa_key_storage_key`]), never a key
 /// the record carries; an account with one enrolled must sign the hybrid.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaymentAuthorization {
@@ -48,7 +45,7 @@ pub struct PaymentAuthorization {
     #[serde(with = "hex_bytes")]
     pub public_key: Vec<u8>,
     /// Composite signature over the preimage.
-    pub signature: CompositeSignature,
+    pub signature: AccountSignature,
     /// The ceiling the payer signed. The settled amount must not exceed it.
     #[serde(with = "crate::primitives::u128_serde")]
     pub max_amount: u128,
@@ -449,7 +446,7 @@ pub struct EscrowVoucher {
     #[serde(with = "hex_bytes")]
     pub public_key: Vec<u8>,
     /// Composite signature over [`escrow_voucher_preimage`].
-    pub signature: CompositeSignature,
+    pub signature: AccountSignature,
     /// For an escrow a delegated agent's wallet funded: the agent and the
     /// serving node that signed. The keys are then empty and `signature` is
     /// that node's raw P-256 signature (`r || s`, no ML-DSA leg) over

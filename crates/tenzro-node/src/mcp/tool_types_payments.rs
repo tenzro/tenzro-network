@@ -40,34 +40,15 @@ pub struct PayStateProofKey {
     pub key: String,
 }
 
-/// The classical half of a composite signature.
+/// An account signature: the ML-DSA-65 signature and, when the account
+/// enrolled an SLH-DSA key, the SLH-DSA leg.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(tag = "form", rename_all = "snake_case")]
-pub enum PayClassicalProof {
-    /// A raw signature, hex.
-    Raw {
-        /// The signature, hex.
-        signature: String,
-    },
-    /// A WebAuthn assertion.
-    WebAuthn {
-        /// Authenticator data, hex.
-        authenticator_data: String,
-        /// Client data JSON, hex.
-        client_data_json: String,
-        /// The signature, hex.
-        signature: String,
-    },
-}
-
-/// A classical signature and, when the account enrolled one, an ML-DSA-65 signature.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct PayCompositeSignature {
-    /// The classical signature.
-    pub classical: PayClassicalProof,
+pub struct PayAccountSignature {
     /// The ML-DSA-65 signature, hex.
+    pub ml_dsa: String,
+    /// The SLH-DSA signature, hex, when the signer's key has an SLH-DSA key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pq: Option<String>,
+    pub slh_dsa: Option<String>,
 }
 
 /// What a client signs for an unsigned transaction.
@@ -503,7 +484,7 @@ pub struct PayAgentTermsApproval {
     /// The root's public key, bytes.
     pub root_public_key: Vec<u8>,
     /// The root's signature.
-    pub signature: PayCompositeSignature,
+    pub signature: PayAccountSignature,
 }
 
 /// One action of a delegated agent, as its serving node signs it.
@@ -1417,7 +1398,7 @@ pub struct PayEscrowVoucher {
     /// The payer's key, hex; empty for an agent voucher.
     pub public_key: String,
     /// The signature.
-    pub signature: PayCompositeSignature,
+    pub signature: PayAccountSignature,
     /// The agent signer, for an agent voucher.
     #[serde(default)]
     pub agent: Option<PayAgentVoucherSigner>,
@@ -2989,7 +2970,7 @@ pub enum PayRootApproval {
         /// The challenge.
         challenge_id: String,
         /// The signature.
-        signature: PayCompositeSignature,
+        signature: PayAccountSignature,
     },
 }
 
@@ -3126,7 +3107,7 @@ pub struct PaySignedRevokeIdentity {
     /// The sender's P-256 key, x || y, hex.
     pub public_key: String,
     /// The sender's signature.
-    pub signature: PayCompositeSignature,
+    pub signature: PayAccountSignature,
 }
 
 /// A revocation admitted.
@@ -3436,7 +3417,7 @@ pub struct PayPaymentAuthorization {
     /// The payer's hardware key, hex.
     pub public_key: String,
     /// The payer's signature.
-    pub signature: PayCompositeSignature,
+    pub signature: PayAccountSignature,
     /// The most it pays, base units.
     pub max_amount: PayAmount,
     /// The asset.

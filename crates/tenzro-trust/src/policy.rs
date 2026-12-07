@@ -35,9 +35,8 @@ pub const VIOLATION_TYPE: &str = "TenzroPolicyViolation";
 /// Longest validity of one policy document.
 pub const MAX_POLICY_DAYS: i64 = 366;
 
-/// The algorithm of every receipt key: a node's hardware identity key, P-256
-/// with an ML-DSA-65 leg when its hardware holds one.
-pub const RECEIPT_KEY_ALGORITHM: &str = "p256";
+/// The algorithm of every receipt key: a node's ML-DSA-65 identity key.
+pub const RECEIPT_KEY_ALGORITHM: &str = "ml-dsa-65";
 
 /// A key the operator's nodes sign inference receipts under: a node's
 /// hardware identity key, which certifies the node's session keys.
@@ -46,27 +45,27 @@ pub const RECEIPT_KEY_ALGORITHM: &str = "p256";
 pub struct ReceiptKey {
     /// [`RECEIPT_KEY_ALGORITHM`].
     pub algorithm: String,
-    /// Hex P-256 point, `x || y` (64 bytes).
+    /// Hex ML-DSA-65 verifying key (1952 bytes).
     pub public_key: String,
-    /// Hex ML-DSA-65 verifying key, when the identity has one.
+    /// Hex SLH-DSA-SHAKE-192s verifying key, when the identity has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pq_public_key: Option<String>,
-    /// Hex of the bincode-encoded composite signature by this key over
+    pub slh_dsa_public_key: Option<String>,
+    /// Hex of the bincode-encoded account signature by this key over
     /// [`receipt_key_binding`] for the operator, under
     /// [`SignatureContext::ReceiptKeyBinding`], so only the holder of a key
     /// can bind it to an operator.
     ///
-    /// [`SignatureContext::ReceiptKeyBinding`]: tenzro_crypto::composite::SignatureContext::ReceiptKeyBinding
+    /// [`SignatureContext::ReceiptKeyBinding`]: tenzro_crypto::account_signature::SignatureContext::ReceiptKeyBinding
     pub binding: String,
 }
 
 impl ReceiptKey {
     /// Bind `identity` to `operator` with the identity's own signature.
     pub fn bind(
-        identity: &dyn tenzro_crypto::composite::HybridSigner,
+        identity: &dyn tenzro_crypto::account_signature::AccountSigner,
         operator: &str,
     ) -> tenzro_crypto::Result<Self> {
-        use tenzro_crypto::composite::SignatureContext;
+        use tenzro_crypto::account_signature::SignatureContext;
         let key = identity.public_key();
         let signature = identity.sign(
             SignatureContext::ReceiptKeyBinding,
@@ -76,42 +75,42 @@ impl ReceiptKey {
             .map_err(|e| tenzro_crypto::CryptoError::InvalidSignature(e.to_string()))?;
         Ok(Self {
             algorithm: RECEIPT_KEY_ALGORITHM.to_string(),
-            public_key: hex::encode(&key.p256),
-            pq_public_key: key.pq.as_ref().map(hex::encode),
+            public_key: hex::encode(&key.ml_dsa),
+            slh_dsa_public_key: key.slh_dsa.as_ref().map(hex::encode),
             binding: hex::encode(binding),
         })
     }
 
-    /// The composite key this entry names, when it is well formed.
-    pub fn composite_key(&self) -> Option<tenzro_crypto::composite::CompositePublicKey> {
+    /// The key this entry names, when it is well formed.
+    pub fn account_key(&self) -> Option<tenzro_crypto::account_signature::AccountPublicKey> {
         if self.algorithm != RECEIPT_KEY_ALGORITHM {
             return None;
         }
-        let p256 = hex::decode(&self.public_key).ok()?;
-        let pq = match &self.pq_public_key {
-            Some(pq) => Some(hex::decode(pq).ok()?),
+        let ml_dsa = hex::decode(&self.public_key).ok()?;
+        let slh_dsa = match &self.slh_dsa_public_key {
+            Some(key) => Some(hex::decode(key).ok()?),
             None => None,
         };
-        tenzro_crypto::composite::CompositePublicKey::new(p256, pq).ok()
+        tenzro_crypto::account_signature::AccountPublicKey::new(ml_dsa, slh_dsa).ok()
     }
 
     /// Whether the key signed a binding to `operator`.
     fn binds(&self, operator: &str) -> bool {
-        use tenzro_crypto::composite::{
-            CompositeSignature, PqPolicy, SignatureContext, verify_composite,
+        use tenzro_crypto::account_signature::{
+            AccountSignature, SlhDsaPolicy, SignatureContext, verify_account_signature,
         };
-        let (Some(key), Ok(bytes)) = (self.composite_key(), hex::decode(&self.binding)) else {
+        let (Some(key), Ok(bytes)) = (self.account_key(), hex::decode(&self.binding)) else {
             return false;
         };
-        let Ok(signature) = bincode::deserialize::<CompositeSignature>(&bytes) else {
+        let Ok(signature) = bincode::deserialize::<AccountSignature>(&bytes) else {
             return false;
         };
-        verify_composite(
+        verify_account_signature(
             &key,
             SignatureContext::ReceiptKeyBinding,
             &receipt_key_binding(operator),
             &signature,
-            PqPolicy::WhenPresent,
+            SlhDsaPolicy::WhenPresent,
         )
         .is_ok()
     }
@@ -239,12 +238,12 @@ impl OperatorPolicy {
             .map_err(|e| invalid(format!("receiptKeys: {e}")))?;
         for k in &receipt_keys {
             let lowercase = k.public_key == k.public_key.to_lowercase()
-                && k.pq_public_key
+                && k.slh_dsa_public_key
                     .as_ref()
-                    .is_none_or(|pq| *pq == pq.to_lowercase());
-            if k.composite_key().is_none() || !lowercase {
+                    .is_none_or(|key| *key == key.to_lowercase());
+            if k.account_key().is_none() || !lowercase {
                 return Err(invalid(
-                    "a receipt key is a lowercase hex p256 key (x || y, 64 bytes), with its ML-DSA-65 key when it has one",
+                    "a receipt key is a lowercase hex ML-DSA-65 key (1952 bytes), with its SLH-DSA key when it has one",
                 ));
             }
             if !k.binds(&operator) {
@@ -379,14 +378,11 @@ pub type IdentityKeyReceipts =
 /// made by the key it names (`signer_public_key`), or, when `identity_keys`
 /// is given, any other form that check accepts.
 fn verify_receipt(r: &JurisdictionReceipt, identity_keys: Option<&IdentityKeyReceipts>) -> bool {
-    let Ok(at_ms) = u64::try_from(r.signed_at.as_millis()) else {
-        return false;
-    };
     let (Some(raw), Ok(identity)) = (
         r.batched.as_deref(),
-        tenzro_crypto::composite::CompositePublicKey::new(
+        tenzro_crypto::account_signature::AccountPublicKey::new(
             r.signer_public_key.clone(),
-            r.signer_pq_key.clone(),
+            None,
         ),
     ) else {
         return false;
@@ -395,7 +391,7 @@ fn verify_receipt(r: &JurisdictionReceipt, identity_keys: Option<&IdentityKeyRec
         return identity_keys.is_some_and(|check| check(r).is_ok());
     };
     tenzro_crypto::batch::RecordSignature::batched(sig)
-        .verify_record_at(&identity, &r.canonical_preimage(), at_ms)
+        .verify_now(&identity, &r.canonical_preimage())
         .is_ok()
 }
 
@@ -439,8 +435,8 @@ pub fn verify_violation_with(
     let named = policy
         .receipt_keys
         .iter()
-        .filter_map(ReceiptKey::composite_key)
-        .any(|k| k.p256 == receipt.signer_public_key && k.pq == receipt.signer_pq_key);
+        .filter_map(ReceiptKey::account_key)
+        .any(|k| k.ml_dsa == receipt.signer_public_key);
     if !named {
         return Err(invalid(
             "the receipt was not signed by a key the policy names",
@@ -517,20 +513,20 @@ pub(crate) mod tests {
     use super::*;
     use crate::credential::tests::t;
     use crate::proof::testkit::TestKey;
-    use tenzro_crypto::composite::HybridSigner as _;
+    use tenzro_crypto::account_signature::AccountSigner as _;
     use tenzro_types::model::JurisdictionClaim;
     use tenzro_types::primitives::{Address, Hash, Timestamp};
 
     /// A serving node's hardware identity stand-in and its record signer.
     pub(crate) struct ReceiptSigner(
-        pub std::sync::Arc<tenzro_crypto::composite::testing::TestHybridSigner>,
+        pub std::sync::Arc<tenzro_crypto::account_signature::testing::TestAccountSigner>,
         tenzro_crypto::batch::ImmediateRecordSigner,
     );
 
     impl ReceiptSigner {
         pub(crate) fn new() -> Self {
             let id =
-                std::sync::Arc::new(tenzro_crypto::composite::testing::TestHybridSigner::random());
+                std::sync::Arc::new(tenzro_crypto::account_signature::testing::TestAccountSigner::random());
             let session = tenzro_crypto::batch::ImmediateRecordSigner::new(id.clone());
             Self(id, session)
         }
@@ -555,8 +551,7 @@ pub(crate) mod tests {
                     declared_at: Timestamp::new(0),
                 },
                 signed_at: Timestamp::new(t(at).timestamp_millis()),
-                signer_public_key: self.0.public_key().p256.clone(),
-                signer_pq_key: self.0.public_key().pq.clone(),
+                signer_public_key: self.0.public_key().ml_dsa.clone(),
                 batched: None,
             };
             let signed =
@@ -759,8 +754,7 @@ pub(crate) mod tests {
         let policy = OperatorPolicy::parse(&doc).unwrap();
         // The framer's own session signs a receipt that names the operator's key.
         let mut r = framer.receipt("forbidden", "DE", "2026-02-01T00:00:00Z");
-        r.signer_public_key = rs.0.public_key().p256.clone();
-        r.signer_pq_key = rs.0.public_key().pq.clone();
+        r.signer_public_key = rs.0.public_key().ml_dsa.clone();
         assert!(
             verify_violation(
                 &violation_evidence(&doc, &r, Clause::ServesModels),

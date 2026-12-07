@@ -32,7 +32,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tenzro_crypto::batch::{RecordSignature, RecordSigner};
-use tenzro_crypto::composite::CompositePublicKey;
+use tenzro_crypto::account_signature::AccountPublicKey;
 use tenzro_types::inference_verification::VerificationLevel;
 use tenzro_types::model::BillableUnits;
 
@@ -319,7 +319,7 @@ pub struct InferenceReceipt {
     pub activation_fingerprint: Option<String>,
     pub signed_at_ms: u64,
     /// The signing node's hardware identity key.
-    pub public_key: CompositePublicKey,
+    pub public_key: AccountPublicKey,
     /// Signature over [`InferenceReceipt::preimage`] by a session key that
     /// `public_key` certified.
     pub signature: RecordSignature,
@@ -383,7 +383,7 @@ struct ReceiptBinding<'a> {
     nonce: &'a str,
     input_commitment: &'a str,
     output_hash: &'a str,
-    public_key: &'a CompositePublicKey,
+    public_key: &'a AccountPublicKey,
 }
 
 fn tee_binding_of(b: &ReceiptBinding<'_>) -> [u8; 32] {
@@ -423,11 +423,11 @@ fn put_bytes(buf: &mut Vec<u8>, b: &[u8]) {
     put_receipt_field(buf, b);
 }
 
-/// A composite key: its P-256 point, then its ML-DSA-65 key (empty when it
+/// An identity key: its ML-DSA-65 key, then its SLH-DSA key (empty when it
 /// has none).
-fn put_key(buf: &mut Vec<u8>, key: &CompositePublicKey) {
-    put_bytes(buf, &key.p256);
-    put_bytes(buf, key.pq.as_deref().unwrap_or_default());
+fn put_key(buf: &mut Vec<u8>, key: &AccountPublicKey) {
+    put_bytes(buf, &key.ml_dsa);
+    put_bytes(buf, key.slh_dsa.as_deref().unwrap_or_default());
 }
 
 /// The signed fields of a receipt.
@@ -448,7 +448,7 @@ struct Unsigned<'a> {
     tee: Option<&'a TeeEvidence>,
     activation_fingerprint: Option<&'a str>,
     signed_at_ms: u64,
-    public_key: &'a CompositePublicKey,
+    public_key: &'a AccountPublicKey,
 }
 
 impl Unsigned<'_> {
@@ -497,8 +497,7 @@ impl Unsigned<'_> {
         // and the signer's identity key.
         buf.extend_from_slice(&receipt_preimage_tail(
             self.signed_at_ms,
-            &self.public_key.p256,
-            self.public_key.pq.as_deref(),
+            &self.public_key.ml_dsa,
         ));
         buf
     }
@@ -592,7 +591,7 @@ impl InferenceReceipt {
     /// signed, and the model hash against the catalog's.
     pub fn verify_offline(&self, catalog_model_hash: &str) -> Result<(), ReceiptError> {
         self.signature
-            .verify_record_at(&self.public_key, &self.preimage(), self.signed_at_ms)
+            .verify(&self.public_key, &self.preimage(), self.signed_at_ms)
             .map_err(|_| ReceiptError::BadSignature)?;
         if self.model_hash != catalog_model_hash {
             return Err(ReceiptError::ModelHashMismatch(self.model_hash.clone()));
@@ -674,7 +673,7 @@ impl InferenceReceipt {
     /// machine is the one the signing key itself names, whatever the receipt
     /// says, so a receipt cannot point the lookup at another identity.
     pub fn signature_revoked_at_ms(&self, state: &dyn tenzro_vm::VmState) -> Option<u64> {
-        let signer = tenzro_types::did_derivation::machine_did(&self.public_key.p256);
+        let signer = tenzro_types::did_derivation::machine_did(&self.public_key.ml_dsa);
         tenzro_vm::native::delegation_revoked_at_ms(
             state,
             &signer,
@@ -685,7 +684,7 @@ impl InferenceReceipt {
     /// Check the signature, and that it was made by `pinned_key`: the
     /// hardware identity key registered for the provider's machine DID, both
     /// legs.
-    pub fn verify_signature(&self, pinned_key: &CompositePublicKey) -> Result<(), ReceiptError> {
+    pub fn verify_signature(&self, pinned_key: &AccountPublicKey) -> Result<(), ReceiptError> {
         if self.public_key != *pinned_key {
             return Err(ReceiptError::KeyMismatch);
         }
@@ -702,7 +701,7 @@ impl InferenceReceipt {
     /// the ones the provider's usage block reported.
     pub fn verify_for_forward(
         &self,
-        pinned_key: &CompositePublicKey,
+        pinned_key: &AccountPublicKey,
         model_id: &str,
         expected: &ModelIdentity,
         nonce: &str,
@@ -851,7 +850,7 @@ pub async fn sign_local(
 async fn attest(
     provider: &dyn tenzro_tee::TeeProvider,
     claims: &ReceiptClaims,
-    public_key: &CompositePublicKey,
+    public_key: &AccountPublicKey,
 ) -> Result<TeeEvidence, ReceiptError> {
     let binding = tee_binding_of(&ReceiptBinding {
         model_id: &claims.model_id,
@@ -961,10 +960,10 @@ mod tests {
         // Length prefixes: moving a byte across the boundary changes the hash.
         assert_ne!(task_commitment("embe", b"dhello"), a);
     }
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
 
     fn session() -> ImmediateRecordSigner {
-        ImmediateRecordSigner::new(std::sync::Arc::new(TestHybridSigner::random()))
+        ImmediateRecordSigner::new(std::sync::Arc::new(TestAccountSigner::random()))
     }
 
     fn sampling() -> SamplingParams {
@@ -1013,7 +1012,7 @@ mod tests {
         revoke(&mut state, "did:tenzro:machine:someone-else", 5);
         assert_eq!(r.signature_revoked_at_ms(&state), None);
 
-        let signer = tenzro_types::did_derivation::machine_did(&r.public_key.p256);
+        let signer = tenzro_types::did_derivation::machine_did(&r.public_key.ml_dsa);
         revoke(&mut state, &signer, 9);
         assert_eq!(r.signature_revoked_at_ms(&state), Some(9));
         // The machine the receipt says it is does not steer the lookup.
@@ -1030,7 +1029,7 @@ mod tests {
         let r = signed(&session());
         let mut state = tenzro_vm::StateAdapter::new();
         assert_eq!(r.check_not_revoked(&state), Ok(()));
-        let signer = tenzro_types::did_derivation::machine_did(&r.public_key.p256);
+        let signer = tenzro_types::did_derivation::machine_did(&r.public_key.ml_dsa);
         let at = r.signed_at_ms + 60_000;
         state.set_storage(
             &tenzro_vm::native::SYSTEM_ADDRESS,
@@ -1378,14 +1377,15 @@ mod tests {
             r.verify_signature(signer.identity()),
             Err(ReceiptError::BadSignature)
         );
-        // A pin is the whole registered key: the P-256 point alone does not
-        // match a hybrid identity.
-        let hybrid = ImmediateRecordSigner::new(std::sync::Arc::new(TestHybridSigner::hybrid(9)));
-        let r = signed(&hybrid);
-        r.verify_signature(hybrid.identity()).unwrap();
-        let classical_only = CompositePublicKey::new(hybrid.identity().p256.clone(), None).unwrap();
+        // A pin is the whole registered key: the ML-DSA-65 key alone does not
+        // match an identity that has an SLH-DSA key too.
+        let both =
+            ImmediateRecordSigner::new(std::sync::Arc::new(TestAccountSigner::with_slh_dsa(9)));
+        let r = signed(&both);
+        r.verify_signature(both.identity()).unwrap();
+        let ml_dsa_only = AccountPublicKey::new(both.identity().ml_dsa.clone(), None).unwrap();
         assert_eq!(
-            r.verify_signature(&classical_only),
+            r.verify_signature(&ml_dsa_only),
             Err(ReceiptError::KeyMismatch)
         );
     }
@@ -1447,8 +1447,8 @@ mod tests {
     #[test]
     fn a_receipt_signed_in_a_hardware_batch_verifies_and_round_trips() {
         use tenzro_crypto::batch::{BatchParams, BatchRecordSigner, BatchService};
-        let id: std::sync::Arc<dyn tenzro_crypto::composite::HybridSigner> =
-            std::sync::Arc::new(TestHybridSigner::hybrid(14));
+        let id: std::sync::Arc<dyn tenzro_crypto::account_signature::AccountSigner> =
+            std::sync::Arc::new(TestAccountSigner::new(14));
         let service = std::sync::Arc::new(
             BatchService::new(
                 id,
@@ -1469,9 +1469,9 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&r).unwrap()).unwrap();
         assert_eq!(again, r);
         // Another key does not stand behind it.
-        let other = TestHybridSigner::hybrid(15);
+        let other = TestAccountSigner::new(15);
         assert_eq!(
-            r.verify_signature(tenzro_crypto::composite::HybridSigner::public_key(&other)),
+            r.verify_signature(tenzro_crypto::account_signature::AccountSigner::public_key(&other)),
             Err(ReceiptError::KeyMismatch)
         );
     }

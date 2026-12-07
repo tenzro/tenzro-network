@@ -38,7 +38,7 @@ fn bad(message: impl Into<String>) -> JsonRpcError {
     }
 }
 
-/// This node's seat identity: its validator address and P-256 key.
+/// This node's seat identity: its validator address and ML-DSA-65 key.
 struct OwnSeat {
     voter: String,
     public_key: Vec<u8>,
@@ -50,7 +50,7 @@ fn own_seat(node: &TenzroNode) -> Result<OwnSeat, JsonRpcError> {
         message: "this node has no hardware identity key".to_string(),
         data: None,
     })?;
-    let public_key = signer.public_key().p256.clone();
+    let public_key = signer.public_key().ml_dsa.clone();
     let account = signer.public_key().account_slot();
     let voter = node
         .validator_registry()
@@ -69,7 +69,7 @@ fn own_seat(node: &TenzroNode) -> Result<OwnSeat, JsonRpcError> {
 }
 
 /// Signs `message` with this node's validator key under the challenge-vote
-/// context, as `hex(p256 key || signature)`.
+/// context, as `hex(ML-DSA-65 key || signature)`.
 fn sign_as_seat(node: &TenzroNode, seat: &OwnSeat, message: &[u8]) -> Result<String, JsonRpcError> {
     let signer = node.identity_signer().ok_or_else(|| JsonRpcError {
         code: -32000,
@@ -78,7 +78,7 @@ fn sign_as_seat(node: &TenzroNode, seat: &OwnSeat, message: &[u8]) -> Result<Str
     })?;
     let signature = signer
         .sign(
-            tenzro_crypto::composite::SignatureContext::ChallengeVote,
+            tenzro_crypto::account_signature::SignatureContext::ChallengeVote,
             message,
         )
         .map_err(|e| JsonRpcError {
@@ -86,19 +86,8 @@ fn sign_as_seat(node: &TenzroNode, seat: &OwnSeat, message: &[u8]) -> Result<Str
             message: format!("signing failed: {e}"),
             data: None,
         })?;
-    let tenzro_crypto::composite::ClassicalProof::Raw {
-        signature: raw_signature,
-    } = signature.classical
-    else {
-        return Err(JsonRpcError {
-            code: -32603,
-            message: "the identity key returned a WebAuthn assertion, not a raw signature"
-                .to_string(),
-            data: None,
-        });
-    };
     Ok(hex::encode(
-        [seat.public_key.as_slice(), raw_signature.as_slice()].concat(),
+        [seat.public_key.as_slice(), signature.ml_dsa.as_slice()].concat(),
     ))
 }
 

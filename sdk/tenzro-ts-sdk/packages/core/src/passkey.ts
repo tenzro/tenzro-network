@@ -1,8 +1,10 @@
 /**
- * Passkey signing: a {@link PlatformAuthenticator} drives the WebAuthn
- * ceremony and {@link WebAuthnSigner} signs a 32-byte digest with it. An
- * account acts through transactions its keystore authorizes, signed this
- * way.
+ * Passkey login and unlock: a {@link PlatformAuthenticator} drives the
+ * WebAuthn ceremony and {@link WebAuthnSigner} asserts over a 32-byte
+ * challenge with it. A passkey (P-256) is a login and unlock factor only:
+ * its assertion proves user presence to a node's sign-in and releases the
+ * person's ML-DSA-65 key; it is never Tenzro authority, and no verifier
+ * accepts it in place of the ML-DSA-65 account signature.
  *
  * # Where the actual ceremony runs
  *
@@ -137,7 +139,7 @@ function resolveConfig(cfg: PasskeyConfig): ResolvedPasskeyConfig {
   };
 }
 
-/** {@link Signer} impl that delegates to a {@link PlatformAuthenticator}. */
+/** {@link Signer} impl that delegates a login or unlock assertion to a {@link PlatformAuthenticator}. */
 export class WebAuthnSigner implements Signer {
   constructor(
     private readonly authenticator: PlatformAuthenticator,

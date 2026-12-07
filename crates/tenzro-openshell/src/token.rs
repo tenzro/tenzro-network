@@ -11,7 +11,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use serde::{Deserialize, Serialize};
 use tenzro_crypto::batch::{RecordSignature, RecordSigner};
-use tenzro_crypto::composite::CompositePublicKey;
+use tenzro_crypto::account_signature::AccountPublicKey;
 
 const PREFIX: &str = "tzs1";
 const DOMAIN: &[u8] = b"tenzro/openshell/credential/v1";
@@ -54,7 +54,7 @@ pub fn mint(signer: &dyn RecordSigner, claims: &Claims) -> Result<String, String
 
 /// Check a credential's signature under `identity` and its expiry at
 /// `now_ms`; returns its claims.
-pub fn verify(identity: &CompositePublicKey, token: &str, now_ms: u64) -> Result<Claims, String> {
+pub fn verify(identity: &AccountPublicKey, token: &str, now_ms: u64) -> Result<Claims, String> {
     let mut parts = token.split('.');
     let (Some(PREFIX), Some(claims), Some(sig), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -71,7 +71,7 @@ pub fn verify(identity: &CompositePublicKey, token: &str, now_ms: u64) -> Result
         serde_json::from_slice(&sig).map_err(|e| format!("credential signature: {e}"))?;
     let claims: Claims =
         serde_json::from_slice(&json).map_err(|e| format!("credential claims: {e}"))?;
-    sig.verify_record_at(identity, &message(&json), claims.iat_ms)
+    sig.verify(identity, &message(&json), claims.iat_ms)
         .map_err(|e| format!("credential signature: {e}"))?;
     if now_ms >= claims.exp_ms {
         return Err("credential expired".to_string());
@@ -83,8 +83,8 @@ pub fn verify(identity: &CompositePublicKey, token: &str, now_ms: u64) -> Result
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use tenzro_crypto::composite::HybridSigner;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::account_signature::AccountSigner;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
 
     fn claims(exp_ms: u64) -> Claims {
         Claims {
@@ -100,7 +100,7 @@ mod tests {
 
     #[test]
     fn a_minted_credential_verifies_until_it_expires() {
-        let id = Arc::new(TestHybridSigner::p256_only(3));
+        let id = Arc::new(TestAccountSigner::new(3));
         let signer = tenzro_crypto::batch::ImmediateRecordSigner::new(id.clone());
         let now = crate::now_ms();
         let t = mint(&signer, &claims(now + 1000)).unwrap();
@@ -113,7 +113,7 @@ mod tests {
 
     #[test]
     fn a_widened_scope_is_refused() {
-        let id = Arc::new(TestHybridSigner::p256_only(3));
+        let id = Arc::new(TestAccountSigner::new(3));
         let signer = tenzro_crypto::batch::ImmediateRecordSigner::new(id.clone());
         let now = crate::now_ms();
         let t = mint(&signer, &claims(now + 1000)).unwrap();
@@ -129,8 +129,8 @@ mod tests {
 
     #[test]
     fn another_nodes_credential_is_refused() {
-        let id = Arc::new(TestHybridSigner::p256_only(3));
-        let other = TestHybridSigner::p256_only(4);
+        let id = Arc::new(TestAccountSigner::new(3));
+        let other = TestAccountSigner::new(4);
         let signer = tenzro_crypto::batch::ImmediateRecordSigner::new(id);
         let now = crate::now_ms();
         let t = mint(&signer, &claims(now + 1000)).unwrap();

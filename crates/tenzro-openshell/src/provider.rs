@@ -20,7 +20,7 @@ use axum::routing::{get, post};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use serde_json::{Value as Json, json};
-use tenzro_crypto::composite::CompositePublicKey;
+use tenzro_crypto::account_signature::AccountPublicKey;
 use tenzro_types::agent_audit::{ActionKind, ActionOutcome, SignedAuditEntry};
 use tenzro_types::primitives::Address;
 
@@ -88,7 +88,7 @@ pub struct Pricing {
 /// The provider endpoint.
 pub struct TenzroProvider {
     authority: Arc<dyn Authority>,
-    issuer: CompositePublicKey,
+    issuer: AccountPublicKey,
     records: Arc<RecordLog>,
     route: Arc<dyn Route>,
     pricing: Pricing,
@@ -121,7 +121,7 @@ impl TenzroProvider {
     /// A provider accepting credentials the serving node `issuer` minted.
     pub fn new(
         authority: Arc<dyn Authority>,
-        issuer: CompositePublicKey,
+        issuer: AccountPublicKey,
         records: Arc<RecordLog>,
         route: Arc<dyn Route>,
         pricing: Pricing,

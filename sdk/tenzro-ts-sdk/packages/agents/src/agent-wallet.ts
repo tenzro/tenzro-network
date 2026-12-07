@@ -1,5 +1,5 @@
 /**
- * `TenzroAgentWallet` — the composite agent-wallet surface.
+ * `TenzroAgentWallet` — the agent-wallet surface.
  *
  * Composes `passkeyRpc.*`, `bond.*`, and delegation-scope
  * helpers into one class so a developer can do:
@@ -13,7 +13,7 @@
  *   });
  *
  * Substrates composed:
- *   - `tenzro_enrollPasskey`       → the account the passkey derives,
+ *   - `tenzro_enrollAccountKey`       → the account the passkey derives,
  *     with its keystore (the passkey alone until its first change).
  *   - `PostAgentBond` typed tx via `tenzro_sendRawTransaction` /
  *     `tenzro_getAgentBond` /
@@ -25,7 +25,7 @@
  * Three-class TDIP identity model:
  *   spawn()       — autonomous-agent class (TEE-attested).
  *   delegateTo()  — delegated-agent class (controller-signed scope).
- *   getRisk()     — composite risk score combining bond status
+ *   getRisk()     — risk score combining bond status
  *                   and delegation scope — for explorer + counterparty surfaces.
  *
  * What this class does NOT do (deliberately):
@@ -65,7 +65,7 @@ export interface SpawnAgentResult {
   anchor: KeystoreAnchor | null;
 }
 
-/** Composite risk profile — what an explorer page or a counterparty
+/** Risk profile — what an explorer page or a counterparty
  *  RPC consumer should look at before transacting with an agent.
  *  Substrate already exists on the node; this just packages it. */
 export interface AgentRiskSnapshot {
@@ -122,7 +122,7 @@ export class TenzroAgentWallet {
   }
 
   /**
-   * Composite risk snapshot for a given agent DID. Pulls bond state
+   * Risk snapshot for a given agent DID. Pulls bond state
    * via `tenzro_listAgentBondsByController`: active bond total, last
    * slashing and last insurance claim.
    *

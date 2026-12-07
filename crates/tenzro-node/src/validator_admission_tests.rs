@@ -24,9 +24,6 @@ fn keys(seed: u8) -> (Address, ValidatorPublicKey, [u8; 32]) {
         tenzro_crypto::pq::MlDsaSigningKey::generate()
             .verifying_key_bytes()
             .to_vec(),
-        tenzro_crypto::P256KeyPair::generate()
-            .public_key_sec1()
-            .to_vec(),
     )
     .expect("well-formed key");
     (Address::new([seed; 32]), key, [seed; 32])
@@ -57,7 +54,6 @@ fn seed(registry: &ValidatorRegistry, who: &Address, key: &ValidatorPublicKey, t
         .seed_genesis_active(
             *who,
             key.ml_dsa.clone(),
-            key.p256.clone(),
             who.0,
             *who,
             tnzo * ONE_TNZO,

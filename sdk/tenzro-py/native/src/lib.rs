@@ -1,15 +1,18 @@
 //! Python binding over the device-key core shared with the Node.js binding.
 //!
-//! It exposes exactly what the core exposes about a hardware key: its public
-//! key, a signature over a caller-supplied 32-byte digest, and the backend's
-//! attestation evidence. There is no call that returns, imports or exports
-//! private key material, and no constructor that accepts one: a key object
-//! can only come from `DeviceKey.open`, which goes to the TPM (Linux
-//! `/dev/tpmrm0`, Windows TBS) or the Apple Secure Enclave. A machine with
-//! neither gets an error, never a key held in memory.
+//! It exposes exactly what the core exposes: `AccountKey`, the ML-DSA-65 key
+//! that signs as Tenzro authority (its public key and a signature over a
+//! message representative), and `DeviceKey`, the hardware P-256 key (its
+//! public key, an ES256 signature over a caller-supplied 32-byte digest for
+//! external protocols, and the backend's attestation evidence; never Tenzro
+//! authority). There is no call that returns, imports or exports private key
+//! material, and no constructor that accepts one: a key object can only come
+//! from `open`, which goes to the TPM (Linux `/dev/tpmrm0`, Windows TBS) or
+//! the Apple Secure Enclave. A machine with neither gets an error, never a
+//! key held in memory.
 
 pub use tenzro_device_key_node::{
-    Key, KeyAttestation, NO_HARDWARE, platform_backend, set_key_namespace,
+    AccountKey, Key, KeyAttestation, NO_HARDWARE, platform_backend, set_key_namespace,
 };
 
 #[cfg(feature = "python")]
@@ -33,6 +36,42 @@ mod python {
     }
 
     /// One hardware-resident P-256 key.
+    #[pyclass(frozen, module = "tenzro_device_key")]
+    struct AccountKey {
+        key: super::AccountKey,
+    }
+
+    #[pymethods]
+    impl AccountKey {
+        #[staticmethod]
+        fn open(label: &str) -> PyResult<Self> {
+            super::AccountKey::open(label)
+                .map(|key| Self { key })
+                .map_err(PyRuntimeError::new_err)
+        }
+
+        #[getter]
+        fn backend(&self) -> &'static str {
+            self.key.backend()
+        }
+
+        fn public_key<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+            PyBytes::new(py, &self.key.public_key())
+        }
+
+        fn sign<'py>(
+            &self,
+            py: Python<'py>,
+            representative: &[u8],
+        ) -> PyResult<Bound<'py, PyBytes>> {
+            let representative = representative.to_vec();
+            let sig = py
+                .detach(|| self.key.sign(&representative))
+                .map_err(PyRuntimeError::new_err)?;
+            Ok(PyBytes::new(py, &sig))
+        }
+    }
+
     #[pyclass(frozen, module = "tenzro_device_key")]
     struct DeviceKey {
         key: super::Key,
@@ -103,6 +142,7 @@ mod python {
     fn tenzro_device_key(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(platform_backend, m)?)?;
         m.add_function(wrap_pyfunction!(set_key_namespace, m)?)?;
+        m.add_class::<AccountKey>()?;
         m.add_class::<DeviceKey>()?;
         m.add("NO_HARDWARE", super::NO_HARDWARE)?;
         Ok(())
@@ -124,5 +164,6 @@ mod tests {
     #[test]
     fn open_refuses_an_empty_label() {
         assert!(super::Key::open("").is_err());
+        assert!(super::AccountKey::open("").is_err());
     }
 }

@@ -15,35 +15,39 @@
 //!
 //! # What the hardware can hold
 //!
-//! TPM 2.0 and the Secure Enclave both sign with ECDSA over NIST P-256 and
-//! nothing else in common, so every [`HardwareSigner`] is P-256/SHA-256. A
-//! TPM that implements NIST P-384 also holds the ECDSA leg of ML-DSA-87 /
-//! ECDSA-P384 keys ([`HardwareP384Signer`]); the Secure Enclave does not.
-//! A TPM implementing TPM 2.0 library v1.85 holds ML-DSA keys
-//! ([`HardwareMlDsaSigner`]). On any other hardware an account's ML-DSA-65
-//! key is derived from the machine's hardware-held derivation root
-//! ([`DerivedMlDsaSigner`]): the seed exists only for one operation and is
-//! never stored, as for the consensus key.
-//! Protocols that need a key on another curve cannot put it in hardware. For
-//! EVM chains the answer is a P-256 smart account (the P-256 verification
-//! precompile), not a secp256k1 key held in software.
+//! Authority on Tenzro is ML-DSA-65. A TPM implementing TPM 2.0 library
+//! v1.85 holds ML-DSA keys ([`HardwareMlDsaSigner`]). On any other hardware
+//! an account's ML-DSA-65 key is derived from the machine's hardware-held
+//! derivation root ([`DerivedMlDsaSigner`]): the seed exists only for one
+//! operation and is never stored, as for the consensus key. A machine with
+//! neither has no account key ([`HardwareAccountSigner`] refuses to open).
 //!
-//! # Passkey-authorised operations
+//! TPM 2.0 and the Secure Enclave both sign with ECDSA over NIST P-256, so
+//! every [`HardwareSigner`] is P-256/SHA-256, and a TPM that implements NIST
+//! P-384 holds P-384 keys ([`HardwareP384Signer`]). These classical keys are
+//! two things only: hardware attestation and key-certification evidence in
+//! the vendor's format, and the ES256 / ES384 key of external protocols that
+//! fix that format. No Tenzro verifier accepts one of their signatures as
+//! authority.
+//!
+//! # Owner-authorised operations
 //!
 //! Some operations must only happen when a person approved them: binding a
 //! device to their identity, unbinding one, moving a machine to a new owner.
-//! A [`PasskeyAuthorization`] is a WebAuthn assertion whose challenge is the
-//! digest of the exact operation. [`verify_authorization`] checks it against
-//! the person's enrolled passkey public key on the relying party it was
-//! registered under, with user verification required and synced
-//! (backup-eligible) credentials refused.
+//! The approval is an ML-DSA-65 signature by the person's account key over
+//! the digest of the exact operation ([`authorize`],
+//! [`verify_authorization`]). A passkey is how the person unlocks that key:
+//! its PRF output derives the ML-DSA-65 seed for the one signature
+//! ([`crate::derive::DerivationRoot::from_passkey_prf`]). A passkey
+//! assertion authorises nothing.
 //!
 //! # Usage
 //!
 //! ```text
-//! let signer = tenzro_device_key::signer::open_or_create("tenzro/node/identity")?;
-//! let sig = signer.sign(b"message")?;
-//! assert!(tenzro_device_key::signer::verify_p256(&signer.public_key_sec1()?, b"message", &sig));
+//! use tenzro_crypto::AccountSigner;
+//! let signer = tenzro_device_key::signer::HardwareAccountSigner::open_or_create("tenzro/node/identity")?;
+//! let sig = signer.sign(SignatureContext::SignedMessage, b"message")?;
+//! verify_account_signature(signer.public_key(), SignatureContext::SignedMessage, b"message", &sig, SlhDsaPolicy::WhenPresent)?;
 //! ```
 
 use sha2::{Digest, Sha256, Sha384};
@@ -77,7 +81,9 @@ impl HardwareBackend {
     }
 }
 
-/// A P-256 signing key that lives in hardware.
+/// A P-256 signing key that lives in hardware. It is attestation evidence
+/// in the vendor's format and the ES256 key of external protocols; its
+/// signatures are never Tenzro authority.
 pub trait HardwareSigner: Send + Sync {
     /// The hardware this key lives in.
     fn backend(&self) -> HardwareBackend;
@@ -247,8 +253,9 @@ pub fn verify_p256_prehash(public_key_sec1: &[u8], digest: &[u8; 32], signature:
 
 // --- ECDSA P-384 keys. -------------------------------------------------------
 
-/// An ECDSA P-384 signing key that lives in hardware: the classical leg of
-/// the ML-DSA-87 / ECDSA-P384 composite.
+/// An ECDSA P-384 signing key that lives in hardware, beside an ML-DSA-87
+/// key: attestation evidence in the vendor's format and the ES384 key of
+/// external protocols. Its signatures are never Tenzro authority.
 pub trait HardwareP384Signer: Send + Sync {
     fn backend(&self) -> HardwareBackend;
     fn label(&self) -> &str;
@@ -367,15 +374,13 @@ pub fn ml_dsa_support() -> MlDsaSupport {
     }
 }
 
-/// An ML-DSA (FIPS 204) signing key created inside and held by hardware:
-/// the ML-DSA leg of a [`SignatureScheme`].
-///
-/// This is the post-quantum counterpart of [`HardwareSigner`], and the only
-/// form in which a post-quantum consensus key may exist.
+/// An ML-DSA (FIPS 204) signing key of a [`SignatureScheme`], created
+/// inside and held by hardware or derived from a hardware-held root for one
+/// operation. This is the key that signs as Tenzro authority.
 pub trait HardwareMlDsaSigner: Send + Sync {
     fn backend(&self) -> HardwareBackend;
     fn label(&self) -> &str;
-    /// The scheme whose ML-DSA leg this key is.
+    /// The scheme this key signs under.
     fn scheme(&self) -> SignatureScheme;
     /// The bare verifying key of the scheme's parameter set (1952 bytes for
     /// ML-DSA-65, 2592 for ML-DSA-87).
@@ -387,8 +392,8 @@ pub trait HardwareMlDsaSigner: Send + Sync {
 
 fn ml_dsa_name(scheme: SignatureScheme) -> &'static str {
     match scheme {
-        SignatureScheme::MlDsa65P256 => "ML-DSA-65",
-        SignatureScheme::MlDsa87P384 => "ML-DSA-87",
+        SignatureScheme::MlDsa65 => "ML-DSA-65",
+        SignatureScheme::MlDsa87 => "ML-DSA-87",
     }
 }
 
@@ -425,8 +430,8 @@ pub fn open_or_create_ml_dsa(
     {
         use crate::backend_tpm::{ChildKind, TpmChildKey};
         let set = match scheme {
-            SignatureScheme::MlDsa65P256 => crate::tpm_wire::TPM2_MLDSA_65,
-            SignatureScheme::MlDsa87P384 => crate::tpm_wire::TPM2_MLDSA_87,
+            SignatureScheme::MlDsa65 => crate::tpm_wire::TPM2_MLDSA_65,
+            SignatureScheme::MlDsa87 => crate::tpm_wire::TPM2_MLDSA_87,
         };
         let key = TpmChildKey::open_or_create(label, ChildKind::MlDsa(set))
             .map_err(|e| refuse(e.to_string()))?;
@@ -501,7 +506,7 @@ impl DerivedMlDsaSigner {
         ))
     }
 
-    fn on_root(root: crate::derive::DerivationRoot, label: &str) -> Self {
+    pub(crate) fn on_root(root: crate::derive::DerivationRoot, label: &str) -> Self {
         Self {
             root,
             label: label.to_string(),
@@ -515,7 +520,9 @@ impl HardwareMlDsaSigner for DerivedMlDsaSigner {
             crate::derive::DeriveBackend::SecureEnclave => HardwareBackend::SecureEnclave,
             crate::derive::DeriveBackend::RemoteTpm => HardwareBackend::RemoteTpm,
             crate::derive::DeriveBackend::AndroidKeystore => HardwareBackend::AndroidKeystore,
-            _ => HardwareBackend::Tpm,
+            crate::derive::DeriveBackend::Tpm | crate::derive::DeriveBackend::PasskeyPrf => {
+                HardwareBackend::Tpm
+            }
         }
     }
 
@@ -524,7 +531,7 @@ impl HardwareMlDsaSigner for DerivedMlDsaSigner {
     }
 
     fn scheme(&self) -> SignatureScheme {
-        SignatureScheme::MlDsa65P256
+        SignatureScheme::MlDsa65
     }
 
     fn verifying_key(&self) -> Result<Vec<u8>> {
@@ -537,266 +544,294 @@ impl HardwareMlDsaSigner for DerivedMlDsaSigner {
     }
 }
 
-// --- Account signing: P-256 leg plus the ML-DSA-65 leg. -------------------
-
-/// An account, guardian or machine-identity signer held entirely in this
-/// machine's hardware: the P-256 key, and the ML-DSA-65 key either inside the
-/// hardware (where it implements ML-DSA) or derived from its derivation root.
-/// There is no software path.
-pub struct HardwareHybridSigner {
-    p256: Box<dyn HardwareSigner>,
-    ml_dsa: Option<Box<dyn HardwareMlDsaSigner>>,
-    public: tenzro_crypto::CompositePublicKey,
+/// The SLH-DSA-SHAKE-192s key of a machine: the second signature a root
+/// object carries beside the ML-DSA-65 one. Its FIPS 205 seeds are derived
+/// from the machine's hardware-held derivation root for each operation and
+/// wiped after it, as the seed of [`DerivedMlDsaSigner`] is. Nothing is
+/// stored, and without the hardware there is no key.
+pub struct DerivedSlhDsaSigner {
+    root: crate::derive::DerivationRoot,
+    label: String,
 }
 
-impl HardwareHybridSigner {
-    /// Opens (or creates) the P-256 key `label` and the ML-DSA-65 key
-    /// `label`/ml-dsa-65: inside the hardware where it implements ML-DSA,
-    /// otherwise derived from the machine's derivation root. A machine whose
-    /// hardware implements ML-DSA but cannot drive it is refused rather than
-    /// downgraded. A machine with no derivation root signs with P-256 alone.
-    pub fn open_or_create(label: &str) -> Result<Self> {
-        let p256 = open_or_create(label)?;
-        let pq_label = format!("{label}/ml-dsa-65");
-        let ml_dsa: Option<Box<dyn HardwareMlDsaSigner>> = match ml_dsa_support() {
-            MlDsaSupport::Hardware(_) => Some(open_or_create_ml_dsa(
-                &pq_label,
-                SignatureScheme::MlDsa65P256,
-            )?),
-            MlDsaSupport::Unavailable(_) => match DerivedMlDsaSigner::open(&pq_label) {
-                Ok(derived) => Some(Box::new(derived)),
-                Err(e) => {
-                    tracing::warn!(error = %e, "no derivation root for an ML-DSA-65 account key; signing with P-256 alone");
-                    None
-                }
-            },
-        };
-        Self::from_parts(p256, ml_dsa)
+impl DerivedSlhDsaSigner {
+    /// The key `label` of this machine's derivation root. Refuses when the
+    /// machine has no root.
+    pub fn open(label: &str) -> Result<Self> {
+        Ok(Self::on_root(
+            crate::derive::DerivationRoot::open_or_create()?,
+            label,
+        ))
     }
 
-    /// Wraps signers that are already open.
-    pub fn from_parts(
-        p256: Box<dyn HardwareSigner>,
-        ml_dsa: Option<Box<dyn HardwareMlDsaSigner>>,
-    ) -> Result<Self> {
-        // An account's classical leg is P-256, so its ML-DSA leg is ML-DSA-65.
-        if ml_dsa
-            .as_ref()
-            .is_some_and(|k| k.scheme() != SignatureScheme::MlDsa65P256)
-        {
-            return Err(DeviceKeyError::Enclave(
-                "an account's ML-DSA key is ML-DSA-65".into(),
-            ));
+    /// The key `label` of a root that is already open.
+    pub fn on_root(root: crate::derive::DerivationRoot, label: &str) -> Self {
+        Self {
+            root,
+            label: label.to_string(),
         }
-        let sec1 = p256.public_key_sec1()?;
-        let pq = ml_dsa.as_ref().map(|k| k.verifying_key()).transpose()?;
-        let public = tenzro_crypto::CompositePublicKey::new(sec1[1..].to_vec(), pq)
-            .map_err(|e| DeviceKeyError::Enclave(e.to_string()))?;
-        Ok(Self {
-            p256,
-            ml_dsa,
-            public,
+    }
+
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// The 48-byte verifying key.
+    pub fn verifying_key(&self) -> Result<Vec<u8>> {
+        self.root.slh_dsa_public(&self.label)
+    }
+
+    /// A signature (16224 bytes) under the FIPS 205 context string `ctx`.
+    /// Takes seconds.
+    pub fn sign(&self, ctx: &'static [u8], message: &[u8]) -> Result<Vec<u8>> {
+        self.root.slh_dsa_sign(&self.label, ctx, message)
+    }
+}
+
+// --- Account signing: ML-DSA-65. --------------------------------------------
+
+/// An account, guardian or machine-identity signer held in this machine's
+/// hardware. Its authority key is ML-DSA-65: inside the hardware where it
+/// implements ML-DSA, otherwise derived from the hardware's derivation root.
+/// There is no software path and no signer without that key.
+///
+/// The hardware P-256 key beside it is not authority. It is what the
+/// hardware attests and certifies in the vendor's format, and the ES256 key
+/// of [`tenzro_crypto::AccountSigner::sign_external`].
+pub struct HardwareAccountSigner {
+    ml_dsa: Box<dyn HardwareMlDsaSigner>,
+    /// The SLH-DSA-SHAKE-192s key of a signer of root objects.
+    slh_dsa: Option<DerivedSlhDsaSigner>,
+    external: Box<dyn HardwareSigner>,
+    public: tenzro_crypto::AccountPublicKey,
+    external_public: [u8; 64],
+}
+
+impl HardwareAccountSigner {
+    /// Opens (or creates) the ML-DSA-65 key `label`/ml-dsa-65, inside the
+    /// hardware where it implements ML-DSA and otherwise derived from the
+    /// machine's derivation root, and the hardware P-256 key `label` used for
+    /// attestation evidence and external formats. A machine whose hardware
+    /// implements ML-DSA but cannot drive it, or that has no derivation
+    /// root, is refused: it has no account key.
+    pub fn open_or_create(label: &str) -> Result<Self> {
+        Self::build(open_or_create(label)?, Self::open_ml_dsa(label)?, None)
+    }
+
+    /// [`Self::open_or_create`] with the SLH-DSA-SHAKE-192s key
+    /// `label`/slh-dsa-shake-192s derived from the machine's derivation
+    /// root: the signer of a root object (a validator registration, a
+    /// validator machine key, an identity root, a bridge signer
+    /// registration). Every signature it makes carries both legs.
+    pub fn open_or_create_with_slh_dsa(label: &str) -> Result<Self> {
+        let slh_dsa = DerivedSlhDsaSigner::open(&Self::slh_dsa_label(label))?;
+        Self::build(
+            open_or_create(label)?,
+            Self::open_ml_dsa(label)?,
+            Some(slh_dsa),
+        )
+    }
+
+    /// The derivation label of the SLH-DSA-SHAKE-192s key beside the
+    /// account key `label`.
+    pub fn slh_dsa_label(label: &str) -> String {
+        format!("{label}/slh-dsa-shake-192s")
+    }
+
+    fn open_ml_dsa(label: &str) -> Result<Box<dyn HardwareMlDsaSigner>> {
+        let ml_dsa_label = format!("{label}/ml-dsa-65");
+        Ok(match ml_dsa_support() {
+            MlDsaSupport::Hardware(_) => {
+                open_or_create_ml_dsa(&ml_dsa_label, SignatureScheme::MlDsa65)?
+            }
+            MlDsaSupport::Unavailable(_) => Box::new(DerivedMlDsaSigner::open(&ml_dsa_label)?),
         })
     }
 
-    /// Whether this signer carries the ML-DSA-65 leg.
-    pub fn has_ml_dsa(&self) -> bool {
-        self.ml_dsa.is_some()
+    /// Wraps signers that are already open: the hardware P-256 key
+    /// (evidence and external formats) and the ML-DSA-65 authority key.
+    pub fn from_parts(
+        external: Box<dyn HardwareSigner>,
+        ml_dsa: Box<dyn HardwareMlDsaSigner>,
+    ) -> Result<Self> {
+        Self::build(external, ml_dsa, None)
     }
 
-    /// The hardware the P-256 key lives in.
+    /// [`Self::from_parts`] for a signer of root objects, with its
+    /// SLH-DSA-SHAKE-192s key.
+    pub fn from_parts_with_slh_dsa(
+        external: Box<dyn HardwareSigner>,
+        ml_dsa: Box<dyn HardwareMlDsaSigner>,
+        slh_dsa: DerivedSlhDsaSigner,
+    ) -> Result<Self> {
+        Self::build(external, ml_dsa, Some(slh_dsa))
+    }
+
+    fn build(
+        external: Box<dyn HardwareSigner>,
+        ml_dsa: Box<dyn HardwareMlDsaSigner>,
+        slh_dsa: Option<DerivedSlhDsaSigner>,
+    ) -> Result<Self> {
+        if ml_dsa.scheme() != SignatureScheme::MlDsa65 {
+            return Err(DeviceKeyError::Enclave(
+                "an account's key is ML-DSA-65".into(),
+            ));
+        }
+        let slh_dsa_public = slh_dsa.as_ref().map(|k| k.verifying_key()).transpose()?;
+        let public = tenzro_crypto::AccountPublicKey::new(ml_dsa.verifying_key()?, slh_dsa_public)
+            .map_err(|e| DeviceKeyError::Enclave(e.to_string()))?;
+        let sec1 = external.public_key_sec1()?;
+        let mut external_public = [0u8; 64];
+        external_public.copy_from_slice(&sec1[1..]);
+        Ok(Self {
+            ml_dsa,
+            slh_dsa,
+            external,
+            public,
+            external_public,
+        })
+    }
+
+    /// The hardware the ML-DSA-65 key is held in or derived from.
     pub fn backend(&self) -> HardwareBackend {
-        self.p256.backend()
+        self.ml_dsa.backend()
     }
 
-    /// [`HardwareSigner::holder_attestation`] of the P-256 key.
+    /// [`HardwareSigner::holder_attestation`] of the hardware P-256 key:
+    /// attestation evidence, not a signature of this account.
     pub fn holder_attestation(&self, request: &[u8]) -> Result<Vec<u8>> {
-        self.p256.holder_attestation(request)
+        self.external.holder_attestation(request)
     }
 
-    /// Both legs over a composite message representative `m_prime` that the
-    /// caller built: the P-256 signature `r || s` over `SHA-256(m_prime)`,
-    /// and the ML-DSA-65 signature over `m_prime` when this signer carries
-    /// that leg. For signers whose interface hands over the representative
-    /// rather than the message and its context.
-    pub fn sign_representative(&self, m_prime: &[u8]) -> Result<([u8; 64], Option<Vec<u8>>)> {
-        // The hardware signs the message, not a digest of it: a remote TPM
-        // can then check what it is asked to sign, and a local one hashes
-        // the same bytes (`sign` is SHA-256 then `sign_prehash`).
-        let rs = self.p256.sign(m_prime)?;
-        let pq = match &self.ml_dsa {
-            Some(k) => Some(k.sign(tenzro_crypto::composite::LABEL_MLDSA65_P256, m_prime)?),
-            None => None,
-        };
-        Ok((rs, pq))
+    /// The ML-DSA-65 verifying key (1952 bytes): the key that names the
+    /// account.
+    pub fn ml_dsa_public_key(&self) -> &[u8] {
+        &self.public.ml_dsa
+    }
+
+    /// The SLH-DSA-SHAKE-192s verifying key (48 bytes) of a signer opened
+    /// with one.
+    pub fn slh_dsa_public_key(&self) -> Option<&[u8]> {
+        self.public.slh_dsa.as_deref()
+    }
+
+    /// An SLH-DSA-SHAKE-192s signature over `message` under
+    /// [`tenzro_crypto::account_signature::LABEL_SLH_DSA`]: the proof a root
+    /// object carries of its SLH-DSA key. Refused by a signer opened
+    /// without that key.
+    pub fn sign_slh_dsa(&self, message: &[u8]) -> Result<Vec<u8>> {
+        let key = self.slh_dsa.as_ref().ok_or_else(|| {
+            DeviceKeyError::Enclave("this signer was opened without an SLH-DSA key".into())
+        })?;
+        key.sign(tenzro_crypto::account_signature::LABEL_SLH_DSA, message)
+    }
+
+    /// The ML-DSA-65 signature over a message representative `m_prime` that
+    /// the caller built
+    /// ([`tenzro_crypto::account_signature::message_representative`]), for
+    /// signers whose interface hands over the representative rather than the
+    /// message and its context. Anything that is not a representative is
+    /// refused.
+    pub fn sign_representative(&self, m_prime: &[u8]) -> Result<Vec<u8>> {
+        if !m_prime.starts_with(tenzro_crypto::account_signature::SIGNATURE_PREFIX) {
+            return Err(DeviceKeyError::Enclave(
+                "not a message representative: it does not begin with the signature prefix".into(),
+            ));
+        }
+        self.ml_dsa
+            .sign(tenzro_crypto::account_signature::LABEL_MLDSA65, m_prime)
     }
 }
 
-impl tenzro_crypto::HybridSigner for HardwareHybridSigner {
+impl tenzro_crypto::AccountSigner for HardwareAccountSigner {
     fn sign(
         &self,
         context: tenzro_crypto::SignatureContext,
         msg: &[u8],
-    ) -> tenzro_crypto::Result<tenzro_crypto::CompositeSignature> {
-        let (rs, pq) = self
-            .sign_representative(&tenzro_crypto::composite::message_representative(
-                context, msg,
-            ))
-            .map_err(|e| {
-                tenzro_crypto::CryptoError::Other(format!("hardware signing failed: {e}"))
-            })?;
-        let classical = tenzro_crypto::ClassicalProof::Raw {
-            signature: rs.to_vec(),
-        };
-        Ok(match pq {
-            Some(pq) => tenzro_crypto::CompositeSignature::hybrid(classical, pq),
-            None => tenzro_crypto::CompositeSignature::classical(classical),
-        })
+    ) -> tenzro_crypto::Result<tenzro_crypto::AccountSignature> {
+        let m_prime = tenzro_crypto::account_signature::message_representative(context, msg);
+        let failed =
+            |e| tenzro_crypto::CryptoError::Other(format!("hardware signing failed: {e}"));
+        let ml_dsa = self.sign_representative(&m_prime).map_err(failed)?;
+        if self.slh_dsa.is_none() {
+            return Ok(tenzro_crypto::AccountSignature::new(ml_dsa));
+        }
+        let slh_dsa = self.sign_slh_dsa(&m_prime).map_err(failed)?;
+        Ok(tenzro_crypto::AccountSignature::with_slh_dsa(
+            ml_dsa, slh_dsa,
+        ))
     }
 
-    fn public_key(&self) -> &tenzro_crypto::CompositePublicKey {
+    fn public_key(&self) -> &tenzro_crypto::AccountPublicKey {
         &self.public
     }
 
     fn sign_external(&self, data: &[u8]) -> tenzro_crypto::Result<Vec<u8>> {
-        tenzro_crypto::composite::check_external_input(data)?;
-        let rs = self.p256.sign(data).map_err(|e| {
+        tenzro_crypto::account_signature::check_external_input(data)?;
+        let rs = self.external.sign(data).map_err(|e| {
             tenzro_crypto::CryptoError::Other(format!("hardware signing failed: {e}"))
         })?;
         Ok(rs.to_vec())
     }
+
+    fn external_public_key(&self) -> &[u8] {
+        &self.external_public
+    }
 }
 
-// --- Passkey-authorised operations. ----------------------------------------
+// --- Owner-authorised operations. -------------------------------------------
 
-/// Authenticator-data flag: user present.
-pub const FLAG_UP: u8 = 0x01;
-/// Authenticator-data flag: user verified (PIN or biometric).
-pub const FLAG_UV: u8 = 0x04;
-/// Authenticator-data flag: backup eligible (a synced credential).
-pub const FLAG_BE: u8 = 0x08;
-/// Authenticator-data flag: backed up.
-pub const FLAG_BS: u8 = 0x10;
-
-/// A WebAuthn assertion approving one operation.
-#[derive(Clone, Debug)]
-pub struct PasskeyAuthorization {
-    pub authenticator_data: Vec<u8>,
-    pub client_data_json: Vec<u8>,
-    /// Raw `r || s` or DER ECDSA signature.
-    pub signature: Vec<u8>,
-}
-
-/// What an assertion must be checked against.
-#[derive(Clone, Debug)]
-pub struct PasskeyController {
-    /// The enrolled passkey's uncompressed SEC1 P-256 public key.
-    pub public_key_sec1: Vec<u8>,
-    /// The relying-party id the passkey was registered under.
-    pub rp_id: String,
-    /// Android app origins (`android:apk-key-hash:<hash>`) accepted in place
-    /// of `https://<rp_id>`: an app has no web origin and reports the hash of
-    /// the certificate it is signed with. An entry that is not an app origin
-    /// admits nothing.
-    pub app_origins: Vec<String>,
-}
-
+/// Why an owner's approval of an operation was refused.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum AuthorizationError {
-    #[error("authenticator data is malformed")]
-    MalformedAuthenticatorData,
-    #[error("client data is malformed")]
-    MalformedClientData,
-    #[error("client data type is not webauthn.get")]
-    WrongType,
-    #[error("assertion was made in a cross-origin frame")]
-    CrossOrigin,
-    #[error("assertion was made by a page on another origin than the relying party's")]
-    WrongOrigin,
-    #[error("assertion answers a different challenge")]
-    WrongChallenge,
-    #[error("assertion is for a different relying party")]
-    WrongRelyingParty,
-    #[error("user verification was not performed")]
-    NotUserVerified,
-    #[error("the credential is synced (backup eligible), not bound to one device")]
-    SyncedCredential,
-    #[error("assertion signature does not verify against the enrolled passkey")]
+    #[error("the owner's key is not an ML-DSA-65 key")]
+    BadKey,
+    #[error("the approval is not the owner's ML-DSA-65 signature over this operation")]
     BadSignature,
 }
 
-fn b64url_decode(s: &str) -> Option<Vec<u8>> {
-    use base64::Engine;
-    base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(s.trim_end_matches('='))
-        .ok()
+/// The owner's approval of exactly `challenge` (the digest of one
+/// operation): the ML-DSA-65 signature of the key `label` of `root` under
+/// [`tenzro_crypto::SignatureContext::AccountOwner`], which is also what an
+/// [`tenzro_crypto::AccountSigner`] produces for that context.
+///
+/// A person's root is one passkey PRF evaluation
+/// ([`crate::derive::DerivationRoot::from_passkey_prf`]): the passkey
+/// unlocks the key, and the seed exists for this one signature.
+pub fn authorize(
+    root: &crate::derive::DerivationRoot,
+    label: &str,
+    challenge: &[u8; 32],
+) -> Result<Vec<u8>> {
+    root.ml_dsa65_sign(
+        label,
+        tenzro_crypto::account_signature::LABEL_MLDSA65,
+        &tenzro_crypto::account_signature::message_representative(
+            tenzro_crypto::SignatureContext::AccountOwner,
+            challenge,
+        ),
+    )
 }
 
-/// Verify that `authz` is the enrolled passkey approving exactly
-/// `challenge`, with user verification, from a device-bound credential, on
-/// the relying party's own origin `https://<rp_id>` or in an Android app the
-/// controller lists. Any page whose domain sits under the RP ID can ask for an
-/// assertion with a matching rpIdHash, so the origin is what tells the
-/// relying party's page from the others.
+/// Verify that `signature` is the owner's approval of exactly `challenge`:
+/// an ML-DSA-65 signature by `owner_ml_dsa_key` (see [`authorize`]). Nothing
+/// else approves an operation; a passkey assertion or any P-256 signature is
+/// refused.
 pub fn verify_authorization(
-    controller: &PasskeyController,
+    owner_ml_dsa_key: &[u8],
     challenge: &[u8; 32],
-    authz: &PasskeyAuthorization,
+    signature: &[u8],
 ) -> std::result::Result<(), AuthorizationError> {
-    let ad = &authz.authenticator_data;
-    if ad.len() < 37 {
-        return Err(AuthorizationError::MalformedAuthenticatorData);
+    if owner_ml_dsa_key.len() != SignatureScheme::MlDsa65.ml_dsa_public_key_len() {
+        return Err(AuthorizationError::BadKey);
     }
-    let rp_hash: [u8; 32] = Sha256::digest(controller.rp_id.as_bytes()).into();
-    if ad[..32] != rp_hash {
-        return Err(AuthorizationError::WrongRelyingParty);
-    }
-    let flags = ad[32];
-    if flags & FLAG_UP == 0 || flags & FLAG_UV == 0 {
-        return Err(AuthorizationError::NotUserVerified);
-    }
-    if flags & (FLAG_BE | FLAG_BS) != 0 {
-        return Err(AuthorizationError::SyncedCredential);
-    }
-
-    let client: serde_json::Value = serde_json::from_slice(&authz.client_data_json)
-        .map_err(|_| AuthorizationError::MalformedClientData)?;
-    if client.get("type").and_then(|v| v.as_str()) != Some("webauthn.get") {
-        return Err(AuthorizationError::WrongType);
-    }
-    if client.get("crossOrigin").and_then(|v| v.as_bool()) == Some(true) {
-        return Err(AuthorizationError::CrossOrigin);
-    }
-    let origin = client
-        .get("origin")
-        .and_then(|v| v.as_str())
-        .ok_or(AuthorizationError::MalformedClientData)?;
-    let listed_app = tenzro_crypto::webauthn::is_android_app_origin(origin)
-        && controller.app_origins.iter().any(|listed| listed == origin);
-    if origin != format!("https://{}", controller.rp_id) && !listed_app {
-        return Err(AuthorizationError::WrongOrigin);
-    }
-    let presented = client
-        .get("challenge")
-        .and_then(|v| v.as_str())
-        .and_then(b64url_decode)
-        .ok_or(AuthorizationError::MalformedClientData)?;
-    if presented.as_slice() != challenge.as_slice() {
-        return Err(AuthorizationError::WrongChallenge);
-    }
-
-    let mut signed = ad.clone();
-    signed.extend_from_slice(&Sha256::digest(&authz.client_data_json));
-    let sig = if authz.signature.len() == 64 {
-        p256::ecdsa::Signature::from_slice(&authz.signature)
-    } else {
-        p256::ecdsa::Signature::from_der(&authz.signature)
-    }
-    .map_err(|_| AuthorizationError::BadSignature)?;
-    if !verify_p256(&controller.public_key_sec1, &signed, &sig.to_bytes()) {
-        return Err(AuthorizationError::BadSignature);
-    }
-    Ok(())
+    tenzro_crypto::account_signature::verify_ml_dsa_component(
+        owner_ml_dsa_key,
+        tenzro_crypto::SignatureContext::AccountOwner,
+        challenge,
+        signature,
+    )
+    .map_err(|_| AuthorizationError::BadSignature)
 }
 
 #[cfg(test)]
@@ -832,190 +867,43 @@ pub(crate) mod tests {
         SigningKey::from_slice(&[seed; 32]).unwrap()
     }
 
-    fn sec1(k: &SigningKey) -> Vec<u8> {
-        k.verifying_key().to_sec1_point(false).as_bytes().to_vec()
-    }
-
-    pub(crate) fn assertion(
-        passkey: &SigningKey,
-        rp_id: &str,
-        flags: u8,
-        challenge: &[u8],
-        cross_origin: bool,
-    ) -> PasskeyAuthorization {
-        assertion_at(
-            passkey,
-            rp_id,
-            &format!("https://{rp_id}"),
-            flags,
-            challenge,
-            cross_origin,
-        )
-    }
-
-    /// An assertion a page at `origin` obtained for `rp_id`.
-    pub(crate) fn assertion_at(
-        passkey: &SigningKey,
-        rp_id: &str,
-        origin: &str,
-        flags: u8,
-        challenge: &[u8],
-        cross_origin: bool,
-    ) -> PasskeyAuthorization {
-        use base64::Engine;
-        let mut ad = Sha256::digest(rp_id.as_bytes()).to_vec();
-        ad.push(flags);
-        ad.extend_from_slice(&1u32.to_be_bytes());
-        let client = serde_json::json!({
-            "type": "webauthn.get",
-            "challenge": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(challenge),
-            "origin": origin,
-            "crossOrigin": cross_origin,
-        })
-        .to_string()
-        .into_bytes();
-        let mut signed = ad.clone();
-        signed.extend_from_slice(&Sha256::digest(&client));
-        let digest: [u8; 32] = Sha256::digest(&signed).into();
-        let sig: p256::ecdsa::Signature = passkey.sign_prehash(&digest).unwrap();
-        PasskeyAuthorization {
-            authenticator_data: ad,
-            client_data_json: client,
-            signature: sig.to_der().as_bytes().to_vec(),
-        }
-    }
-
-    fn controller(k: &SigningKey) -> PasskeyController {
-        PasskeyController {
-            public_key_sec1: sec1(k),
-            rp_id: "tenzro.com".into(),
-            app_origins: Vec::new(),
-        }
-    }
-
+    /// An approval made with the key a passkey's PRF output derives is
+    /// accepted for its operation and its owner only; a P-256 key or
+    /// signature approves nothing.
     #[test]
-    fn a_verified_device_bound_approval_is_accepted() {
-        let passkey = key(2);
+    fn an_owner_approval_is_an_ml_dsa_65_signature_over_the_operation() {
+        let label = "tenzro/test/owner";
+        let root = |byte: u8| {
+            crate::derive::DerivationRoot::from_passkey_prf(
+                label,
+                zeroize::Zeroizing::new([byte; 32]),
+            )
+            .unwrap()
+        };
+        let owner = root(2).ml_dsa65_public(label).unwrap();
         let ch = [5u8; 32];
-        let authz = assertion(&passkey, "tenzro.com", FLAG_UP | FLAG_UV, &ch, false);
+        let approval = authorize(&root(2), label, &ch).unwrap();
+        assert_eq!(approval.len(), 3309);
+        assert_eq!(verify_authorization(&owner, &ch, &approval), Ok(()));
         assert_eq!(
-            verify_authorization(&controller(&passkey), &ch, &authz),
-            Ok(())
-        );
-        assert_eq!(
-            verify_authorization(&controller(&passkey), &[6u8; 32], &authz),
-            Err(AuthorizationError::WrongChallenge)
-        );
-    }
-
-    #[test]
-    fn presence_without_verification_is_refused() {
-        let passkey = key(2);
-        let ch = [5u8; 32];
-        let authz = assertion(&passkey, "tenzro.com", FLAG_UP, &ch, false);
-        assert_eq!(
-            verify_authorization(&controller(&passkey), &ch, &authz),
-            Err(AuthorizationError::NotUserVerified)
-        );
-    }
-
-    #[test]
-    fn a_synced_credential_is_refused() {
-        let passkey = key(2);
-        let ch = [5u8; 32];
-        for flag in [FLAG_BE, FLAG_BS, FLAG_BE | FLAG_BS] {
-            let authz = assertion(&passkey, "tenzro.com", FLAG_UP | FLAG_UV | flag, &ch, false);
-            assert_eq!(
-                verify_authorization(&controller(&passkey), &ch, &authz),
-                Err(AuthorizationError::SyncedCredential)
-            );
-        }
-    }
-
-    #[test]
-    fn another_passkey_or_relying_party_is_refused() {
-        let passkey = key(2);
-        let ch = [5u8; 32];
-        let authz = assertion(&key(3), "tenzro.com", FLAG_UP | FLAG_UV, &ch, false);
-        assert_eq!(
-            verify_authorization(&controller(&passkey), &ch, &authz),
+            verify_authorization(&owner, &[6u8; 32], &approval),
             Err(AuthorizationError::BadSignature)
         );
-        let authz = assertion(&passkey, "evil.example", FLAG_UP | FLAG_UV, &ch, false);
+        let other = authorize(&root(3), label, &ch).unwrap();
         assert_eq!(
-            verify_authorization(&controller(&passkey), &ch, &authz),
-            Err(AuthorizationError::WrongRelyingParty)
+            verify_authorization(&owner, &ch, &other),
+            Err(AuthorizationError::BadSignature)
         );
-        let authz = assertion(&passkey, "tenzro.com", FLAG_UP | FLAG_UV, &ch, true);
-        assert_eq!(
-            verify_authorization(&controller(&passkey), &ch, &authz),
-            Err(AuthorizationError::CrossOrigin)
-        );
-    }
 
-    /// A page on another origin under the relying party's domain can obtain
-    /// an assertion with a matching rpIdHash; its origin gives it away.
-    #[test]
-    fn an_assertion_from_another_origin_is_refused() {
-        let passkey = key(2);
-        let ch = [5u8; 32];
-        for origin in [
-            "https://evil.tenzro.com",
-            "http://tenzro.com",
-            "https://tenzro.com:8443",
-        ] {
-            let authz = assertion_at(
-                &passkey,
-                "tenzro.com",
-                origin,
-                FLAG_UP | FLAG_UV,
-                &ch,
-                false,
-            );
-            assert_eq!(
-                verify_authorization(&controller(&passkey), &ch, &authz),
-                Err(AuthorizationError::WrongOrigin),
-                "{origin}"
-            );
-        }
-    }
-
-    /// An Android app has no web origin: its assertion is accepted only when
-    /// the controller lists that app's origin, and a listed entry that is not
-    /// an app origin admits nothing.
-    #[test]
-    fn an_assertion_from_an_android_app_needs_the_app_listed() {
-        let passkey = key(3);
-        let ch = [6u8; 32];
-        let app = format!("android:apk-key-hash:{}", "A".repeat(43));
-        let at = |origin: &str| {
-            assertion_at(
-                &passkey,
-                "tenzro.com",
-                origin,
-                FLAG_UP | FLAG_UV,
-                &ch,
-                false,
-            )
-        };
-        let mut listing = controller(&passkey);
+        let passkey = SoftwareTestSigner(key(2));
+        let p256_signature = passkey.sign(&ch).unwrap();
         assert_eq!(
-            verify_authorization(&listing, &ch, &at(&app)),
-            Err(AuthorizationError::WrongOrigin)
+            verify_authorization(&owner, &ch, &p256_signature),
+            Err(AuthorizationError::BadSignature)
         );
-        listing.app_origins = vec![app.clone(), "https://evil.example".to_string()];
-        assert_eq!(verify_authorization(&listing, &ch, &at(&app)), Ok(()));
-        let other = format!("android:apk-key-hash:{}", "B".repeat(43));
-        for origin in [other.as_str(), "https://evil.example"] {
-            assert_eq!(
-                verify_authorization(&listing, &ch, &at(origin)),
-                Err(AuthorizationError::WrongOrigin),
-                "{origin}"
-            );
-        }
         assert_eq!(
-            verify_authorization(&listing, &ch, &at("https://tenzro.com")),
-            Ok(())
+            verify_authorization(&passkey.public_key_sec1().unwrap(), &ch, &p256_signature),
+            Err(AuthorizationError::BadKey)
         );
     }
 
@@ -1037,8 +925,8 @@ pub(crate) mod tests {
             return;
         }
         for (scheme, name) in [
-            (SignatureScheme::MlDsa65P256, "ML-DSA-65"),
-            (SignatureScheme::MlDsa87P384, "ML-DSA-87"),
+            (SignatureScheme::MlDsa65, "ML-DSA-65"),
+            (SignatureScheme::MlDsa87, "ML-DSA-87"),
         ] {
             let err = open_or_create_ml_dsa("tenzro/test/ml-dsa", scheme)
                 .err()
@@ -1049,59 +937,185 @@ pub(crate) mod tests {
     }
 
     /// Hardware without ML-DSA still gives an account its ML-DSA-65 key, derived
-    /// from the hardware-held root: the same key every time, a hybrid
-    /// signature that verifies under `PqPolicy::Required`, and a different
-    /// key for another label or another root.
+    /// from the hardware-held root: the same key every time, a signature
+    /// that verifies as the account's, and a different key for another label
+    /// or another root. The hardware P-256 key signs external formats only.
     #[test]
     fn an_account_on_hardware_without_ml_dsa_signs_with_a_derived_ml_dsa_65_key() {
-        use tenzro_crypto::HybridSigner;
-        use tenzro_crypto::composite::{PqPolicy, SignatureContext, verify_composite};
+        use tenzro_crypto::AccountSigner;
+        use tenzro_crypto::account_signature::{
+            SignatureContext, SlhDsaPolicy, verify_account_signature,
+        };
         let account = |root: u8, label: &str| {
-            let pq = DerivedMlDsaSigner::on_root(crate::derive::tests::enclave(root), label);
-            HardwareHybridSigner::from_parts(
+            let ml_dsa = DerivedMlDsaSigner::on_root(crate::derive::tests::enclave(root), label);
+            HardwareAccountSigner::from_parts(
                 Box::new(SoftwareTestSigner(key(7))),
-                Some(Box::new(pq)),
+                Box::new(ml_dsa),
             )
             .unwrap()
         };
         let signer = account(40, "tenzro/test/wallet/ml-dsa-65");
-        assert!(signer.has_ml_dsa());
         let public = signer.public_key().clone();
-        assert_eq!(public.pq.as_ref().map(Vec::len), Some(1952));
+        assert_eq!(public.ml_dsa.len(), 1952);
+        assert_eq!(public.slh_dsa, None);
         let sig = signer
             .sign(SignatureContext::Transaction, b"payload")
             .unwrap();
-        let legs = verify_composite(
+        assert_eq!(sig.ml_dsa.len(), 3309);
+        assert_eq!(sig.slh_dsa, None);
+        let legs = verify_account_signature(
             &public,
             SignatureContext::Transaction,
             b"payload",
             &sig,
-            PqPolicy::Required,
+            SlhDsaPolicy::WhenPresent,
         )
         .unwrap();
-        assert!(legs.pq);
+        assert!(!legs.slh_dsa);
         assert!(
-            verify_composite(
+            verify_account_signature(
                 &public,
                 SignatureContext::Transaction,
                 b"other",
                 &sig,
-                PqPolicy::Required
+                SlhDsaPolicy::WhenPresent
             )
             .is_err()
         );
         assert_eq!(
-            account(40, "tenzro/test/wallet/ml-dsa-65").public_key().pq,
-            public.pq,
+            account(40, "tenzro/test/wallet/ml-dsa-65")
+                .public_key()
+                .ml_dsa,
+            public.ml_dsa,
             "the same machine derives the same key"
         );
         assert_ne!(
-            account(40, "tenzro/test/other/ml-dsa-65").public_key().pq,
-            public.pq
+            account(40, "tenzro/test/other/ml-dsa-65").public_key().ml_dsa,
+            public.ml_dsa
         );
         assert_ne!(
-            account(41, "tenzro/test/wallet/ml-dsa-65").public_key().pq,
-            public.pq
+            account(41, "tenzro/test/wallet/ml-dsa-65").public_key().ml_dsa,
+            public.ml_dsa
+        );
+    }
+
+    /// A signer opened with the SLH-DSA key signs both legs and is accepted
+    /// where both are required; one opened without it is refused there.
+    #[test]
+    fn a_root_object_signer_carries_the_slh_dsa_leg_and_one_without_it_is_refused() {
+        use tenzro_crypto::AccountSigner;
+        use tenzro_crypto::account_signature::{
+            SignatureContext, SlhDsaPolicy, verify_account_signature,
+        };
+        let ml_dsa = || {
+            Box::new(DerivedMlDsaSigner::on_root(
+                crate::derive::tests::enclave(40),
+                "tenzro/test/machine/ml-dsa-65",
+            ))
+        };
+        let external = || Box::new(SoftwareTestSigner(key(7)));
+        let label = HardwareAccountSigner::slh_dsa_label("tenzro/test/machine");
+        let slh_dsa =
+            |root: u8| DerivedSlhDsaSigner::on_root(crate::derive::tests::enclave(root), &label);
+        let signer =
+            HardwareAccountSigner::from_parts_with_slh_dsa(external(), ml_dsa(), slh_dsa(40))
+                .unwrap();
+        let public = signer.public_key().clone();
+        assert_eq!(public.slh_dsa.as_deref().map(<[u8]>::len), Some(48));
+        assert_eq!(signer.slh_dsa_public_key(), public.slh_dsa.as_deref());
+        assert_eq!(
+            slh_dsa(40).verifying_key().unwrap(),
+            public.slh_dsa.clone().unwrap(),
+            "the same machine derives the same key"
+        );
+        assert_ne!(
+            slh_dsa(41).verifying_key().unwrap(),
+            public.slh_dsa.clone().unwrap()
+        );
+        let sig = signer
+            .sign(SignatureContext::Transaction, b"payload")
+            .unwrap();
+        assert_eq!(sig.slh_dsa.as_ref().map(Vec::len), Some(16224));
+        let legs = verify_account_signature(
+            &public,
+            SignatureContext::Transaction,
+            b"payload",
+            &sig,
+            SlhDsaPolicy::Required,
+        )
+        .unwrap();
+        assert!(legs.slh_dsa);
+        assert!(
+            verify_account_signature(
+                &public,
+                SignatureContext::Transaction,
+                b"other",
+                &sig,
+                SlhDsaPolicy::Required
+            )
+            .is_err()
+        );
+
+        let plain = HardwareAccountSigner::from_parts(external(), ml_dsa()).unwrap();
+        assert_eq!(plain.public_key().slh_dsa, None);
+        assert!(plain.sign_slh_dsa(b"m").is_err());
+        let sig = plain
+            .sign(SignatureContext::Transaction, b"payload")
+            .unwrap();
+        assert_eq!(sig.slh_dsa, None);
+        assert!(
+            verify_account_signature(
+                plain.public_key(),
+                SignatureContext::Transaction,
+                b"payload",
+                &sig,
+                SlhDsaPolicy::Required
+            )
+            .is_err()
+        );
+    }
+
+    /// The hardware P-256 key signs external formats; its signature is not
+    /// the account's and no account verifier accepts it.
+    #[test]
+    fn the_hardware_p256_key_signs_external_formats_and_never_as_the_account() {
+        use tenzro_crypto::AccountSigner;
+        use tenzro_crypto::account_signature::{
+            SignatureContext, SlhDsaPolicy, message_representative, verify_account_signature,
+        };
+        let p256 = SoftwareTestSigner(key(7));
+        let sec1 = p256.public_key_sec1().unwrap();
+        let signer = HardwareAccountSigner::from_parts(
+            Box::new(p256),
+            Box::new(DerivedMlDsaSigner::on_root(
+                crate::derive::tests::enclave(40),
+                "tenzro/test/wallet/ml-dsa-65",
+            )),
+        )
+        .unwrap();
+        assert_eq!(signer.external_public_key(), &sec1[1..]);
+        let external = signer.sign_external(b"external protocol input").unwrap();
+        assert!(verify_p256(&sec1, b"external protocol input", &external));
+
+        let m_prime = message_representative(SignatureContext::Transaction, b"payload");
+        assert!(
+            signer.sign_external(&m_prime).is_err(),
+            "the external key does not sign a message representative"
+        );
+        assert!(
+            signer.sign_representative(b"external protocol input").is_err(),
+            "the account key signs message representatives only"
+        );
+        let forged = tenzro_crypto::AccountSignature::new(external);
+        assert!(
+            verify_account_signature(
+                signer.public_key(),
+                SignatureContext::Transaction,
+                b"external protocol input",
+                &forged,
+                SlhDsaPolicy::WhenPresent
+            )
+            .is_err()
         );
     }
 

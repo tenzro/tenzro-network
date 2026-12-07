@@ -92,6 +92,18 @@ pub struct LoadModelParams {
     pub visibility: Option<String>,
 }
 
+/// Another series read beside a forecast's target.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ForecastCovariate {
+    /// The covariate's past, oldest first, aligned with the target's history
+    /// at the newest sample
+    pub history: Vec<f64>,
+    /// What is already known of it over the forecast steps, first step first;
+    /// at most `horizon` values. `None` for a covariate known only up to now
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub future: Option<Vec<f64>>,
+}
+
 /// Parameters for [`MultimodalClient::forecast`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ForecastParams {
@@ -108,6 +120,10 @@ pub struct ForecastParams {
     /// returned steps
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frequency_seconds: Option<u64>,
+    /// Covariates read beside the target, 16 at most. A model that does not
+    /// read covariates refuses a call that sends them
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub covariates: Option<Vec<ForecastCovariate>>,
     /// Verification level and provider pin.
     #[serde(flatten)]
     pub routing: TaskRouting,

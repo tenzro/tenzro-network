@@ -200,11 +200,7 @@ mod tests {
         SignedTransaction::new(
             t,
             Vec::new(),
-            tenzro_types::account_signature::CompositeSignature::classical(
-                tenzro_types::account_signature::ClassicalProof::Raw {
-                    signature: Vec::new(),
-                },
-            ),
+            tenzro_crypto::account_signature::AccountSignature::new(Vec::new()),
         )
     }
 

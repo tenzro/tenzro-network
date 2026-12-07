@@ -236,12 +236,12 @@ impl NodeInferenceAdmission {
         }
 
         // Anyone else: decide by model visibility.
-        // A model under a non-commercial licence is never sold, so no path
-        // below asks for payment for one.
+        // A model under a non-commercial licence is never public (its
+        // visibility resolves to gated) and never sold.
         let non_commercial = crate::catalog_sync::non_commercial(&self.node, model);
         match self.node.model_visibility(model) {
             // Public: anyone may use it by paying the operator's price.
-            Some(Visibility::Public) => public_access(self.price, non_commercial),
+            Some(Visibility::Public) => public_access(self.price),
             // Gated: callers the access policy admits by name only. There is
             // no pay-per-use path.
             Some(Visibility::Gated) => InferenceAccess::Refuse(
@@ -489,10 +489,10 @@ fn model_role_refusal(
 }
 
 /// A keyless call for a `Public` model this node serves: pay the operator's
-/// per-use price, or nothing when the price is `0`. A model under a
-/// non-commercial licence is never sold, so it is always free.
-fn public_access(price: u128, non_commercial: bool) -> InferenceAccess {
-    if price == 0 || non_commercial {
+/// per-use price, or nothing when the price is `0`. A non-commercial or
+/// research-only model never reaches here: its visibility resolves to gated.
+fn public_access(price: u128) -> InferenceAccess {
+    if price == 0 {
         InferenceAccess::Allow
     } else {
         InferenceAccess::NeedPayment
@@ -503,16 +503,11 @@ fn public_access(price: u128, non_commercial: bool) -> InferenceAccess {
 /// forward and pay for out of the operator's own payee. A public node lets the
 /// caller pay here before anything is forwarded, whatever this node's own
 /// price, because the forward spends the operator's money at another provider.
-/// A non-commercial model is priced at zero by every provider, so forwarding
-/// one costs nothing and is not charged for. A gated or private node forwards
-/// only for key holders.
+/// A non-commercial or research-only model is never offered to the public, so
+/// it is forwarded only for key holders, on any node.
 fn forwarded_access(node: Visibility, model: &str, non_commercial: bool) -> InferenceAccess {
-    if node.is_payable() {
-        if non_commercial {
-            InferenceAccess::Allow
-        } else {
-            InferenceAccess::NeedPayment
-        }
+    if node.is_payable() && !non_commercial {
+        InferenceAccess::NeedPayment
     } else {
         InferenceAccess::Refuse(
             402,
@@ -543,23 +538,15 @@ mod keyless_access_tests {
 
     #[test]
     fn a_public_model_is_free_at_price_zero_and_paid_otherwise() {
-        assert!(matches!(public_access(0, false), InferenceAccess::Allow));
-        assert!(matches!(
-            public_access(1, false),
-            InferenceAccess::NeedPayment
-        ));
+        assert!(matches!(public_access(0), InferenceAccess::Allow));
+        assert!(matches!(public_access(1), InferenceAccess::NeedPayment));
     }
 
-    /// A non-commercial model is never charged for, whatever the price, and
-    /// a gated or private node still forwards it only for key holders.
+    /// A non-commercial or research-only model is never forwarded to the
+    /// public, on any node: key holders only.
     #[test]
-    fn a_non_commercial_model_is_never_charged() {
-        assert!(matches!(public_access(1, true), InferenceAccess::Allow));
-        assert!(matches!(
-            forwarded_access(Visibility::Public, "m", true),
-            InferenceAccess::Allow
-        ));
-        for v in [Visibility::Gated, Visibility::Private] {
+    fn a_non_commercial_model_is_never_forwarded_to_the_public() {
+        for v in [Visibility::Public, Visibility::Gated, Visibility::Private] {
             assert!(matches!(
                 forwarded_access(v, "m", true),
                 InferenceAccess::Refuse(402, _)

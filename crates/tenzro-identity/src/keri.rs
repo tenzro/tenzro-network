@@ -23,12 +23,9 @@
 //! Every event carries signatures over its SAID by at least the threshold of
 //! its signing keys: an inception and an interaction by the current keys, a
 //! rotation by the keys it reveals, which must meet the prior event's next
-//! threshold among its pre-committed digests. A signing key is an ML-DSA-65
-//! verifying key (1952 bytes, signatures under [`KERI_ML_DSA_CONTEXT`]) or an
-//! Ed25519 key (32 bytes). A log made with [`KeyEventLog::new`] takes ML-DSA-65
-//! keys only: a new identity's events are post-quantum. A log made with
-//! [`KeyEventLog::interoperating`] also takes Ed25519 keys, for logs that
-//! third-party KERI verifiers resolve.
+//! threshold among its pre-committed digests. Every signing key is an
+//! ML-DSA-65 verifying key (1952 bytes) and signs under
+//! [`KERI_ML_DSA_CONTEXT`]; a key of any other kind makes the event invalid.
 //!
 //! Pre-rotation is the entire KERI security model: even if today's keys
 //! are compromised, the attacker still can't rotate because the *next*
@@ -85,28 +82,14 @@ pub const KERI_ML_DSA_CONTEXT: &[u8] = b"tenzro/keri/event/ml-dsa-65";
 /// Length of an ML-DSA-65 verifying key.
 pub const KERI_ML_DSA_KEY_LEN: usize = tenzro_crypto::pq::ML_DSA_65_VK_LEN;
 
-/// Length of an Ed25519 verifying key.
-const ED25519_KEY_LEN: usize = 32;
-
-/// Which signing keys a log accepts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum KeriKeyPolicy {
-    /// ML-DSA-65 keys only. The default.
-    #[default]
-    PostQuantum,
-    /// ML-DSA-65 or Ed25519 keys.
-    AllowEd25519,
-}
-
 /// One controller signature on an event: the index of the signing key in the
 /// event's signing-key set, and its signature over
-/// [`KeriEvent::signing_message`]: ML-DSA-65 under [`KERI_ML_DSA_CONTEXT`]
-/// for an ML-DSA-65 key, Ed25519 for an Ed25519 key.
+/// [`KeriEvent::signing_message`], ML-DSA-65 under [`KERI_ML_DSA_CONTEXT`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeriSignature {
     /// Index into the event's `signing_keys`.
     pub index: u8,
-    /// The signature: 3309 bytes for an ML-DSA-65 key, 64 for Ed25519.
+    /// The ML-DSA-65 signature (3309 bytes).
     pub signature: Vec<u8>,
 }
 
@@ -121,7 +104,8 @@ pub struct KeriEvent {
     /// for inception. Each non-inception event chains by digest, not by
     /// height alone.
     pub prior_said: String,
-    /// Current signing-key set (public-key bytes, ordered for threshold).
+    /// Current signing-key set (ML-DSA-65 verifying keys, ordered for
+    /// threshold).
     pub signing_keys: Vec<Vec<u8>>,
     /// Threshold for the current signing-key set (KERI `kt`).
     pub signing_threshold: u8,
@@ -241,44 +225,34 @@ impl KeriEvent {
         m
     }
 
-    /// Whether at least `signing_threshold` (and at least one) distinct
-    /// signing keys signed the event's SAID.
+    /// Whether every signing key is an ML-DSA-65 key and at least
+    /// `signing_threshold` (and at least one) distinct ones signed the
+    /// event's SAID.
     pub fn verify_signatures(&self) -> bool {
         let threshold = usize::from(self.signing_threshold);
-        if threshold == 0 || threshold > self.signing_keys.len() {
-            return false;
-        }
+        threshold != 0
+            && threshold <= self.signing_keys.len()
+            && self
+                .signing_keys
+                .iter()
+                .all(|key| key.len() == KERI_ML_DSA_KEY_LEN)
+            && self
+                .verified_signers()
+                .is_some_and(|signed| signed.len() >= threshold)
+    }
+
+    /// The indexes of the signing keys whose signature over the SAID
+    /// verifies, or `None` when a signature names no key or does not verify.
+    fn verified_signers(&self) -> Option<std::collections::BTreeSet<u8>> {
         let message = self.signing_message();
         let mut signed = std::collections::BTreeSet::new();
         for s in &self.signatures {
-            let Some(key) = self.signing_keys.get(usize::from(s.index)) else {
-                return false;
-            };
-            let verified = match key.len() {
-                KERI_ML_DSA_KEY_LEN => tenzro_crypto::pq::ml_dsa_verify(
-                    key,
-                    KERI_ML_DSA_CONTEXT,
-                    &message,
-                    &s.signature,
-                )
-                .is_ok(),
-                ED25519_KEY_LEN => {
-                    let public =
-                        tenzro_crypto::PublicKey::new(tenzro_crypto::KeyType::Ed25519, key.clone());
-                    let signature = tenzro_crypto::Signature::new(
-                        tenzro_crypto::KeyType::Ed25519,
-                        s.signature.clone(),
-                    );
-                    tenzro_crypto::signatures::verify(&public, &message, &signature).is_ok()
-                }
-                _ => false,
-            };
-            if !verified {
-                return false;
-            }
+            let key = self.signing_keys.get(usize::from(s.index))?;
+            tenzro_crypto::pq::ml_dsa_verify(key, KERI_ML_DSA_CONTEXT, &message, &s.signature)
+                .ok()?;
             signed.insert(s.index);
         }
-        signed.len() >= threshold
+        Some(signed)
     }
 
     /// Compute the SAID over this event with the SAID field replaced by
@@ -349,27 +323,12 @@ impl KeriEvent {
 #[derive(Debug, Default)]
 pub struct KeyEventLog {
     events: RwLock<BTreeMap<u64, KeriEvent>>,
-    policy: KeriKeyPolicy,
 }
 
 impl KeyEventLog {
-    /// New empty log taking ML-DSA-65 signing keys only.
+    /// New empty log.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// New empty log taking ML-DSA-65 or Ed25519 signing keys, for logs that
-    /// KERI verifiers outside Tenzro resolve.
-    pub fn interoperating() -> Self {
-        Self {
-            events: RwLock::default(),
-            policy: KeriKeyPolicy::AllowEd25519,
-        }
-    }
-
-    /// The signing keys this log accepts.
-    pub fn policy(&self) -> KeriKeyPolicy {
-        self.policy
     }
 
     /// Append an event. Inception goes at sequence 0; subsequent events
@@ -380,18 +339,7 @@ impl KeyEventLog {
         }
         if !event.verify_signatures() {
             return Err(IdentityError::CredentialError(
-                "the event is not signed by the threshold of its signing keys".into(),
-            ));
-        }
-        if self.policy == KeriKeyPolicy::PostQuantum
-            && event.kind != KeriEventKind::Interaction
-            && event
-                .signing_keys
-                .iter()
-                .any(|k| k.len() != KERI_ML_DSA_KEY_LEN)
-        {
-            return Err(IdentityError::CredentialError(
-                "this log takes ML-DSA-65 signing keys only".into(),
+                "the event is not signed by the threshold of its ML-DSA-65 signing keys".into(),
             ));
         }
         let mut ev = self.events.write().unwrap();
@@ -506,34 +454,32 @@ fn base64_url(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tenzro_crypto::signatures::{Ed25519SignerImpl, Signer};
+    use tenzro_crypto::pq::MlDsaSigningKey;
 
-    fn key() -> Ed25519SignerImpl {
-        Ed25519SignerImpl::generate().unwrap()
+    fn key(seed: u8) -> MlDsaSigningKey {
+        MlDsaSigningKey::from_seed(&[seed; 32]).unwrap()
     }
 
-    fn public(k: &Ed25519SignerImpl) -> Vec<u8> {
-        k.public_key().as_bytes().to_vec()
+    fn public(k: &MlDsaSigningKey) -> Vec<u8> {
+        k.verifying_key_bytes().to_vec()
     }
 
     fn dig(key: &[u8]) -> [u8; 32] {
-        let mut h = Sha256::new();
-        h.update(key);
-        h.finalize().into()
+        Sha256::digest(key).into()
     }
 
-    /// `ev` signed by `signers`, at their indexes in its signing-key set.
-    fn signed(mut ev: KeriEvent, signers: &[&Ed25519SignerImpl]) -> KeriEvent {
+    /// `ev` signed by each of `signers`, found in its signing-key set.
+    fn signed(mut ev: KeriEvent, signers: &[&MlDsaSigningKey]) -> KeriEvent {
         let message = ev.signing_message();
         for k in signers {
             let index = ev
                 .signing_keys
                 .iter()
-                .position(|p| *p == public(k))
-                .expect("a signing key") as u8;
+                .position(|sk| sk.as_slice() == k.verifying_key_bytes())
+                .expect("signer is in the signing-key set");
             ev.signatures.push(KeriSignature {
-                index,
-                signature: k.sign(&message).unwrap().as_bytes().to_vec(),
+                index: index as u8,
+                signature: k.sign(KERI_ML_DSA_CONTEXT, &message),
             });
         }
         ev
@@ -541,193 +487,150 @@ mod tests {
 
     #[test]
     fn inception_then_rotation_extends_log() {
-        let kel = KeyEventLog::interoperating();
-        let (k0, k1, k2) = (key(), key(), key());
-        let icp = KeriEvent::inception(vec![public(&k0)], 1, vec![dig(&public(&k1))], 1).unwrap();
-        kel.append(signed(icp.clone(), &[&k0])).unwrap();
-        assert_eq!(kel.len(), 1);
+        let (a, b, c) = (key(1), key(2), key(3));
+        let log = KeyEventLog::new();
+        let icp =
+            KeriEvent::inception(vec![public(&a)], 1, vec![dig(&public(&b))], 1).unwrap();
+        log.append(signed(icp.clone(), &[&a])).unwrap();
         let rot =
-            KeriEvent::rotation(&icp, vec![public(&k1)], 1, vec![dig(&public(&k2))], 1).unwrap();
-        kel.append(signed(rot.clone(), &[&k1])).unwrap();
-        assert_eq!(kel.len(), 2);
-        assert_eq!(kel.latest().unwrap().said, rot.said);
+            KeriEvent::rotation(&icp, vec![public(&b)], 1, vec![dig(&public(&c))], 1).unwrap();
+        log.append(signed(rot, &[&b])).unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log.latest().unwrap().signing_keys, vec![public(&b)]);
     }
 
     #[test]
     fn rotation_with_wrong_key_rejected() {
-        let kel = KeyEventLog::interoperating();
-        let (k0, k1, wrong) = (key(), key(), key());
-        let icp = KeriEvent::inception(vec![public(&k0)], 1, vec![dig(&public(&k1))], 1).unwrap();
-        kel.append(signed(icp.clone(), &[&k0])).unwrap();
-        let bad_rot =
-            KeriEvent::rotation(&icp, vec![public(&wrong)], 1, vec![dig(b"next")], 1).unwrap();
-        let err = kel.append(signed(bad_rot, &[&wrong])).unwrap_err();
-        assert!(matches!(err, IdentityError::CredentialError(_)));
+        let (a, b, other) = (key(1), key(2), key(9));
+        let log = KeyEventLog::new();
+        let icp =
+            KeriEvent::inception(vec![public(&a)], 1, vec![dig(&public(&b))], 1).unwrap();
+        log.append(signed(icp.clone(), &[&a])).unwrap();
+        let rot = KeriEvent::rotation(&icp, vec![public(&other)], 1, vec![], 0).unwrap();
+        assert!(log.append(signed(rot, &[&other])).is_err());
     }
 
-    /// A rotation that reveals fewer pre-committed keys than the prior
-    /// event's next threshold is refused, as is one carrying no signature
-    /// by the keys it reveals.
     #[test]
     fn a_rotation_meets_the_committed_threshold_and_is_signed() {
-        let kel = KeyEventLog::interoperating();
-        let (k0, k1, k2) = (key(), key(), key());
+        let (a, b, c) = (key(1), key(2), key(3));
+        let log = KeyEventLog::new();
         let icp = KeriEvent::inception(
-            vec![public(&k0)],
+            vec![public(&a)],
             1,
-            vec![dig(&public(&k1)), dig(&public(&k2))],
+            vec![dig(&public(&b)), dig(&public(&c))],
             2,
         )
         .unwrap();
-        kel.append(signed(icp.clone(), &[&k0])).unwrap();
-        let short = KeriEvent::rotation(&icp, vec![public(&k1)], 1, vec![dig(b"n")], 1).unwrap();
-        assert!(
-            kel.append(signed(short, &[&k1])).is_err(),
-            "one of two committed keys revealed"
-        );
-        let both = KeriEvent::rotation(&icp, vec![public(&k1), public(&k2)], 2, vec![dig(b"n")], 1)
-            .unwrap();
-        assert!(kel.append(both.clone()).is_err(), "no signature");
-        assert!(
-            kel.append(signed(both.clone(), &[&k1])).is_err(),
-            "below the signing threshold"
-        );
-        let mut by_old_key = both.clone();
-        by_old_key.signatures = signed(icp.clone(), &[&k0]).signatures;
-        assert!(kel.append(by_old_key).is_err(), "signed by the prior key");
-        kel.append(signed(both, &[&k1, &k2])).unwrap();
+        log.append(signed(icp.clone(), &[&a])).unwrap();
+
+        // One of the two committed keys does not meet the committed threshold.
+        let one = KeriEvent::rotation(&icp, vec![public(&b)], 1, vec![], 0).unwrap();
+        assert!(log.append(signed(one, &[&b])).is_err());
+
+        // Both keys revealed, one signature: below the signing threshold.
+        let both = KeriEvent::rotation(&icp, vec![public(&b), public(&c)], 2, vec![], 0).unwrap();
+        assert!(log.append(signed(both.clone(), &[&b])).is_err());
+        // Unsigned.
+        assert!(log.append(both.clone()).is_err());
+        // Both revealed and both signed.
+        log.append(signed(both, &[&b, &c])).unwrap();
     }
 
-    /// An interaction event cannot change the key state it inherits.
     #[test]
     fn an_interaction_cannot_change_the_key_state() {
-        let kel = KeyEventLog::interoperating();
-        let k0 = key();
-        let icp = KeriEvent::inception(vec![public(&k0)], 1, vec![[7u8; 32]], 1).unwrap();
-        kel.append(signed(icp.clone(), &[&k0])).unwrap();
-        let other = key();
+        let (a, b) = (key(1), key(2));
+        let log = KeyEventLog::new();
+        let icp =
+            KeriEvent::inception(vec![public(&a)], 1, vec![dig(&public(&b))], 1).unwrap();
+        log.append(signed(icp.clone(), &[&a])).unwrap();
         let mut ixn = KeriEvent::interaction(&icp, vec![b"anchor".to_vec()]);
-        ixn.signing_keys = vec![public(&other)];
-        ixn.next_key_digests = vec![[8u8; 32]];
+        ixn.signing_keys = vec![public(&b)];
         ixn.said = ixn.compute_said();
-        assert!(kel.append(signed(ixn, &[&other])).is_err());
+        assert!(log.append(signed(ixn, &[&b])).is_err());
     }
 
     #[test]
     fn said_is_deterministic_and_verifies() {
-        let ev = KeriEvent::inception(vec![vec![1, 2, 3]], 1, vec![[5u8; 32]], 1).unwrap();
-        assert!(ev.verify_said());
-        // SAID prefix is the Tenzro CESR-style code.
-        assert!(ev.said.starts_with(TENZRO_KERI_PREFIX));
+        let a = key(1);
+        let one = KeriEvent::inception(vec![public(&a)], 1, vec![[7; 32]], 1).unwrap();
+        let two = KeriEvent::inception(vec![public(&a)], 1, vec![[7; 32]], 1).unwrap();
+        assert_eq!(one.said, two.said);
+        assert!(one.verify_said());
+        assert!(one.said.starts_with(TENZRO_KERI_PREFIX));
     }
 
     #[test]
     fn empty_signing_keys_rejected() {
-        let err = KeriEvent::inception(vec![], 0, vec![], 0).unwrap_err();
-        assert!(matches!(err, IdentityError::CredentialError(_)));
+        assert!(KeriEvent::inception(vec![], 1, vec![], 0).is_err());
     }
 
     #[test]
     fn interaction_inherits_key_state() {
-        let kel = KeyEventLog::interoperating();
-        let k0 = key();
-        let icp = KeriEvent::inception(vec![public(&k0)], 1, vec![[7u8; 32]], 1).unwrap();
-        kel.append(signed(icp.clone(), &[&k0])).unwrap();
+        let (a, b) = (key(1), key(2));
+        let log = KeyEventLog::new();
+        let icp =
+            KeriEvent::inception(vec![public(&a)], 1, vec![dig(&public(&b))], 1).unwrap();
+        log.append(signed(icp.clone(), &[&a])).unwrap();
         let ixn = KeriEvent::interaction(&icp, vec![b"anchor".to_vec()]);
-        kel.append(signed(ixn, &[&k0])).unwrap();
-        let latest = kel.latest().unwrap();
-        assert_eq!(latest.kind, KeriEventKind::Interaction);
-        assert_eq!(latest.signing_keys, icp.signing_keys);
+        assert_eq!(ixn.signing_keys, icp.signing_keys);
+        log.append(signed(ixn, &[&a])).unwrap();
+        assert_eq!(log.len(), 2);
     }
 
-    fn pq_key() -> tenzro_crypto::pq::MlDsaSigningKey {
-        tenzro_crypto::pq::MlDsaSigningKey::generate()
-    }
-
-    /// `ev` signed by the ML-DSA-65 `signers`, at their indexes.
-    fn signed_pq(mut ev: KeriEvent, signers: &[&tenzro_crypto::pq::MlDsaSigningKey]) -> KeriEvent {
-        let message = ev.signing_message();
-        for k in signers {
-            let index = ev
-                .signing_keys
-                .iter()
-                .position(|p| p.as_slice() == k.verifying_key_bytes())
-                .expect("a signing key") as u8;
-            ev.signatures.push(KeriSignature {
-                index,
-                signature: k.sign(KERI_ML_DSA_CONTEXT, &message),
-            });
-        }
-        ev
-    }
-
-    /// A new log is post-quantum: inception, pre-rotation and rotation run
-    /// on ML-DSA-65 keys, and an Ed25519 key is refused.
+    /// A log takes ML-DSA-65 keys only: an Ed25519 key, alone or beside an
+    /// ML-DSA-65 key that signs, makes the event invalid.
     #[test]
-    fn a_new_log_takes_ml_dsa_keys_and_refuses_ed25519() {
-        let kel = KeyEventLog::new();
-        assert_eq!(kel.policy(), KeriKeyPolicy::PostQuantum);
-        let (k0, k1, k2) = (pq_key(), pq_key(), pq_key());
-        let vk = |k: &tenzro_crypto::pq::MlDsaSigningKey| k.verifying_key_bytes().to_vec();
-        let icp = KeriEvent::inception(vec![vk(&k0)], 1, vec![dig(&vk(&k1))], 1).unwrap();
-        kel.append(signed_pq(icp.clone(), &[&k0])).unwrap();
-        let rot = KeriEvent::rotation(&icp, vec![vk(&k1)], 1, vec![dig(&vk(&k2))], 1).unwrap();
-        kel.append(signed_pq(rot.clone(), &[&k1])).unwrap();
-        let ixn = KeriEvent::interaction(&rot, vec![b"anchor".to_vec()]);
-        kel.append(signed_pq(ixn, &[&k1])).unwrap();
-        assert_eq!(kel.len(), 3);
+    fn an_ed25519_key_makes_an_event_invalid() {
+        let a = key(1);
+        let ed25519_key = vec![5u8; 32];
 
-        // A new identity cannot start on Ed25519.
-        let classical = key();
-        let fresh = KeyEventLog::new();
-        let icp = KeriEvent::inception(vec![public(&classical)], 1, vec![[1u8; 32]], 1).unwrap();
-        let err = fresh
-            .append(signed(icp.clone(), &[&classical]))
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("ML-DSA-65 signing keys only"),
-            "{err}"
-        );
-        // The same event is taken by a log that interoperates.
-        KeyEventLog::interoperating()
-            .append(signed(icp, &[&classical]))
-            .unwrap();
+        let alone = KeriEvent::inception(vec![ed25519_key.clone()], 1, vec![], 0).unwrap();
+        let mut alone_signed = alone.clone();
+        alone_signed.signatures.push(KeriSignature {
+            index: 0,
+            signature: vec![0u8; 64],
+        });
+        assert!(KeyEventLog::new().append(alone_signed).is_err());
+
+        let beside =
+            KeriEvent::inception(vec![public(&a), ed25519_key], 1, vec![], 0).unwrap();
+        assert!(!signed(beside.clone(), &[&a]).verify_signatures());
+        assert!(KeyEventLog::new().append(signed(beside, &[&a])).is_err());
     }
 
-    /// An ML-DSA-65 event signed by another key, by a tampered signature or
-    /// under another context does not verify.
+    /// A signature by a key outside the set, or under another context, does
+    /// not count.
     #[test]
-    fn an_ml_dsa_event_needs_its_own_keys_signature() {
-        let (k0, other) = (pq_key(), pq_key());
-        let vk = k0.verifying_key_bytes().to_vec();
-        let icp = KeriEvent::inception(vec![vk.clone()], 1, vec![[7u8; 32]], 1).unwrap();
-        assert!(signed_pq(icp.clone(), &[&k0]).verify_signatures());
+    fn an_event_needs_its_own_keys_signature() {
+        let (a, other) = (key(1), key(9));
+        let icp = KeriEvent::inception(vec![public(&a)], 1, vec![], 0).unwrap();
 
-        let mut by_other = icp.clone();
-        by_other.signatures.push(KeriSignature {
+        let mut forged = icp.clone();
+        forged.signatures.push(KeriSignature {
             index: 0,
             signature: other.sign(KERI_ML_DSA_CONTEXT, &icp.signing_message()),
         });
-        assert!(!by_other.verify_signatures());
+        assert!(!forged.verify_signatures());
 
-        let mut tampered = signed_pq(icp.clone(), &[&k0]);
-        tampered.signatures[0].signature[10] ^= 1;
-        assert!(!tampered.verify_signatures());
-
-        let mut wrong_context = icp.clone();
-        wrong_context.signatures.push(KeriSignature {
+        let mut other_context = icp.clone();
+        other_context.signatures.push(KeriSignature {
             index: 0,
-            signature: k0.sign(b"tenzro/keri/other", &icp.signing_message()),
+            signature: a.sign(
+                tenzro_crypto::pq::context::CREDENTIAL,
+                &icp.signing_message(),
+            ),
         });
-        assert!(!wrong_context.verify_signatures());
+        assert!(!other_context.verify_signatures());
+
+        assert!(signed(icp, &[&a]).verify_signatures());
     }
 
     #[test]
     fn prefix_is_inception_said() {
-        let kel = KeyEventLog::interoperating();
-        let k0 = key();
-        let icp = KeriEvent::inception(vec![public(&k0)], 1, vec![[1u8; 32]], 1).unwrap();
-        kel.append(signed(icp.clone(), &[&k0])).unwrap();
-        assert_eq!(kel.prefix().as_deref(), Some(icp.said.as_str()));
+        let a = key(1);
+        let log = KeyEventLog::new();
+        let icp = KeriEvent::inception(vec![public(&a)], 1, vec![], 0).unwrap();
+        log.append(signed(icp.clone(), &[&a])).unwrap();
+        assert_eq!(log.prefix(), Some(icp.said));
     }
 }

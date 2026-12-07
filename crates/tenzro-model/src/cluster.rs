@@ -1185,7 +1185,7 @@ mod tests {
 
     #[test]
     fn split_inference_admits_only_verified_members() {
-        use tenzro_cluster::membership::testing::{Key, RP_ID, custody_digest, membership};
+        use tenzro_cluster::membership::testing::{Key, custody_digest, membership};
         use tenzro_cluster::{MembershipBook, VerifiedMembership};
 
         let (op, a, b, stranger) = (Key::new(1), Key::new(2), Key::new(3), Key::new(4));
@@ -1195,7 +1195,7 @@ mod tests {
         };
         let candidates = || vec![with_did(&a, 1), with_did(&stranger, 2), with_did(&b, 3)];
         let verify = |seq, keys: &[&Key]| {
-            VerifiedMembership::verify(membership(&op, "lab", seq, keys), RP_ID, custody_digest)
+            VerifiedMembership::verify(membership(&op, "lab", seq, keys), custody_digest)
                 .unwrap()
         };
 

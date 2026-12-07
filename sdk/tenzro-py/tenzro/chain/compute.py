@@ -24,7 +24,7 @@ from typing import Any, TypedDict
 
 from ..rpc import RpcClient
 from ..typed_tx import TypedTransaction, TypedTxClient
-from ..wallet import HybridSigner
+from ..wallet import AccountSigner
 
 #: The hour validators freeze one SLA verdict for, in ms: the epoch a rental
 #: streams over by default.
@@ -261,7 +261,7 @@ class ComputeClient:
             params["attested_only"] = True
         return self._rpc.call("tenzro_computePriceFeed", params)
 
-    def rent(self, signer: HybridSigner, request: RentRequest) -> Any:
+    def rent(self, signer: AccountSigner, request: RentRequest) -> Any:
         """Rent capacity from a bonded provider: sign and submit the stream escrow
         :func:`rent_transaction` builds. The provider draws each accrued epoch with
         ``ClaimEscrowStream``; the renter stops the rental with ``RefundEscrow``."""

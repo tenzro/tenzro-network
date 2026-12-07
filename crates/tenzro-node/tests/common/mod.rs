@@ -1,4 +1,4 @@
-//! A machine owner for integration tests: a passkey account enrolled on the
+//! A machine owner for integration tests: an account key enrolled on the
 //! node, the node's machine identity under it, and the owner's signature on
 //! machine-access calls.
 //!
@@ -9,24 +9,20 @@
 
 use serde_json::{Value, json};
 use sha2::Digest as _;
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
+use tenzro_crypto::account_signature::{AccountPublicKey, AccountSigner as _, SignatureContext};
 use tenzro_node::TenzroNode;
 
-/// The hardware key the node's machine identity is registered with.
-/// A valid P-256 point (`x || y`, the curve's generator): the registry
-/// accepts only P-256 hardware keys.
-const DEVICE_KEY: [u8; 64] = [
-    0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4, 0x40, 0xf2,
-    0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45, 0xd8, 0x98, 0xc2, 0x96,
-    0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16,
-    0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
-];
+/// The keys the node's machine identity is registered with: an ML-DSA-65 key
+/// and its SLH-DSA key, as every identity root has.
+fn device_key() -> AccountPublicKey {
+    TestAccountSigner::with_slh_dsa(0xd1).public_key().clone()
+}
 
 pub struct MachineOwner {
-    passkey: tenzro_crypto::p256::P256KeyPair,
+    /// The owner's account key: ML-DSA-65 with its SLH-DSA key.
+    signer: TestAccountSigner,
     credential_id: Vec<u8>,
-    sign_count: u32,
-    /// The ML-DSA-65 key the owner's hardware enrols with the passkey.
-    pq: tenzro_crypto::pq::MlDsaSigningKey,
 }
 
 pub async fn rpc(client: &reqwest::Client, base_url: &str, method: &str, params: Value) -> Value {
@@ -44,74 +40,53 @@ pub async fn rpc(client: &reqwest::Client, base_url: &str, method: &str, params:
 impl MachineOwner {
     pub fn generate(credential: u8) -> Self {
         Self {
-            passkey: tenzro_crypto::p256::P256KeyPair::generate(),
+            signer: TestAccountSigner::with_slh_dsa(credential),
             credential_id: vec![credential; 16],
-            sign_count: 0,
-            pq: tenzro_crypto::pq::MlDsaSigningKey::generate(),
         }
     }
 
+    fn key(&self) -> &AccountPublicKey {
+        self.signer.public_key()
+    }
+
+    fn human_did(&self) -> tenzro_identity::TenzroDid {
+        tenzro_identity::TenzroDid::from_human_key(&self.key().ml_dsa)
+    }
+
     pub fn did(&self) -> String {
-        tenzro_identity::TenzroDid::from_passkey(&self.passkey.public_key_bytes()).to_string()
+        self.human_did().to_string()
     }
 
     /// The machine DID the node's identity will have once
     /// [`register_machine`](Self::register_machine) runs.
     pub fn machine_did(&self) -> String {
-        let owner = tenzro_identity::TenzroDid::from_passkey(&self.passkey.public_key_bytes());
-        tenzro_identity::TenzroDid::delegated_machine(&owner.id, &DEVICE_KEY)
+        tenzro_identity::TenzroDid::delegated_machine(&self.human_did().id, &device_key().ml_dsa)
             .expect("machine did")
             .to_string()
     }
 
-    /// A user-verified, device-bound assertion over a custody challenge
-    /// digest: the passkey signs its account-owner WebAuthn challenge.
+    /// The account the owner's key and credential derive.
+    fn account(&self) -> [u8; 20] {
+        tenzro_types::keystore::smart_account_address(&self.key().ml_dsa, &self.credential_id, 0)
+    }
+
+    /// An authorization over a custody challenge digest: the owner's
+    /// ML-DSA-65 and SLH-DSA signatures under the account-owner context.
     pub fn authorize(&mut self, challenge_id: &str, digest: &[u8]) -> Value {
-        self.sign_count += 1;
-        // The node's default RP ID is the network's.
-        let rp_id = tenzro_node::config::DEFAULT_WEBAUTHN_RP_ID;
-        let cdj = format!(
-            r#"{{"type":"webauthn.get","challenge":"{}","origin":"https://{}","crossOrigin":false}}"#,
-            tenzro_crypto::composite::webauthn_challenge(
-                tenzro_crypto::composite::SignatureContext::AccountOwner,
-                digest
-            ),
-            rp_id
-        )
-        .into_bytes();
-        let mut authenticator_data = sha2::Sha256::digest(rp_id.as_bytes()).to_vec();
-        authenticator_data.push(0x01 | tenzro_crypto::webauthn::AUTH_DATA_FLAG_UV);
-        authenticator_data.extend_from_slice(&self.sign_count.to_be_bytes());
-        let signer = tenzro_crypto::p256::P256Signer::from_keypair(&self.passkey);
-        let signature = signer.sign_prehash(&tenzro_crypto::webauthn::webauthn_signed_hash(
-            &authenticator_data,
-            &cdj,
-        ));
-        // The owner's hardware ML-DSA-65 key is enrolled, so every approval
-        // carries its leg over the same digest.
-        let ml_dsa_signature = self.pq.sign(
-            tenzro_crypto::composite::LABEL_MLDSA65_P256,
-            &tenzro_crypto::composite::message_representative(
-                tenzro_crypto::composite::SignatureContext::AccountOwner,
-                digest,
-            ),
-        );
+        let signature = self
+            .signer
+            .sign(SignatureContext::AccountOwner, digest)
+            .expect("the owner signs");
         json!({
             "challenge_id": challenge_id,
             "credential_id_hex": hex::encode(&self.credential_id),
-            "ml_dsa_signature_hex": hex::encode(ml_dsa_signature),
-            "assertion": {
-                "authenticator_data": authenticator_data,
-                "client_data_json": cdj,
-                "signature": signature.as_bytes().to_vec(),
-                "user_handle": null,
-            },
-            // The account has no keystore on chain yet: its first passkey,
+            "signature": serde_json::to_value(&signature).expect("signature json"),
+            // The account has no keystore on chain yet: its first key,
             // as the registration below describes it.
             "anchor": {
                 "rp_id": tenzro_node::config::DEFAULT_WEBAUTHN_RP_ID,
                 "credential_id": hex::encode(&self.credential_id),
-                "public_key": hex::encode(self.passkey.public_key_bytes()),
+                "public_key": hex::encode(&self.key().ml_dsa),
                 "aaguid": hex::encode([0xcbu8; 16]),
                 "backup_eligible": false,
                 "backup_state": false,
@@ -152,33 +127,35 @@ impl MachineOwner {
         (id, digest)
     }
 
-    /// Enroll the owner's passkey account. Returns the account address.
+    /// Enroll the owner's account key. Returns the account address.
     pub async fn enroll(
         &mut self,
         client: &reqwest::Client,
         base_url: &str,
         node: &TenzroNode,
     ) -> String {
-        let xy = self.passkey.public_key_bytes().to_vec();
         let (challenge_id, digest) = Self::challenge(
             client,
             base_url,
-            &hex::encode(&xy),
-            "enroll_passkey",
+            &hex::encode(&self.key().ml_dsa),
+            "enroll_key",
             &hex::encode(&self.credential_id),
         )
         .await;
-        let authorization = self.authorize(&challenge_id, &digest);
+        let mut authorization = self.authorize(&challenge_id, &digest);
+        // An enrolment's authorization carries no anchor: the account is new.
+        authorization.as_object_mut().expect("object").remove("anchor");
+        let slh_dsa = self.key().slh_dsa.clone().expect("an SLH-DSA key");
         let resp = rpc(
             client,
             base_url,
-            "tenzro_enrollPasskey",
+            "tenzro_enrollAccountKey",
             json!({
                 "display_name": "Machine owner",
-                "passkey_public_key_hex": format!("04{}", hex::encode(&xy)),
+                "account_public_key_hex": hex::encode(&self.key().ml_dsa),
+                "slh_dsa_public_key_hex": hex::encode(&slh_dsa),
                 "credential_id_hex": hex::encode(&self.credential_id),
                 "registration_authenticator_data_hex": hex::encode(self.registration_authenticator_data()),
-                "ml_dsa_public_key_hex": hex::encode(self.pq.verifying_key_bytes()),
                 "authorization": authorization,
             }),
         )
@@ -187,15 +164,20 @@ impl MachineOwner {
             .as_str()
             .unwrap_or_else(|| panic!("enroll failed: {resp}"))
             .to_string();
+        assert_eq!(
+            account.trim_start_matches("0x"),
+            hex::encode(self.account()),
+            "the node derived another account"
+        );
         // The identity registration an enrolment submits is a transaction no
-        // block carries in these harnesses, so the enrolled ML-DSA-65 key is
+        // block carries in these harnesses, so the enrolled SLH-DSA key is
         // recorded in chain state as that transaction would.
         let mut state =
             tenzro_vm::StateAdapter::with_storage(node.storage().expect("node storage").clone());
-        tenzro_vm::account_keys::set_enrolled_pq_key(
+        tenzro_vm::account_keys::set_enrolled_slh_dsa_key(
             &mut state,
-            &xy,
-            self.pq.verifying_key_bytes().to_vec(),
+            &self.key().ml_dsa,
+            slh_dsa,
             &mut Vec::new(),
         );
         state.commit().expect("commit enrolled key");
@@ -203,11 +185,12 @@ impl MachineOwner {
     }
 
     /// The authenticatorData `navigator.credentials.create()` returns for the
-    /// owner's passkey on the node's RP ID: user-verified, with the attested
-    /// credential (AAGUID, credential id, COSE ES256 key).
+    /// passkey that unlocks the owner's key on the node's RP ID:
+    /// user-verified, with the attested credential (AAGUID, credential id,
+    /// COSE ES256 key). It is provenance only; the passkey signs nothing.
     fn registration_authenticator_data(&self) -> Vec<u8> {
         let rp_id = tenzro_node::config::DEFAULT_WEBAUTHN_RP_ID;
-        let xy = self.passkey.public_key_bytes();
+        let xy = self.signer.external_public_key();
         let mut data = sha2::Sha256::digest(rp_id.as_bytes()).to_vec();
         data.push(0x01 | tenzro_crypto::webauthn::AUTH_DATA_FLAG_UV | 0x40);
         data.extend_from_slice(&0u32.to_be_bytes());
@@ -226,7 +209,7 @@ impl MachineOwner {
         let registered = node
             .identity_registry()
             .expect("identity registry")
-            .register_machine_with_fee(&self.did(), DEVICE_KEY.to_vec(), Vec::new())
+            .register_machine_with_fee(&self.did(), device_key(), Vec::new())
             .await
             .expect("register machine");
         assert_eq!(registered.identity.did.to_string(), self.machine_did());

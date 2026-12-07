@@ -129,7 +129,8 @@ pub use hardware_identity::HardwareIdentity;
 pub use registry::TeeRegistry;
 pub use traits::TeeProvider;
 pub use verify::{
-    VerifiedAttestation, VerifyPolicy, configure_nvidia_jwks, replace_nvidia_jwks, verify_report,
+    HardwareCustody, VerifiedAttestation, VerifyPolicy, configure_nvidia_jwks, replace_nvidia_jwks,
+    verify_report,
 };
 
 // Re-export vendor implementations

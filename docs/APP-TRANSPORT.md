@@ -46,8 +46,7 @@ A device finds the listener and the hashes three ways: `tenzro_getAppTransportIn
 publication; the node's DID document lists the URL as a `TenzroAppTransport` service and each hash, current first,
 as a `TenzroPinnedCertSha256` service; and the operator can hand out the hashes the node logs.
 
-The key exchange prefers X25519MLKEM768. A client that sends the hybrid key share gets it; one that sends a
-classical key share is answered on it.
+The key exchange is X25519MLKEM768 only. A client that offers no hybrid key share fails the handshake.
 
 ## Who may sign in
 
@@ -62,10 +61,9 @@ that rule refuses cannot sign in, and a rule with a tier holds sign-ins to that 
 payment (`paid`) makes the device pay for carriage; see below. A delegated agent signs in only within
 its consensus Terms, and a revoked or quarantined identity is refused.
 
-The node answers a sign-in with a `welcome` it signs twice over the session's nonce and what it says: with the
-P-256 key its access tokens and the certificate publication verify under, and with the ML-DSA-65 key its DID
-document names `#pq-key-1`. A device that checks both knows the node it pinned is the node whose tokens it holds,
-and the ML-DSA-65 signature still holds once P-256 does not.
+The node answers a sign-in with a `welcome` it signs over the session's nonce and what it says with its ML-DSA-65
+machine key, the key its DID document names `#pq-key-1`. A device that checks it knows the node it reached is the
+machine that DID names. No P-256 signature vouches for a welcome.
 
 A device that can export keying material from its TLS session (RFC 5705; a native client can, a browser
 cannot) binds its sign-in to that session: it exports 32 bytes under the label
@@ -144,11 +142,11 @@ every identity's to the node's administrators.
 
 Every frame is a little-endian `u32` length and that many bytes of JSON, at most 16 KiB (a welcome carries an ML-DSA-65 signature), tagged by `type`. The node
 opens the control stream: `challenge {nonce}`, then the device's `hello {access_token, dpop}`, answered by
-`welcome {did, device, expires_at, signature, pq_signature}`, `payment_required {challenge, price, asset}` (then
-another `hello` carrying `payment`) or `refused {reason}`. Both signatures are base64url
-over SHA-256 of `tenzro/app-transport/welcome/v1`, then the nonce, the DID and the device each as a big-endian `u64`
-length and its bytes, then `expires_at` as a big-endian `u64`: `signature` is ECDSA P-256 `r || s`, and
-`pq_signature` is ML-DSA-65 under the context `tenzro/app-transport/welcome`. On it the device also sends `listen {from, apps}`
+`welcome {did, device, expires_at, signature}`, `payment_required {challenge, price, asset}` (then
+another `hello` carrying `payment`) or `refused {reason}`. The signature is base64url
+over SHA-256 of `tenzro/app-transport/welcome/v2`, then the nonce, the DID and the device each as a big-endian `u64`
+length and its bytes, then `expires_at` as a big-endian `u64`: `signature` is ML-DSA-65 under the context
+`tenzro/app-transport/welcome`. On it the device also sends `listen {from, apps}`
 (answered `listening`) and later `hello`s. A stream the device opens starts with `open {to, device, via, app}`,
 answered `opened {device}` or `refused {reason}`; a stream offered to a device starts with
 `incoming {from, device, via, app}`, answered `accept` or `decline`. A stream between nodes starts with

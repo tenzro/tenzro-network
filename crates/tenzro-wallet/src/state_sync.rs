@@ -36,25 +36,24 @@ pub trait ChainStateProvider: Send + Sync {
     /// Get the current block height.
     async fn get_block_height(&self) -> Result<u64>;
 
-    /// Submit a hybrid post-quantum signed transaction to the network.
+    /// Submit a signed transaction to the network.
     ///
     /// The wire format matches Tenzro's `tenzro_sendRawTransaction` JSON-RPC
     /// shape: a structured object with explicit `from`, `to`, `value`,
-    /// `nonce`, `chain_id`, `timestamp`, `tx_type`, plus the sender's P-256
-    /// `public_key` (64 bytes) and the composite `signature` (P-256 leg and,
-    /// once the account has enrolled one, the hardware ML-DSA-65 leg). It
-    /// MUST verify against `Transaction::hash()` server-side
-    /// or the node returns JSON-RPC error `-32003`.
+    /// `nonce`, `chain_id`, `timestamp`, `tx_type`, plus the sender's
+    /// ML-DSA-65 `public_key` (1952 bytes) and the account `signature` (the
+    /// ML-DSA-65 signature and, when the account requires it, the SLH-DSA
+    /// leg). It MUST verify against `Transaction::hash()` server-side or the
+    /// node returns JSON-RPC error `-32003`.
     ///
-    /// The classical signature (and its embedded `public_key`) and `pq_sig`
-    /// are passed separately so the trait can be satisfied by callers that
-    /// produce signatures via `WalletService::sign_transaction` without
-    /// re-serializing into a hex blob.
+    /// The key and the signature are passed as produced by
+    /// `WalletService::sign_transaction`, without re-serializing into a hex
+    /// blob.
     async fn submit_signed_transaction(
         &self,
         tx: &Transaction,
         public_key: &[u8],
-        signature: &tenzro_crypto::CompositeSignature,
+        signature: &tenzro_crypto::AccountSignature,
     ) -> Result<Hash>;
 }
 
@@ -249,10 +248,10 @@ impl WalletStateSync {
         Ok(self.balances.get_balance(address, asset_id))
     }
 
-    /// Submit a hybrid post-quantum signed transaction and track it in history.
+    /// Submit a signed transaction and track it in history.
     ///
-    /// `tx`, `classical_sig`, and `pq_sig` together form the wire payload the
-    /// node's `tenzro_sendRawTransaction` parser expects. Both signature legs
+    /// `tx`, `public_key` and `signature` together form the wire payload the
+    /// node's `tenzro_sendRawTransaction` parser expects. The signature
     /// must verify against `Transaction::hash()` server-side or the call
     /// returns `WalletError::Other` carrying JSON-RPC error `-32003`.
     pub async fn submit_and_track(
@@ -260,7 +259,7 @@ impl WalletStateSync {
         address: &Address,
         tx: &Transaction,
         public_key: &[u8],
-        signature: &tenzro_crypto::CompositeSignature,
+        signature: &tenzro_crypto::AccountSignature,
         record: TxRecord,
     ) -> Result<Hash> {
         let provider = self
@@ -332,7 +331,7 @@ impl ChainStateProvider for LocalStateProvider {
         &self,
         tx: &Transaction,
         _public_key: &[u8],
-        _signature: &tenzro_crypto::CompositeSignature,
+        _signature: &tenzro_crypto::AccountSignature,
     ) -> Result<Hash> {
         // Local provider: just return the canonical transaction hash. There
         // is no real network to submit to; signature legs are not verified

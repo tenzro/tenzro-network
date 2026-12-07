@@ -1,7 +1,7 @@
 [package]
 name = "tenzro-cli"
 # The CLI and the node carry the release's version; the shared crates keep the workspace version.
-version = "0.2.2"
+version = "0.2.4"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -72,8 +72,7 @@ rustls = { workspace = true }
 dirs = "5"
 sysinfo = "0.31"
 sha2 = { workspace = true }
-# Release-key parsing and signature decoding for `tenzro update`; the check itself is
-# tenzro_device_key::signer::verify_p256, the verifier the node uses.
+# The machine signature of a recovery kit (`commands/recovery_kit.rs`). `tenzro update` uses no P-256.
 p256 = { workspace = true }
 thiserror = { workspace = true }
 chrono = "0.4"

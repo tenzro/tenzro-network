@@ -1,127 +1,119 @@
 //! The wire form of a signature by an account, guardian or machine identity:
-//! a P-256 leg from a TPM, the Secure Enclave or a passkey, and an optional
-//! hardware ML-DSA-65 leg. Verification lives in `tenzro_crypto::composite`.
+//! an ML-DSA-65 signature and, for a key that has an SLH-DSA key, an SLH-DSA
+//! signature beside it. Verification lives in
+//! `tenzro_crypto::account_signature`.
 
-/// Storage key, under the system account, of the ML-DSA-65 verifying key the
+/// Storage key, under the system account, of the SLH-DSA verifying key the
 /// account with 32-byte slot `account_slot` (`tenzro_crypto::account_slot` of
-/// its P-256 key) has enrolled. Every verifier takes an account's ML-DSA-65 key from
-/// here, never from the record it verifies, and once one is enrolled the
-/// account's signatures must carry the ML-DSA-65 leg.
-pub fn enrolled_pq_key_storage_key(account_slot: &[u8; 32]) -> String {
-    format!("account_pq_key:{}", hex::encode(account_slot))
+/// its ML-DSA-65 key) has enrolled. Every verifier takes an account's SLH-DSA
+/// key from here, never from the record it verifies, and once one is enrolled
+/// the account's signatures must carry the SLH-DSA leg.
+pub fn enrolled_slh_dsa_key_storage_key(account_slot: &[u8; 32]) -> String {
+    format!("account_slh_dsa_key:{}", hex::encode(account_slot))
 }
 
-/// The P-256 leg of a signature, in the form the hardware produced it.
+/// A signature by an account, guardian or machine identity.
 ///
-/// Human-readable encodings (JSON) tag the form (`"form": "raw"` or
-/// `"web_authn"`) and hex the bytes; binary encodings are positional, so a
-/// signature inside a block or a consensus vertex round-trips.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ClassicalProof {
-    /// `r || s` (64 bytes, or DER) from a TPM or Secure Enclave, ECDSA with
-    /// SHA-256 over `M'`.
-    Raw {
-        /// The signature bytes.
-        signature: Vec<u8>,
-    },
-    /// A passkey assertion whose challenge is `tenzro_crypto::composite::webauthn_challenge`.
-    WebAuthn {
-        /// `authenticatorData` as the authenticator returned it.
-        authenticator_data: Vec<u8>,
-        /// `clientDataJSON` exactly as the client produced it.
-        client_data_json: Vec<u8>,
-        /// The assertion signature (DER or `r || s`).
-        signature: Vec<u8>,
-    },
+/// JSON carries hex fields and omits an absent SLH-DSA leg; binary encodings
+/// (bincode) carry the raw bytes and always both fields.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AccountSignature {
+    /// ML-DSA-65 signature (FIPS 204) over the message representative.
+    pub ml_dsa: Vec<u8>,
+    /// SLH-DSA signature (FIPS 205) over the same message representative,
+    /// for a key that has an SLH-DSA key.
+    pub slh_dsa: Option<Vec<u8>>,
 }
 
-/// A signature: the P-256 leg and, when the signer holds one, the hardware
-/// ML-DSA-65 leg.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompositeSignature {
-    /// The P-256 leg.
-    pub classical: ClassicalProof,
-    /// The ML-DSA-65 leg (3309 bytes), when present.
-    pub pq: Option<Vec<u8>>,
-}
-
-impl Default for CompositeSignature {
-    /// No signature: the P-256 leg is empty. For a record whose signature is
-    /// carried in another field.
-    fn default() -> Self {
+impl AccountSignature {
+    /// A signature with the ML-DSA-65 leg alone.
+    pub fn new(ml_dsa: Vec<u8>) -> Self {
         Self {
-            classical: ClassicalProof::Raw {
-                signature: Vec::new(),
-            },
-            pq: None,
+            ml_dsa,
+            slh_dsa: None,
         }
+    }
+
+    /// A signature with both legs.
+    pub fn with_slh_dsa(ml_dsa: Vec<u8>, slh_dsa: Vec<u8>) -> Self {
+        Self {
+            ml_dsa,
+            slh_dsa: Some(slh_dsa),
+        }
+    }
+
+    /// Whether the ML-DSA-65 leg is present.
+    pub fn has_ml_dsa_leg(&self) -> bool {
+        !self.ml_dsa.is_empty()
     }
 }
 
-impl CompositeSignature {
-    /// A P-256-only signature.
-    pub fn classical(classical: ClassicalProof) -> Self {
-        Self {
-            classical,
-            pq: None,
+/// The signature of a transaction as the chain takes it from a key whose
+/// SLH-DSA enrolment in chain state is `enrolled`.
+///
+/// A node checks the SLH-DSA leg against the key enrolled for the signing
+/// key and refuses a leg from a key that has enrolled none: nothing in state
+/// says which SLH-DSA key it would be. So a key's transactions carry the
+/// leg from the block that enrols its SLH-DSA key on, and not before: the
+/// account's own identity registration, which is what enrols the key of an
+/// identity root, goes out under the ML-DSA-65 signature alone (the SLH-DSA
+/// key signs the registration statement inside it). The one transaction
+/// that carries the leg of a key not yet in state is the enrolment itself
+/// ([`AccountKeysOp::EnrollSlhDsaKey`]), checked against the key it enrols.
+pub fn transaction_signature(
+    mut signature: AccountSignature,
+    tx_type: &crate::transaction::TransactionType,
+    enrolled: bool,
+) -> AccountSignature {
+    let enrols = matches!(
+        tx_type,
+        crate::transaction::TransactionType::AccountKeys {
+            op: AccountKeysOp::EnrollSlhDsaKey { .. }
         }
+    );
+    if !enrolled && !enrols {
+        signature.slh_dsa = None;
     }
-
-    /// Whether the P-256 leg carries signature bytes.
-    pub fn has_classical_leg(&self) -> bool {
-        match &self.classical {
-            ClassicalProof::Raw { signature } => !signature.is_empty(),
-            ClassicalProof::WebAuthn { signature, .. } => !signature.is_empty(),
-        }
-    }
-
-    /// A hybrid signature.
-    pub fn hybrid(classical: ClassicalProof, pq: Vec<u8>) -> Self {
-        Self {
-            classical,
-            pq: Some(pq),
-        }
-    }
+    signature
 }
 
 /// Length of an ML-DSA-65 verifying key.
 pub const ML_DSA_65_PUBLIC_KEY_LEN: usize = 1952;
 
+/// Length of an ML-DSA-65 signature.
+pub const ML_DSA_65_SIGNATURE_LEN: usize = 3309;
+
+/// Length of an SLH-DSA-SHAKE-192s verifying key.
+pub const SLH_DSA_PUBLIC_KEY_LEN: usize = 48;
+
 /// An operation on the keys of the sending account.
 ///
-/// The sender's P-256 key names the account and never changes. Its ML-DSA-65
-/// key is enrolled here and can afterwards only be replaced, never removed,
-/// so a signature without the ML-DSA-65 leg is refused for good.
+/// The sender's ML-DSA-65 key names the account and never changes. An
+/// SLH-DSA key is an optional second leg: it is enrolled here and can
+/// afterwards only be replaced, never removed, so a signature without the
+/// SLH-DSA leg is refused for good.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountKeysOp {
-    /// Enroll `ml_dsa_public_key` as the account's ML-DSA-65 key, or replace
-    /// the enrolled one. The transaction carries both legs: the ML-DSA-65
-    /// leg verifies against the enrolled key, or against this key when none
-    /// is enrolled yet. `possession` is this key's ML-DSA-65 signature, for
-    /// context `PqKeyEnrollment`, over [`pq_enrollment_message`].
-    EnrollPqKey {
-        /// The hardware ML-DSA-65 verifying key.
+    /// Enroll `slh_dsa_public_key` as the account's SLH-DSA key, or replace
+    /// the enrolled one. The SLH-DSA leg of the transaction verifies against
+    /// the enrolled key, or against this key when none is enrolled yet.
+    /// `possession` is this key's SLH-DSA signature, for context
+    /// `SlhDsaKeyEnrollment`, over [`slh_dsa_enrollment_message`].
+    EnrollSlhDsaKey {
+        /// The SLH-DSA verifying key.
         #[serde(with = "crate::remote_grant::hex_bytes")]
-        ml_dsa_public_key: Vec<u8>,
-        /// Proof the hardware holds the key.
+        slh_dsa_public_key: Vec<u8>,
+        /// Proof the sender holds the key.
         #[serde(with = "crate::remote_grant::hex_bytes")]
         possession: Vec<u8>,
     },
-    /// Retire the P-256 leg. From here the account's signatures need only
-    /// the ML-DSA-65 leg, verified against the enrolled key; a P-256 leg they
-    /// carry counts for nothing, and the P-256 key alone still spends
-    /// nothing. The P-256 key keeps naming the account. Refused unless an
-    /// ML-DSA-65 key is enrolled; signed with both legs; never undone.
-    RetireP256 {},
-    /// Require the ML-DSA-65 leg of every key that acts for the account: its
-    /// own key, a passkey its keystore links, a recovery signer approving a
-    /// change to it. From here a key with no ML-DSA-65 key enrolled signs
-    /// nothing for the account, so a break of P-256 alone moves nothing from
-    /// it. Sent by a key that acts for the account and has an ML-DSA-65 key
-    /// enrolled, with both legs; never undone. Accounts that do not send it
-    /// keep accepting P-256 alone from keys without an ML-DSA-65 key.
-    RequirePqLeg {},
+    /// Require the SLH-DSA leg of every key that acts for the account: its
+    /// own key and a recovery signer approving a change to it. From here a
+    /// key with no SLH-DSA key enrolled signs nothing for the account. Sent
+    /// by a key that acts for the account and has an SLH-DSA key enrolled,
+    /// with both legs; never undone.
+    RequireSlhDsaLeg {},
     /// Require the ML-DSA-65 leg of every serving node's signature for the
     /// agent `agent_did`, whose wallet this account's identity controls:
     /// each action and voucher a node signs for the agent must carry, beside
@@ -186,20 +178,18 @@ impl AccountKeysOp {
     /// Stateless checks.
     pub fn validate(&self) -> Result<(), &'static str> {
         match self {
-            Self::EnrollPqKey {
-                ml_dsa_public_key,
+            Self::EnrollSlhDsaKey {
+                slh_dsa_public_key,
                 possession,
             } => {
-                if crate::signature_scheme::SignatureScheme::split_public_key(ml_dsa_public_key)
-                    .is_none_or(|(s, _)| s != crate::signature_scheme::SignatureScheme::default())
-                {
-                    return Err("an account's ML-DSA key is a 1952-byte ML-DSA-65 key");
+                if slh_dsa_public_key.len() != SLH_DSA_PUBLIC_KEY_LEN {
+                    return Err("an account's SLH-DSA key is a 48-byte SLH-DSA-SHAKE-192s key");
                 }
                 if possession.is_empty() {
-                    return Err("enrolling an ML-DSA-65 key needs its proof of possession");
+                    return Err("enrolling an SLH-DSA key needs its proof of possession");
                 }
             }
-            Self::RetireP256 {} | Self::RequirePqLeg {} => {}
+            Self::RequireSlhDsaLeg {} => {}
             Self::RequireAgentPqLeg { agent_did, nodes } => {
                 if agent_did.is_empty() || nodes.is_empty() || nodes.len() > MAX_AGENT_PQ_NODES {
                     return Err("an agent's ML-DSA keys name the agent and 1 to 32 serving nodes");
@@ -221,26 +211,20 @@ impl AccountKeysOp {
     }
 }
 
-/// Storage key, under the system account, marking that the account with
-/// 32-byte slot `account_slot` has retired its P-256 leg.
-pub fn retired_p256_storage_key(account_slot: &[u8; 32]) -> String {
-    format!("account_p256_retired:{}", hex::encode(account_slot))
-}
-
-/// Storage key, under the system account, marking that the account
-/// `account` (20 bytes) requires the ML-DSA-65 leg of every key acting for
-/// it (see [`AccountKeysOp::RequirePqLeg`]).
-pub fn pq_required_storage_key(account: &[u8; 20]) -> String {
-    format!("account_pq_required:{}", hex::encode(account))
+/// Storage key, under the system account, of the flag that the account with
+/// 20-byte address `account` requires the SLH-DSA leg of every key acting for
+/// it.
+pub fn slh_dsa_required_storage_key(account: &[u8; 20]) -> String {
+    format!("account_slh_dsa_required:{}", hex::encode(account))
 }
 
 /// What the new key signs to prove possession: the account slot of the
-/// sender's P-256 key followed by the new key, so the proof enrolls that key
-/// for that account and nothing else.
-pub fn pq_enrollment_message(account_slot: &[u8; 32], ml_dsa_public_key: &[u8]) -> Vec<u8> {
-    let mut m = Vec::with_capacity(32 + ml_dsa_public_key.len());
+/// sender's ML-DSA-65 key followed by the new key, so the proof enrolls that
+/// key for that account and nothing else.
+pub fn slh_dsa_enrollment_message(account_slot: &[u8; 32], slh_dsa_public_key: &[u8]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(32 + slh_dsa_public_key.len());
     m.extend_from_slice(account_slot);
-    m.extend_from_slice(ml_dsa_public_key);
+    m.extend_from_slice(slh_dsa_public_key);
     m
 }
 
@@ -270,144 +254,47 @@ mod opt_hex_bytes {
     }
 }
 
-/// The two encodings of [`ClassicalProof`] and [`CompositeSignature`].
+/// The two encodings of [`ClassicalProof`] and [`AccountSignature`].
 mod repr {
-    use super::{ClassicalProof, CompositeSignature, hex_bytes, opt_hex_bytes};
+    use super::{AccountSignature, hex_bytes, opt_hex_bytes};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     #[derive(Serialize, Deserialize)]
-    #[serde(tag = "form", rename_all = "snake_case")]
-    enum ProofText {
-        Raw {
-            #[serde(with = "hex_bytes")]
-            signature: Vec<u8>,
-        },
-        WebAuthn {
-            #[serde(with = "hex_bytes")]
-            authenticator_data: Vec<u8>,
-            #[serde(with = "hex_bytes")]
-            client_data_json: Vec<u8>,
-            #[serde(with = "hex_bytes")]
-            signature: Vec<u8>,
-        },
-    }
-
-    #[derive(Serialize, Deserialize)]
-    enum ProofBin {
-        Raw {
-            signature: Vec<u8>,
-        },
-        WebAuthn {
-            authenticator_data: Vec<u8>,
-            client_data_json: Vec<u8>,
-            signature: Vec<u8>,
-        },
-    }
-
-    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct SigText {
-        classical: ClassicalProof,
+        #[serde(with = "hex_bytes")]
+        ml_dsa: Vec<u8>,
         #[serde(
             default,
             with = "opt_hex_bytes",
             skip_serializing_if = "Option::is_none"
         )]
-        pq: Option<Vec<u8>>,
+        slh_dsa: Option<Vec<u8>>,
     }
 
-    #[derive(Serialize, Deserialize)]
-    struct SigBin {
-        classical: ClassicalProof,
-        pq: Option<Vec<u8>>,
-    }
-
-    impl Serialize for ClassicalProof {
+    impl Serialize for AccountSignature {
         fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-            let (text, bin) = match self.clone() {
-                ClassicalProof::Raw { signature } => (
-                    ProofText::Raw {
-                        signature: signature.clone(),
-                    },
-                    ProofBin::Raw { signature },
-                ),
-                ClassicalProof::WebAuthn {
-                    authenticator_data,
-                    client_data_json,
-                    signature,
-                } => (
-                    ProofText::WebAuthn {
-                        authenticator_data: authenticator_data.clone(),
-                        client_data_json: client_data_json.clone(),
-                        signature: signature.clone(),
-                    },
-                    ProofBin::WebAuthn {
-                        authenticator_data,
-                        client_data_json,
-                        signature,
-                    },
-                ),
-            };
             if s.is_human_readable() {
-                text.serialize(s)
+                SigText {
+                    ml_dsa: self.ml_dsa.clone(),
+                    slh_dsa: self.slh_dsa.clone(),
+                }
+                .serialize(s)
             } else {
-                bin.serialize(s)
+                (&self.ml_dsa, &self.slh_dsa).serialize(s)
             }
         }
     }
 
-    impl<'de> Deserialize<'de> for ClassicalProof {
+    impl<'de> Deserialize<'de> for AccountSignature {
         fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            if d.is_human_readable() {
-                Ok(match ProofText::deserialize(d)? {
-                    ProofText::Raw { signature } => ClassicalProof::Raw { signature },
-                    ProofText::WebAuthn {
-                        authenticator_data,
-                        client_data_json,
-                        signature,
-                    } => ClassicalProof::WebAuthn {
-                        authenticator_data,
-                        client_data_json,
-                        signature,
-                    },
-                })
-            } else {
-                Ok(match ProofBin::deserialize(d)? {
-                    ProofBin::Raw { signature } => ClassicalProof::Raw { signature },
-                    ProofBin::WebAuthn {
-                        authenticator_data,
-                        client_data_json,
-                        signature,
-                    } => ClassicalProof::WebAuthn {
-                        authenticator_data,
-                        client_data_json,
-                        signature,
-                    },
-                })
-            }
-        }
-    }
-
-    impl Serialize for CompositeSignature {
-        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-            let (classical, pq) = (self.classical.clone(), self.pq.clone());
-            if s.is_human_readable() {
-                SigText { classical, pq }.serialize(s)
-            } else {
-                SigBin { classical, pq }.serialize(s)
-            }
-        }
-    }
-
-    impl<'de> Deserialize<'de> for CompositeSignature {
-        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            let (classical, pq) = if d.is_human_readable() {
+            let (ml_dsa, slh_dsa) = if d.is_human_readable() {
                 let t = SigText::deserialize(d)?;
-                (t.classical, t.pq)
+                (t.ml_dsa, t.slh_dsa)
             } else {
-                let b = SigBin::deserialize(d)?;
-                (b.classical, b.pq)
+                <(Vec<u8>, Option<Vec<u8>>)>::deserialize(d)?
             };
-            Ok(CompositeSignature { classical, pq })
+            Ok(AccountSignature { ml_dsa, slh_dsa })
         }
     }
 }
@@ -416,19 +303,34 @@ mod repr {
 mod tests {
     use super::*;
 
-    fn samples() -> Vec<CompositeSignature> {
+    /// A key with no SLH-DSA key in chain state sends its transactions under
+    /// the ML-DSA-65 signature alone, its identity registration included;
+    /// the leg stays on the enrolment of the key and on everything a key
+    /// sends once one is enrolled.
+    #[test]
+    fn the_slh_dsa_leg_goes_out_only_where_the_chain_has_a_key_for_it() {
+        use crate::transaction::TransactionType;
+        let both = || AccountSignature::with_slh_dsa(vec![4; 3309], vec![5; 16224]);
+        let transfer = TransactionType::Transfer { amount: 5 };
+        let enrolment = TransactionType::AccountKeys {
+            op: AccountKeysOp::EnrollSlhDsaKey {
+                slh_dsa_public_key: vec![7; SLH_DSA_PUBLIC_KEY_LEN],
+                possession: vec![8; 16],
+            },
+        };
+        let sent = transaction_signature(both(), &transfer, false);
+        assert_eq!(sent, AccountSignature::new(vec![4; 3309]));
+        assert_eq!(transaction_signature(both(), &transfer, true), both());
+        assert_eq!(transaction_signature(both(), &enrolment, false), both());
+        // A signer with no SLH-DSA key has no leg to send either way.
+        let one = AccountSignature::new(vec![1; 3309]);
+        assert_eq!(transaction_signature(one.clone(), &transfer, true), one);
+    }
+
+    fn samples() -> Vec<AccountSignature> {
         vec![
-            CompositeSignature::classical(ClassicalProof::Raw {
-                signature: vec![1; 64],
-            }),
-            CompositeSignature::hybrid(
-                ClassicalProof::WebAuthn {
-                    authenticator_data: vec![2; 37],
-                    client_data_json: b"{}".to_vec(),
-                    signature: vec![3; 70],
-                },
-                vec![4; 3309],
-            ),
+            AccountSignature::new(vec![1; 3309]),
+            AccountSignature::with_slh_dsa(vec![4; 3309], vec![5; 16224]),
         ]
     }
 
@@ -436,18 +338,37 @@ mod tests {
     fn signatures_round_trip_through_bincode_and_json() {
         for sig in samples() {
             let bin = bincode::serialize(&sig).unwrap();
-            assert_eq!(
-                bincode::deserialize::<CompositeSignature>(&bin).unwrap(),
-                sig
-            );
+            assert_eq!(bincode::deserialize::<AccountSignature>(&bin).unwrap(), sig);
             let json = serde_json::to_value(&sig).unwrap();
             assert_eq!(
-                serde_json::from_value::<CompositeSignature>(json).unwrap(),
+                serde_json::from_value::<AccountSignature>(json).unwrap(),
                 sig
             );
         }
         let json = serde_json::to_value(&samples()[0]).unwrap();
-        assert_eq!(json["classical"]["form"], "raw");
-        assert!(json.get("pq").is_none());
+        assert!(json["ml_dsa"].is_string());
+        assert!(json.get("slh_dsa").is_none());
+    }
+
+    /// The signature of the format before ML-DSA-65 became the only
+    /// authority, a P-256 proof with an optional ML-DSA-65 leg, is not a
+    /// signature at all.
+    #[test]
+    fn a_signature_with_a_p256_leg_does_not_decode() {
+        let old = r#"{"classical":{"form":"raw","signature":"00"},"pq":"00"}"#;
+        assert!(serde_json::from_str::<AccountSignature>(old).is_err());
+        assert!(
+            serde_json::from_str::<AccountSignature>(r#"{"ml_dsa":"00","classical":{}}"#).is_err()
+        );
+    }
+
+    /// The only key operations are the SLH-DSA ones: no operation enrolls or
+    /// drops a classical key.
+    #[test]
+    fn key_operations_name_no_classical_key() {
+        assert!(serde_json::from_str::<AccountKeysOp>(r#"{"retire_p256":{}}"#).is_err());
+        let old = format!("{{\"require_{}_leg\":{{}}}}", "pq");
+        assert!(serde_json::from_str::<AccountKeysOp>(&old).is_err());
+        assert!(serde_json::from_str::<AccountKeysOp>(r#"{"require_slh_dsa_leg":{}}"#).is_ok());
     }
 }

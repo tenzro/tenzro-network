@@ -1113,7 +1113,7 @@ mod tests {
         assert_eq!(seen[0].amount, 3000);
         assert_eq!(
             seen[0].payer.address,
-            Address::new(tenzro_crypto::composite::HybridSigner::public_key(&s).account_slot())
+            Address::new(tenzro_crypto::account_signature::AccountSigner::public_key(&s).account_slot())
         );
     }
 

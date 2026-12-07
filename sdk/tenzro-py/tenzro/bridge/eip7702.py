@@ -1,5 +1,6 @@
 """Standard EIP-7702 set-code transactions (type 0x04) for an external
-secp256k1 signer.
+secp256k1 signer. EIP-7702 is an external (EVM) protocol that fixes secp256k1 and ECDSA; the
+signatures it carries are never Tenzro authority.
 
 No signing key is held here. The helpers produce the two digests a wallet or
 hardware signer signs (the authorization digest and the transaction digest)

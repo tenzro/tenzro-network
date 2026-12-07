@@ -349,7 +349,6 @@ fn verify_receipt_signature(
             now_ms,
             tenzro_crypto::batch::batch_skew_ms(),
             network_param(state, crate::governance::MAX_RECORD_AGE_PARAM),
-            network_param(state, crate::governance::PQ_LEG_REQUIRED_FROM_PARAM),
         )
         .map_err(|_| refuse("the receipt is not signed by the trainer's registered identity key"))
     }
@@ -563,6 +562,7 @@ impl NativeExecutor {
                     &receipt.digest(),
                     (now.max(0) / 1000) as u64,
                     crate::native::gateway_sets::nras_jwks_for_block(state),
+                    crate::native::gateway_sets::tee_minimums_for_block(state),
                 ) {
                     return Err(refuse(
                         "the TEE attestation does not verify or does not bind this receipt",

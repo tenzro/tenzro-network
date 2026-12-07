@@ -51,7 +51,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -96,11 +96,11 @@
       "now_ms": 1700000000000,
       "expect": "ok",
       "expect_asset": "ok",
-      "digest": "c4f677da1cffd0cd66ae386a4032b53b26ff3307faa879598de3eaa06b4dadfd",
+      "digest": "1b7793ee952c436ed8480d84cb5d5bf688ff8dd715fe0a65c588f00a5e5bdf5e",
       "target": {
-        "delegate": "f09e64e8cea3c60721532919ee8c69d065ad86fcaa3c0998af6257f6f0e5956f",
-        "update": "f825129919b81499c18d1eb9ca8c4dc0184e2acbc23d3ce8ae7cebf749adb6df",
-        "update_rotate": "e505bf33ab812108dd6efff69ca3488175f96e16fe094ae98d2534eddba95272"
+        "delegate": "e38ebff1f66b11d19c1f0b53fd0a5366be2ce1d33c22a7dcb6b4ed47846e7a67",
+        "update": "2a8462edfdfd379c8129d17d0a7992d5ed57651ee546e26513e6dac1113bc0f1",
+        "update_rotate": "b59a15706f43cee85ba88c3cbe091b2f95ba866291a27100171d246b70f27814"
       }
     },
     {
@@ -151,7 +151,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -196,11 +196,11 @@
       "now_ms": 1700000000000,
       "expect": "operation",
       "expect_asset": "ok",
-      "digest": "3c53da6945129da10566a0b2dd61422297a647f3f7186ba7c3772017e85cfa3c",
+      "digest": "4301fcbbd56bb3b9c4bac2b17e5c986896cb117ccd439f59cd3eabf35d377b87",
       "target": {
-        "delegate": "f09e64e8cea3c60721532919ee8c69d065ad86fcaa3c0998af6257f6f0e5956f",
-        "update": "f825129919b81499c18d1eb9ca8c4dc0184e2acbc23d3ce8ae7cebf749adb6df",
-        "update_rotate": "e505bf33ab812108dd6efff69ca3488175f96e16fe094ae98d2534eddba95272"
+        "delegate": "e38ebff1f66b11d19c1f0b53fd0a5366be2ce1d33c22a7dcb6b4ed47846e7a67",
+        "update": "2a8462edfdfd379c8129d17d0a7992d5ed57651ee546e26513e6dac1113bc0f1",
+        "update_rotate": "b59a15706f43cee85ba88c3cbe091b2f95ba866291a27100171d246b70f27814"
       }
     },
     {
@@ -251,7 +251,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -296,11 +296,11 @@
       "now_ms": 1700000000000,
       "expect": "operation",
       "expect_asset": "ok",
-      "digest": "1242c28aee24bdf7b9fc65bee40152507afef9fc58b46fe0b53219ccaca142f0",
+      "digest": "a8d0c0dfa326fad5f0c8f28d521c8a2bc079a16b5ae3b0958d8532689dbc4397",
       "target": {
-        "delegate": "f09e64e8cea3c60721532919ee8c69d065ad86fcaa3c0998af6257f6f0e5956f",
-        "update": "f825129919b81499c18d1eb9ca8c4dc0184e2acbc23d3ce8ae7cebf749adb6df",
-        "update_rotate": "e505bf33ab812108dd6efff69ca3488175f96e16fe094ae98d2534eddba95272"
+        "delegate": "e38ebff1f66b11d19c1f0b53fd0a5366be2ce1d33c22a7dcb6b4ed47846e7a67",
+        "update": "2a8462edfdfd379c8129d17d0a7992d5ed57651ee546e26513e6dac1113bc0f1",
+        "update_rotate": "b59a15706f43cee85ba88c3cbe091b2f95ba866291a27100171d246b70f27814"
       }
     },
     {
@@ -351,7 +351,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -396,11 +396,11 @@
       "now_ms": 1700000000000,
       "expect": "serving node",
       "expect_asset": "ok",
-      "digest": "c7048d3d403aff2a8058cf28430c6f62f7d9e7de7d948873f7443954f09ec828",
+      "digest": "bb62e5e8f99a41013cf813f02668ac816bd02deb860a7ceb07dce680ecb2bb5f",
       "target": {
-        "delegate": "f09e64e8cea3c60721532919ee8c69d065ad86fcaa3c0998af6257f6f0e5956f",
-        "update": "f825129919b81499c18d1eb9ca8c4dc0184e2acbc23d3ce8ae7cebf749adb6df",
-        "update_rotate": "e505bf33ab812108dd6efff69ca3488175f96e16fe094ae98d2534eddba95272"
+        "delegate": "e38ebff1f66b11d19c1f0b53fd0a5366be2ce1d33c22a7dcb6b4ed47846e7a67",
+        "update": "2a8462edfdfd379c8129d17d0a7992d5ed57651ee546e26513e6dac1113bc0f1",
+        "update_rotate": "b59a15706f43cee85ba88c3cbe091b2f95ba866291a27100171d246b70f27814"
       }
     },
     {
@@ -451,7 +451,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -496,11 +496,11 @@
       "now_ms": 1700000000000,
       "expect": "per-transaction limit",
       "expect_asset": "ok",
-      "digest": "5d0b8e5557443396000ba57e088afa692ef86673634c8f7170a9b50ae43b5fab",
+      "digest": "1214b28a13cf2730000c39805edef86093b0038b2f16e7ff32abc2e2e64c3013",
       "target": {
-        "delegate": "f09e64e8cea3c60721532919ee8c69d065ad86fcaa3c0998af6257f6f0e5956f",
-        "update": "f825129919b81499c18d1eb9ca8c4dc0184e2acbc23d3ce8ae7cebf749adb6df",
-        "update_rotate": "e505bf33ab812108dd6efff69ca3488175f96e16fe094ae98d2534eddba95272"
+        "delegate": "e38ebff1f66b11d19c1f0b53fd0a5366be2ce1d33c22a7dcb6b4ed47846e7a67",
+        "update": "2a8462edfdfd379c8129d17d0a7992d5ed57651ee546e26513e6dac1113bc0f1",
+        "update_rotate": "b59a15706f43cee85ba88c3cbe091b2f95ba866291a27100171d246b70f27814"
       }
     },
     {
@@ -551,7 +551,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -596,11 +596,11 @@
       "now_ms": 1700000000000,
       "expect": "daily limit",
       "expect_asset": "ok",
-      "digest": "90d37e05457256d8dafa2ce5b095e8d3bf6a24c582887afc63dfec025078aaf0",
+      "digest": "6da12d68131633c771a353c5f3f32117da8c7f409d0b1862299cf056121c9f4a",
       "target": {
-        "delegate": "f09e64e8cea3c60721532919ee8c69d065ad86fcaa3c0998af6257f6f0e5956f",
-        "update": "f825129919b81499c18d1eb9ca8c4dc0184e2acbc23d3ce8ae7cebf749adb6df",
-        "update_rotate": "e505bf33ab812108dd6efff69ca3488175f96e16fe094ae98d2534eddba95272"
+        "delegate": "e38ebff1f66b11d19c1f0b53fd0a5366be2ce1d33c22a7dcb6b4ed47846e7a67",
+        "update": "2a8462edfdfd379c8129d17d0a7992d5ed57651ee546e26513e6dac1113bc0f1",
+        "update_rotate": "b59a15706f43cee85ba88c3cbe091b2f95ba866291a27100171d246b70f27814"
       }
     },
     {
@@ -651,7 +651,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -696,11 +696,11 @@
       "now_ms": 1700000000000,
       "expect": "hourly limit",
       "expect_asset": "ok",
-      "digest": "684ac4aff133047db46c5cf6fe8137078c8faae6337e570dca6a9744df0a7033",
+      "digest": "49e452ade25b649ca96d6b6e8eddac3e66509777d93d99e338699fdc41f66eb8",
       "target": {
-        "delegate": "2d99fe4fd1c8822e78a3563526a0c54a99aa1efe408c8e496538d52e108a453d",
-        "update": "6dd2f7cac8a613861add63f852e488885421c1146104e28bcbc475a6a0ec2dc0",
-        "update_rotate": "1930e44906962548914f6a317710df4dfe170d019fc1512e0348d985ee49b313"
+        "delegate": "babe9b084878db1609f9ea21d210b2d8c860e1bc1b4d5de4eec4c0423becd7e6",
+        "update": "c7c173f4b834059f4a0e65bd869a1c7d25da8c2d7c1b21da4d85b3e3ee1dbc8b",
+        "update_rotate": "64161c904c4b49b3eb1d58651d8a71d04e7b6741e8121bb69a5ef1092aee0f8d"
       }
     },
     {
@@ -751,7 +751,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -796,11 +796,11 @@
       "now_ms": 1700000000000,
       "expect": "actions per hour",
       "expect_asset": "ok",
-      "digest": "bcb4f760c9aeaba343de388bfe962aa000b3b563df7b0656f1060d4508ece958",
+      "digest": "3cdb35b184427cd053373132252b9a1c247e4a854aff756a8635956166b1ecbe",
       "target": {
-        "delegate": "2d99fe4fd1c8822e78a3563526a0c54a99aa1efe408c8e496538d52e108a453d",
-        "update": "6dd2f7cac8a613861add63f852e488885421c1146104e28bcbc475a6a0ec2dc0",
-        "update_rotate": "1930e44906962548914f6a317710df4dfe170d019fc1512e0348d985ee49b313"
+        "delegate": "babe9b084878db1609f9ea21d210b2d8c860e1bc1b4d5de4eec4c0423becd7e6",
+        "update": "c7c173f4b834059f4a0e65bd869a1c7d25da8c2d7c1b21da4d85b3e3ee1dbc8b",
+        "update_rotate": "64161c904c4b49b3eb1d58651d8a71d04e7b6741e8121bb69a5ef1092aee0f8d"
       }
     },
     {
@@ -851,7 +851,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -896,11 +896,11 @@
       "now_ms": 1700000000000,
       "expect": "actions per day",
       "expect_asset": "ok",
-      "digest": "bcb4f760c9aeaba343de388bfe962aa000b3b563df7b0656f1060d4508ece958",
+      "digest": "3cdb35b184427cd053373132252b9a1c247e4a854aff756a8635956166b1ecbe",
       "target": {
-        "delegate": "2d99fe4fd1c8822e78a3563526a0c54a99aa1efe408c8e496538d52e108a453d",
-        "update": "6dd2f7cac8a613861add63f852e488885421c1146104e28bcbc475a6a0ec2dc0",
-        "update_rotate": "1930e44906962548914f6a317710df4dfe170d019fc1512e0348d985ee49b313"
+        "delegate": "babe9b084878db1609f9ea21d210b2d8c860e1bc1b4d5de4eec4c0423becd7e6",
+        "update": "c7c173f4b834059f4a0e65bd869a1c7d25da8c2d7c1b21da4d85b3e3ee1dbc8b",
+        "update_rotate": "64161c904c4b49b3eb1d58651d8a71d04e7b6741e8121bb69a5ef1092aee0f8d"
       }
     },
     {
@@ -954,7 +954,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -999,11 +999,11 @@
       "now_ms": 1700000000000,
       "expect": "ok",
       "expect_asset": "ok",
-      "digest": "bcb4f760c9aeaba343de388bfe962aa000b3b563df7b0656f1060d4508ece958",
+      "digest": "3cdb35b184427cd053373132252b9a1c247e4a854aff756a8635956166b1ecbe",
       "target": {
-        "delegate": "6c46f51e09efe681ca650fcf79424b5bfa373913535a96bd21a877e4f9ec86eb",
-        "update": "da6a5dccc13617860c0ae940206936b7cd9ce4360118ab1fa9d6bcb7870e02aa",
-        "update_rotate": "cf75a6273828f3656e4a4b7b4f67d9c3843f90689890c4a111ab6f27eb2312ee"
+        "delegate": "c2872539d8ee702f61ef31e0e496727aadc048e9c87e973feb1f1ccbbf5ac69f",
+        "update": "dea1a00ba404323b423b8b5d9464af16d2ce48a7c86417159404816972320b6a",
+        "update_rotate": "f1a92b1ebaaf2a6d56b4d938d483c70d54440e4496ff13de6dc925e07472ccc5"
       }
     },
     {
@@ -1057,7 +1057,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -1102,11 +1102,11 @@
       "now_ms": 1700028800000,
       "expect": "hours",
       "expect_asset": "ok",
-      "digest": "bcb4f760c9aeaba343de388bfe962aa000b3b563df7b0656f1060d4508ece958",
+      "digest": "3cdb35b184427cd053373132252b9a1c247e4a854aff756a8635956166b1ecbe",
       "target": {
-        "delegate": "6c46f51e09efe681ca650fcf79424b5bfa373913535a96bd21a877e4f9ec86eb",
-        "update": "da6a5dccc13617860c0ae940206936b7cd9ce4360118ab1fa9d6bcb7870e02aa",
-        "update_rotate": "cf75a6273828f3656e4a4b7b4f67d9c3843f90689890c4a111ab6f27eb2312ee"
+        "delegate": "c2872539d8ee702f61ef31e0e496727aadc048e9c87e973feb1f1ccbbf5ac69f",
+        "update": "dea1a00ba404323b423b8b5d9464af16d2ce48a7c86417159404816972320b6a",
+        "update_rotate": "f1a92b1ebaaf2a6d56b4d938d483c70d54440e4496ff13de6dc925e07472ccc5"
       }
     },
     {
@@ -1157,7 +1157,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -1202,11 +1202,11 @@
       "now_ms": 1700000000000,
       "expect": "expiry",
       "expect_asset": "ok",
-      "digest": "bcb4f760c9aeaba343de388bfe962aa000b3b563df7b0656f1060d4508ece958",
+      "digest": "3cdb35b184427cd053373132252b9a1c247e4a854aff756a8635956166b1ecbe",
       "target": {
-        "delegate": "4a7838beb2c61ea5c37006138b577b07b7c75c67afbeec0f71dbfdf7aa0fb1b6",
-        "update": "b47e4ecc653a34dc6c23a1628d65a684ba6676dc51af70c556d32ffbf4ebd60e",
-        "update_rotate": "cce835e68d661dc9335ce9665bddfa452ba45b5fbbdae7618a28efea33c9eaa0"
+        "delegate": "50491b039df971641d61ab3cb714d3e4406d6561e9072f8c2752f6baf9b00a3e",
+        "update": "79f08347fcfd382f891d94ee21ed534f10133874dea681a1801aaf37edffeac6",
+        "update_rotate": "63cbaf728f21cb1b54b43b67efe5804ae97fc2e3e3a9213a38417b84e2f27b33"
       }
     },
     {
@@ -1257,7 +1257,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -1302,11 +1302,11 @@
       "now_ms": 1700000000000,
       "expect": "chain",
       "expect_asset": "ok",
-      "digest": "55e4bce1cf7a9437b4e9a9ba2bf16eae6a9a5129b86845a59b1cc6e60b529e1a",
+      "digest": "fb792ab9487a00aca14d7faa02d8db0ca32dcab92c46352f76fbc518feab2b27",
       "target": {
-        "delegate": "f09e64e8cea3c60721532919ee8c69d065ad86fcaa3c0998af6257f6f0e5956f",
-        "update": "f825129919b81499c18d1eb9ca8c4dc0184e2acbc23d3ce8ae7cebf749adb6df",
-        "update_rotate": "e505bf33ab812108dd6efff69ca3488175f96e16fe094ae98d2534eddba95272"
+        "delegate": "e38ebff1f66b11d19c1f0b53fd0a5366be2ce1d33c22a7dcb6b4ed47846e7a67",
+        "update": "2a8462edfdfd379c8129d17d0a7992d5ed57651ee546e26513e6dac1113bc0f1",
+        "update_rotate": "b59a15706f43cee85ba88c3cbe091b2f95ba866291a27100171d246b70f27814"
       }
     },
     {
@@ -1359,7 +1359,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -1404,11 +1404,11 @@
       "now_ms": 1700000000000,
       "expect": "ok",
       "expect_asset": "ok",
-      "digest": "bcb4f760c9aeaba343de388bfe962aa000b3b563df7b0656f1060d4508ece958",
+      "digest": "3cdb35b184427cd053373132252b9a1c247e4a854aff756a8635956166b1ecbe",
       "target": {
-        "delegate": "f7d6075c23f92d42249fed80e559855f12ddf3517151930ae798e02b65e2be5a",
-        "update": "b5dec99dc60412f38643e566b7d3b9c40521beb126257bb5eee20c68d91d25ee",
-        "update_rotate": "d9e56917cf5234725223b667c9b8250dae23955b5a7684d2f610898935f13f9c"
+        "delegate": "5e8ac77be3636f1ece50ec0e059887f1676840cc8f3b793ab1e5a8300b7ff94d",
+        "update": "cce15c3c84f2febc1329e8c195f6c14885d023b9bc1992c65d0f3fb435b96a93",
+        "update_rotate": "7255cd1bf7858aa332708a778101dbbd34919b75c68b75c8a369ffbc104a1632"
       }
     },
     {
@@ -1461,7 +1461,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -1506,11 +1506,11 @@
       "now_ms": 1700000000000,
       "expect": "counterparty",
       "expect_asset": "ok",
-      "digest": "7a5523690e4f21798821e4f95738f083daa3031d83ca17fc038b5c5e5e966ffc",
+      "digest": "10d587977ca62f34e7a818883ee7d2dd61550a27ffe8daa0a3f1af36e52f0c05",
       "target": {
-        "delegate": "f7d6075c23f92d42249fed80e559855f12ddf3517151930ae798e02b65e2be5a",
-        "update": "b5dec99dc60412f38643e566b7d3b9c40521beb126257bb5eee20c68d91d25ee",
-        "update_rotate": "d9e56917cf5234725223b667c9b8250dae23955b5a7684d2f610898935f13f9c"
+        "delegate": "5e8ac77be3636f1ece50ec0e059887f1676840cc8f3b793ab1e5a8300b7ff94d",
+        "update": "cce15c3c84f2febc1329e8c195f6c14885d023b9bc1992c65d0f3fb435b96a93",
+        "update_rotate": "7255cd1bf7858aa332708a778101dbbd34919b75c68b75c8a369ffbc104a1632"
       }
     },
     {
@@ -1563,7 +1563,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -1608,11 +1608,11 @@
       "now_ms": 1700000000000,
       "expect": "model",
       "expect_asset": "ok",
-      "digest": "a99e384b5b47149af3d2dcb758beec0fb5197201ef00bc91f25c39d9d8912838",
+      "digest": "ed653f8b66793b704ae254e0d4966c8cd5ff7539b45f0a753b697369edbacf10",
       "target": {
-        "delegate": "e299c7f0600dfd0659cf2242155a933d09a2186a90903b32923b8fb391173b84",
-        "update": "237e2c8d13b64b841fb9e99314dda6dc5d2f7ad29a089407c14569eeb040b950",
-        "update_rotate": "4d79219c7861d8c1a81783f589260950e4ff62c549a73bf1cd725219ae3783e6"
+        "delegate": "171f1c2baf8fdb81ca7f360a043e5297c31dead52710a31760d104d87e7b8238",
+        "update": "0fe0edf719a8b051e9bc554736e10e24d0509481890dc2e1459f08789d117d06",
+        "update_rotate": "79bf490cd2955b82c6d86ae699dbf642b4f0b5adaedcd857e18069ca6084e20e"
       }
     },
     {
@@ -1665,7 +1665,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -1710,11 +1710,11 @@
       "now_ms": 1700000000000,
       "expect": "ok",
       "expect_asset": "ok",
-      "digest": "2c8a24a4fbd08fefd7ce4a8ab05bf8a712ad081229456f13353dfd415eb88ae4",
+      "digest": "4b113815f1cac6a7fa9eee1cbf08b7117754bbce70cab8d45385791128d2c95c",
       "target": {
-        "delegate": "e299c7f0600dfd0659cf2242155a933d09a2186a90903b32923b8fb391173b84",
-        "update": "237e2c8d13b64b841fb9e99314dda6dc5d2f7ad29a089407c14569eeb040b950",
-        "update_rotate": "4d79219c7861d8c1a81783f589260950e4ff62c549a73bf1cd725219ae3783e6"
+        "delegate": "171f1c2baf8fdb81ca7f360a043e5297c31dead52710a31760d104d87e7b8238",
+        "update": "0fe0edf719a8b051e9bc554736e10e24d0509481890dc2e1459f08789d117d06",
+        "update_rotate": "79bf490cd2955b82c6d86ae699dbf642b4f0b5adaedcd857e18069ca6084e20e"
       }
     },
     {
@@ -1767,7 +1767,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -1812,11 +1812,11 @@
       "now_ms": 1700000000000,
       "expect": "payment protocol",
       "expect_asset": "ok",
-      "digest": "a7c84e274034a6ad535b1ca4eae8e70bf9fcafc3bdc4577a0dbbe70316a2923c",
+      "digest": "7fe8067f057eda6cbafedb9933b4a21a04f115248c206bd3c07a20f5db583b1f",
       "target": {
-        "delegate": "677af54ffb2f370750c0c598f89fafafa90b1c4fe0824fe8f452904e08d5b2db",
-        "update": "1325ef92c1defcf7d7f5dcf8383b812bddb87399eeb74fd67550a12f74e66697",
-        "update_rotate": "62aca2eef71596f91b8e08cc3314616b990a337c6635c3bcafe3a4e35395fcaf"
+        "delegate": "cde3f1e0fc315a2cfdc9e41782b9f2d75f71a9ad2a351a7abc340e4e830b4e28",
+        "update": "93d5f4271d03c2d1bbac291515e2cd7ef539c19d2bc986edcb12c6b192ebf0fe",
+        "update_rotate": "08bab1d7ff9a66a7d0918f9002eedd5c1e349c7bec35477f4440a2e4ea504510"
       }
     },
     {
@@ -1867,7 +1867,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -1912,11 +1912,11 @@
       "now_ms": 1700000000000,
       "expect": "step-up required: amount",
       "expect_asset": "ok",
-      "digest": "043738aff80462b111932a7252bbd00f0a378b61c124dfc162b18aa5bc17f618",
+      "digest": "5439f094ac13ef105f32638cbd33df2b7437193d482c02ee468e157e0f7e4f73",
       "target": {
-        "delegate": "064b82719f289b12c466cc28e0207049c45f7bc98921012dc704baf4b29fb1c6",
-        "update": "ca84dbd257bd63a8e53a55ccdba19ef1842faddf3d213c7e9d5e7b1bd5ac75be",
-        "update_rotate": "bf84e8ee345f572012ac1b2940e76660b9d6cc3b8eb64663ae94571ba425d593"
+        "delegate": "781012b32527ea8a5f3390f03d9fc943e9be4334b6a85f96c8dad15597e135c9",
+        "update": "e8bfc84ad2d91ef824abec485b2e42d45733842f86acb2a18f405315f16ded5f",
+        "update_rotate": "9140e5a7be4a54d9d813a4a76e57de899d499d844f97b96fccdaf487bfa9fa71"
       }
     },
     {
@@ -1967,7 +1967,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -2012,11 +2012,11 @@
       "now_ms": 1700000000000,
       "expect": "ok",
       "expect_asset": "ok",
-      "digest": "043738aff80462b111932a7252bbd00f0a378b61c124dfc162b18aa5bc17f618",
+      "digest": "5439f094ac13ef105f32638cbd33df2b7437193d482c02ee468e157e0f7e4f73",
       "target": {
-        "delegate": "064b82719f289b12c466cc28e0207049c45f7bc98921012dc704baf4b29fb1c6",
-        "update": "ca84dbd257bd63a8e53a55ccdba19ef1842faddf3d213c7e9d5e7b1bd5ac75be",
-        "update_rotate": "bf84e8ee345f572012ac1b2940e76660b9d6cc3b8eb64663ae94571ba425d593"
+        "delegate": "781012b32527ea8a5f3390f03d9fc943e9be4334b6a85f96c8dad15597e135c9",
+        "update": "e8bfc84ad2d91ef824abec485b2e42d45733842f86acb2a18f405315f16ded5f",
+        "update_rotate": "9140e5a7be4a54d9d813a4a76e57de899d499d844f97b96fccdaf487bfa9fa71"
       }
     },
     {
@@ -2067,7 +2067,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -2112,11 +2112,11 @@
       "now_ms": 1700000000000,
       "expect": "step-up required: new counterparty",
       "expect_asset": "ok",
-      "digest": "73e4f33d7a5462b5d4c3e1689964658bc738ae118bb270af3a11e41ced819fa1",
+      "digest": "9576bfe715ee5102d0a9126f6ad54d9a28f9c247072ba851d949cd2f30179d9e",
       "target": {
-        "delegate": "064b82719f289b12c466cc28e0207049c45f7bc98921012dc704baf4b29fb1c6",
-        "update": "ca84dbd257bd63a8e53a55ccdba19ef1842faddf3d213c7e9d5e7b1bd5ac75be",
-        "update_rotate": "bf84e8ee345f572012ac1b2940e76660b9d6cc3b8eb64663ae94571ba425d593"
+        "delegate": "781012b32527ea8a5f3390f03d9fc943e9be4334b6a85f96c8dad15597e135c9",
+        "update": "e8bfc84ad2d91ef824abec485b2e42d45733842f86acb2a18f405315f16ded5f",
+        "update_rotate": "9140e5a7be4a54d9d813a4a76e57de899d499d844f97b96fccdaf487bfa9fa71"
       }
     },
     {
@@ -2167,7 +2167,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -2212,11 +2212,11 @@
       "now_ms": 1700000000000,
       "expect": "ok",
       "expect_asset": "ok",
-      "digest": "73e4f33d7a5462b5d4c3e1689964658bc738ae118bb270af3a11e41ced819fa1",
+      "digest": "9576bfe715ee5102d0a9126f6ad54d9a28f9c247072ba851d949cd2f30179d9e",
       "target": {
-        "delegate": "064b82719f289b12c466cc28e0207049c45f7bc98921012dc704baf4b29fb1c6",
-        "update": "ca84dbd257bd63a8e53a55ccdba19ef1842faddf3d213c7e9d5e7b1bd5ac75be",
-        "update_rotate": "bf84e8ee345f572012ac1b2940e76660b9d6cc3b8eb64663ae94571ba425d593"
+        "delegate": "781012b32527ea8a5f3390f03d9fc943e9be4334b6a85f96c8dad15597e135c9",
+        "update": "e8bfc84ad2d91ef824abec485b2e42d45733842f86acb2a18f405315f16ded5f",
+        "update_rotate": "9140e5a7be4a54d9d813a4a76e57de899d499d844f97b96fccdaf487bfa9fa71"
       }
     },
     {
@@ -2267,7 +2267,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -2312,11 +2312,11 @@
       "now_ms": 1700000000000,
       "expect": "step-up required: untrusted input, amount",
       "expect_asset": "ok",
-      "digest": "250f067b200c3dc5332c606ec371991c0da4d686ba9fbff3903c795b2bc2c8ec",
+      "digest": "d462ff1dd16c3095ed832bb1bae316e4c02d29e691f30711d154989212c00268",
       "target": {
-        "delegate": "d9a434e42a65a4c672e1fa31948f8ef32be8536d460fd30cf0f07736fd0f9f36",
-        "update": "08d1a89efa67a930b1fcf25b05e36dd16de1bf4c7cf7838205b39efaace36cd5",
-        "update_rotate": "cbd40cba1c1fe71d6f23d269401364e9c739a53924167b4b3ce7dd3f58b5fef4"
+        "delegate": "dd3adc12fde171cd7f9ae521b3ea65876ba4164a6190953fcb61151d275eca0a",
+        "update": "4d893532eb00abc3461bc0c6ab594514528d60196dae3c4bba147f54bcdab486",
+        "update_rotate": "156d5d3a6f9cf612a31c8e6b78b311787cf5c3f636a4a88fed1d230398ca3635"
       }
     },
     {
@@ -2367,7 +2367,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -2412,11 +2412,11 @@
       "now_ms": 1700000000000,
       "expect": "step-up required: untrusted input, new counterparty",
       "expect_asset": "ok",
-      "digest": "e4685e5ddf2071f2ccd48a2d2dd78c3b072fc864913f0664dacde793877e54b2",
+      "digest": "a4bcf7008365a6a4b0980e2c6106f094da26f3b6822b7dc59bb9df6ec302ad1a",
       "target": {
-        "delegate": "d9a434e42a65a4c672e1fa31948f8ef32be8536d460fd30cf0f07736fd0f9f36",
-        "update": "08d1a89efa67a930b1fcf25b05e36dd16de1bf4c7cf7838205b39efaace36cd5",
-        "update_rotate": "cbd40cba1c1fe71d6f23d269401364e9c739a53924167b4b3ce7dd3f58b5fef4"
+        "delegate": "dd3adc12fde171cd7f9ae521b3ea65876ba4164a6190953fcb61151d275eca0a",
+        "update": "4d893532eb00abc3461bc0c6ab594514528d60196dae3c4bba147f54bcdab486",
+        "update_rotate": "156d5d3a6f9cf612a31c8e6b78b311787cf5c3f636a4a88fed1d230398ca3635"
       }
     },
     {
@@ -2467,7 +2467,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -2512,11 +2512,11 @@
       "now_ms": 1700000000000,
       "expect": "ok",
       "expect_asset": "ok",
-      "digest": "e4685e5ddf2071f2ccd48a2d2dd78c3b072fc864913f0664dacde793877e54b2",
+      "digest": "a4bcf7008365a6a4b0980e2c6106f094da26f3b6822b7dc59bb9df6ec302ad1a",
       "target": {
-        "delegate": "d9a434e42a65a4c672e1fa31948f8ef32be8536d460fd30cf0f07736fd0f9f36",
-        "update": "08d1a89efa67a930b1fcf25b05e36dd16de1bf4c7cf7838205b39efaace36cd5",
-        "update_rotate": "cbd40cba1c1fe71d6f23d269401364e9c739a53924167b4b3ce7dd3f58b5fef4"
+        "delegate": "dd3adc12fde171cd7f9ae521b3ea65876ba4164a6190953fcb61151d275eca0a",
+        "update": "4d893532eb00abc3461bc0c6ab594514528d60196dae3c4bba147f54bcdab486",
+        "update_rotate": "156d5d3a6f9cf612a31c8e6b78b311787cf5c3f636a4a88fed1d230398ca3635"
       }
     },
     {
@@ -2567,7 +2567,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -2612,11 +2612,11 @@
       "now_ms": 1700000000000,
       "expect": "per-transaction limit",
       "expect_asset": "ok",
-      "digest": "bcb4f760c9aeaba343de388bfe962aa000b3b563df7b0656f1060d4508ece958",
+      "digest": "3cdb35b184427cd053373132252b9a1c247e4a854aff756a8635956166b1ecbe",
       "target": {
-        "delegate": "3391d252787ecb01ead843bf910ed880041e1b5a4e9525729f65a705d888fa5b",
-        "update": "dd3bc52e9ee95366d96c4d9147d997e79d4c0efc5c8a3ecaf513e2cb62a7f2b6",
-        "update_rotate": "5910945b871b71232c4f0dc4d401d12fc677fcc7e0463bab90210b54c0c05138"
+        "delegate": "3742b9184556a3ba8bd7960948b6564cf8913d8680ec3d33d766f2a2af8e0762",
+        "update": "f96dd3af667a34ab803c892fdbc288af233f98ae3c43767f340111e5d45d3c9a",
+        "update_rotate": "b138a349ce2f622503c47979e7e019b40e29d077580587d6eb196cad5394497e"
       }
     },
     {
@@ -2667,7 +2667,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -2716,11 +2716,11 @@
       "now_ms": 1700000000000,
       "expect": "ok",
       "expect_asset": "ok",
-      "digest": "fc77d0e5b1c256d4395f075241af54b7da16973baa491c85176828d2a3685c7b",
+      "digest": "d5e0c04684d8d19b4374775686d4433708ac2bceeb9d616bc9db377e21db969a",
       "target": {
-        "delegate": "f09e64e8cea3c60721532919ee8c69d065ad86fcaa3c0998af6257f6f0e5956f",
-        "update": "f825129919b81499c18d1eb9ca8c4dc0184e2acbc23d3ce8ae7cebf749adb6df",
-        "update_rotate": "e505bf33ab812108dd6efff69ca3488175f96e16fe094ae98d2534eddba95272"
+        "delegate": "e38ebff1f66b11d19c1f0b53fd0a5366be2ce1d33c22a7dcb6b4ed47846e7a67",
+        "update": "2a8462edfdfd379c8129d17d0a7992d5ed57651ee546e26513e6dac1113bc0f1",
+        "update_rotate": "b59a15706f43cee85ba88c3cbe091b2f95ba866291a27100171d246b70f27814"
       }
     },
     {
@@ -2771,7 +2771,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -2816,11 +2816,11 @@
       "now_ms": 1700000000000,
       "expect": "payment",
       "expect_asset": "ok",
-      "digest": "328be81f4e3dc3f88572f8b0ed4125405a3f748c6e43c244503c911fd325f0ea",
+      "digest": "a464389d5bbe647419710c5b2faffdb857685170162fbca9e02e1500ea688416",
       "target": {
-        "delegate": "f09e64e8cea3c60721532919ee8c69d065ad86fcaa3c0998af6257f6f0e5956f",
-        "update": "f825129919b81499c18d1eb9ca8c4dc0184e2acbc23d3ce8ae7cebf749adb6df",
-        "update_rotate": "e505bf33ab812108dd6efff69ca3488175f96e16fe094ae98d2534eddba95272"
+        "delegate": "e38ebff1f66b11d19c1f0b53fd0a5366be2ce1d33c22a7dcb6b4ed47846e7a67",
+        "update": "2a8462edfdfd379c8129d17d0a7992d5ed57651ee546e26513e6dac1113bc0f1",
+        "update_rotate": "b59a15706f43cee85ba88c3cbe091b2f95ba866291a27100171d246b70f27814"
       }
     },
     {
@@ -2871,7 +2871,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -2920,11 +2920,11 @@
       "now_ms": 1700000000000,
       "expect": "payment",
       "expect_asset": "ok",
-      "digest": "58b4d04cbe7d2672d3422bf703d96bf9edc9f18030f6ed9b376ea3014142bee3",
+      "digest": "39966a7f94a691f2d1e43be9ba5b4012e062cb3debca9f6fcdff9bae92cf67b0",
       "target": {
-        "delegate": "f09e64e8cea3c60721532919ee8c69d065ad86fcaa3c0998af6257f6f0e5956f",
-        "update": "f825129919b81499c18d1eb9ca8c4dc0184e2acbc23d3ce8ae7cebf749adb6df",
-        "update_rotate": "e505bf33ab812108dd6efff69ca3488175f96e16fe094ae98d2534eddba95272"
+        "delegate": "e38ebff1f66b11d19c1f0b53fd0a5366be2ce1d33c22a7dcb6b4ed47846e7a67",
+        "update": "2a8462edfdfd379c8129d17d0a7992d5ed57651ee546e26513e6dac1113bc0f1",
+        "update_rotate": "b59a15706f43cee85ba88c3cbe091b2f95ba866291a27100171d246b70f27814"
       }
     },
     {
@@ -2975,7 +2975,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -3024,11 +3024,11 @@
       "now_ms": 1700000000000,
       "expect": "payment",
       "expect_asset": "ok",
-      "digest": "4c943f8de3b437a8ce65e682ddb0b13ae2cd0ac798f38eb98bca5e0f929f2b10",
+      "digest": "9617faf6041fb5457db7f1506b43daefdd7a305f33adfc4d54762823adde8256",
       "target": {
-        "delegate": "f09e64e8cea3c60721532919ee8c69d065ad86fcaa3c0998af6257f6f0e5956f",
-        "update": "f825129919b81499c18d1eb9ca8c4dc0184e2acbc23d3ce8ae7cebf749adb6df",
-        "update_rotate": "e505bf33ab812108dd6efff69ca3488175f96e16fe094ae98d2534eddba95272"
+        "delegate": "e38ebff1f66b11d19c1f0b53fd0a5366be2ce1d33c22a7dcb6b4ed47846e7a67",
+        "update": "2a8462edfdfd379c8129d17d0a7992d5ed57651ee546e26513e6dac1113bc0f1",
+        "update_rotate": "b59a15706f43cee85ba88c3cbe091b2f95ba866291a27100171d246b70f27814"
       }
     },
     {
@@ -3079,7 +3079,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -3130,11 +3130,11 @@
       "now_ms": 1700000000000,
       "expect": "ok",
       "expect_asset": "ok",
-      "digest": "f170a167086572a5db37f8ebf1400e7c4be3ce6f0b6709bd12bb251fc62895fa",
+      "digest": "aeff8f3244e8c09cabdc1751c0718382d09a5155a3d85b4a99aa2c9b9ef8927e",
       "target": {
-        "delegate": "f09e64e8cea3c60721532919ee8c69d065ad86fcaa3c0998af6257f6f0e5956f",
-        "update": "f825129919b81499c18d1eb9ca8c4dc0184e2acbc23d3ce8ae7cebf749adb6df",
-        "update_rotate": "e505bf33ab812108dd6efff69ca3488175f96e16fe094ae98d2534eddba95272"
+        "delegate": "e38ebff1f66b11d19c1f0b53fd0a5366be2ce1d33c22a7dcb6b4ed47846e7a67",
+        "update": "2a8462edfdfd379c8129d17d0a7992d5ed57651ee546e26513e6dac1113bc0f1",
+        "update_rotate": "b59a15706f43cee85ba88c3cbe091b2f95ba866291a27100171d246b70f27814"
       }
     },
     {
@@ -3185,7 +3185,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -3267,11 +3267,11 @@
       "now_ms": 1700000000000,
       "expect": "ok",
       "expect_asset": "ok",
-      "digest": "66e6269e96b61e2261189eb746a3848f032455cd7d59d9a1bb6cdc974957d213",
+      "digest": "a4d9a15f3271b57092d52606f3806a228faca4ab848649138f7ba77335fe0a3c",
       "target": {
-        "delegate": "f09e64e8cea3c60721532919ee8c69d065ad86fcaa3c0998af6257f6f0e5956f",
-        "update": "f825129919b81499c18d1eb9ca8c4dc0184e2acbc23d3ce8ae7cebf749adb6df",
-        "update_rotate": "e505bf33ab812108dd6efff69ca3488175f96e16fe094ae98d2534eddba95272"
+        "delegate": "e38ebff1f66b11d19c1f0b53fd0a5366be2ce1d33c22a7dcb6b4ed47846e7a67",
+        "update": "2a8462edfdfd379c8129d17d0a7992d5ed57651ee546e26513e6dac1113bc0f1",
+        "update_rotate": "b59a15706f43cee85ba88c3cbe091b2f95ba866291a27100171d246b70f27814"
       }
     },
     {
@@ -3322,7 +3322,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -3404,11 +3404,11 @@
       "now_ms": 1700000000000,
       "expect": "escrow",
       "expect_asset": "ok",
-      "digest": "e9edbaf7c9f7ffa323e7c0804d06fa0324c4d09fe0835cfe88902bd3817caaab",
+      "digest": "c6cfa7b28073a089697b68ee439f0c082249899eda8a676c9646d7ec55d8a3f1",
       "target": {
-        "delegate": "f09e64e8cea3c60721532919ee8c69d065ad86fcaa3c0998af6257f6f0e5956f",
-        "update": "f825129919b81499c18d1eb9ca8c4dc0184e2acbc23d3ce8ae7cebf749adb6df",
-        "update_rotate": "e505bf33ab812108dd6efff69ca3488175f96e16fe094ae98d2534eddba95272"
+        "delegate": "e38ebff1f66b11d19c1f0b53fd0a5366be2ce1d33c22a7dcb6b4ed47846e7a67",
+        "update": "2a8462edfdfd379c8129d17d0a7992d5ed57651ee546e26513e6dac1113bc0f1",
+        "update_rotate": "b59a15706f43cee85ba88c3cbe091b2f95ba866291a27100171d246b70f27814"
       }
     },
     {
@@ -3459,7 +3459,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -3504,11 +3504,11 @@
       "now_ms": 1700000000000,
       "expect": "escrow",
       "expect_asset": "ok",
-      "digest": "808e102a1cb42d33cf0f69c8cfd60bd21fa7d9a04a593d56bd307b61710be20b",
+      "digest": "9a12dbc3e9b881685ee84ad9cdcf24f995cff8adaad8ce5be1834a246ef7414a",
       "target": {
-        "delegate": "f09e64e8cea3c60721532919ee8c69d065ad86fcaa3c0998af6257f6f0e5956f",
-        "update": "f825129919b81499c18d1eb9ca8c4dc0184e2acbc23d3ce8ae7cebf749adb6df",
-        "update_rotate": "e505bf33ab812108dd6efff69ca3488175f96e16fe094ae98d2534eddba95272"
+        "delegate": "e38ebff1f66b11d19c1f0b53fd0a5366be2ce1d33c22a7dcb6b4ed47846e7a67",
+        "update": "2a8462edfdfd379c8129d17d0a7992d5ed57651ee546e26513e6dac1113bc0f1",
+        "update_rotate": "b59a15706f43cee85ba88c3cbe091b2f95ba866291a27100171d246b70f27814"
       }
     },
     {
@@ -3559,7 +3559,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -3617,11 +3617,11 @@
       "now_ms": 1700000000000,
       "expect": "ok",
       "expect_asset": "ok",
-      "digest": "0a9256fafcb3537c0dfc545f0fd5bb1f434fdfefceb81ad6ddedc442223f08b9",
+      "digest": "610cf7d911506791b5ea044e49473da5edbf1a2a4b7d54396884c11a55f23d56",
       "target": {
-        "delegate": "f09e64e8cea3c60721532919ee8c69d065ad86fcaa3c0998af6257f6f0e5956f",
-        "update": "f825129919b81499c18d1eb9ca8c4dc0184e2acbc23d3ce8ae7cebf749adb6df",
-        "update_rotate": "e505bf33ab812108dd6efff69ca3488175f96e16fe094ae98d2534eddba95272"
+        "delegate": "e38ebff1f66b11d19c1f0b53fd0a5366be2ce1d33c22a7dcb6b4ed47846e7a67",
+        "update": "2a8462edfdfd379c8129d17d0a7992d5ed57651ee546e26513e6dac1113bc0f1",
+        "update_rotate": "b59a15706f43cee85ba88c3cbe091b2f95ba866291a27100171d246b70f27814"
       }
     },
     {
@@ -3672,7 +3672,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -3730,11 +3730,11 @@
       "now_ms": 1700000000000,
       "expect": "remote grant",
       "expect_asset": "ok",
-      "digest": "c623e73939d8b3e756875f0ef7ac5eedd6ad61c6cf285f1292009c81e5bed640",
+      "digest": "72b0b6f3156ae307516bf6975a02c0bc997e6575da56fc0809d55dd2a892c861",
       "target": {
-        "delegate": "f09e64e8cea3c60721532919ee8c69d065ad86fcaa3c0998af6257f6f0e5956f",
-        "update": "f825129919b81499c18d1eb9ca8c4dc0184e2acbc23d3ce8ae7cebf749adb6df",
-        "update_rotate": "e505bf33ab812108dd6efff69ca3488175f96e16fe094ae98d2534eddba95272"
+        "delegate": "e38ebff1f66b11d19c1f0b53fd0a5366be2ce1d33c22a7dcb6b4ed47846e7a67",
+        "update": "2a8462edfdfd379c8129d17d0a7992d5ed57651ee546e26513e6dac1113bc0f1",
+        "update_rotate": "b59a15706f43cee85ba88c3cbe091b2f95ba866291a27100171d246b70f27814"
       }
     },
     {
@@ -3785,7 +3785,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -3834,11 +3834,11 @@
       "now_ms": 1700000000000,
       "expect": "ok",
       "expect_asset": "ok",
-      "digest": "dab39e1d502a53b3a7de509c4b6b50784ef9ba3919106f80ca86d541eef9cffb",
+      "digest": "e0386eb0c44ebc29003c7a326f245598d13db0f3fe03ac814edd014bc5a42515",
       "target": {
-        "delegate": "f09e64e8cea3c60721532919ee8c69d065ad86fcaa3c0998af6257f6f0e5956f",
-        "update": "f825129919b81499c18d1eb9ca8c4dc0184e2acbc23d3ce8ae7cebf749adb6df",
-        "update_rotate": "e505bf33ab812108dd6efff69ca3488175f96e16fe094ae98d2534eddba95272"
+        "delegate": "e38ebff1f66b11d19c1f0b53fd0a5366be2ce1d33c22a7dcb6b4ed47846e7a67",
+        "update": "2a8462edfdfd379c8129d17d0a7992d5ed57651ee546e26513e6dac1113bc0f1",
+        "update_rotate": "b59a15706f43cee85ba88c3cbe091b2f95ba866291a27100171d246b70f27814"
       }
     },
     {
@@ -3889,7 +3889,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -3934,11 +3934,11 @@
       "now_ms": 1700000000000,
       "expect": "ok",
       "expect_asset": "ok",
-      "digest": "dc80a8a7398027acb1ffb2ef35cc43ff5c3ed2aa2c75f89dca1c38512a57f60e",
+      "digest": "e956151259198392ab26a62ea5b0c7bcccbc90c308ab3b4441b57cdc7c214332",
       "target": {
-        "delegate": "f09e64e8cea3c60721532919ee8c69d065ad86fcaa3c0998af6257f6f0e5956f",
-        "update": "f825129919b81499c18d1eb9ca8c4dc0184e2acbc23d3ce8ae7cebf749adb6df",
-        "update_rotate": "e505bf33ab812108dd6efff69ca3488175f96e16fe094ae98d2534eddba95272"
+        "delegate": "e38ebff1f66b11d19c1f0b53fd0a5366be2ce1d33c22a7dcb6b4ed47846e7a67",
+        "update": "2a8462edfdfd379c8129d17d0a7992d5ed57651ee546e26513e6dac1113bc0f1",
+        "update_rotate": "b59a15706f43cee85ba88c3cbe091b2f95ba866291a27100171d246b70f27814"
       }
     },
     {
@@ -3989,7 +3989,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -4034,11 +4034,11 @@
       "now_ms": 1700000000000,
       "expect": "settlement plan",
       "expect_asset": "ok",
-      "digest": "1b130936913b15d1bb87256d5b6daa8652862fef33d99ddcd250419cb8c81b4b",
+      "digest": "1f90947f6ad1edfb540f04379b616140aea628fa89e695276d83d4901b6e8f60",
       "target": {
-        "delegate": "f09e64e8cea3c60721532919ee8c69d065ad86fcaa3c0998af6257f6f0e5956f",
-        "update": "f825129919b81499c18d1eb9ca8c4dc0184e2acbc23d3ce8ae7cebf749adb6df",
-        "update_rotate": "e505bf33ab812108dd6efff69ca3488175f96e16fe094ae98d2534eddba95272"
+        "delegate": "e38ebff1f66b11d19c1f0b53fd0a5366be2ce1d33c22a7dcb6b4ed47846e7a67",
+        "update": "2a8462edfdfd379c8129d17d0a7992d5ed57651ee546e26513e6dac1113bc0f1",
+        "update_rotate": "b59a15706f43cee85ba88c3cbe091b2f95ba866291a27100171d246b70f27814"
       }
     },
     {
@@ -4089,7 +4089,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -4134,11 +4134,11 @@
       "now_ms": 1700000000000,
       "expect": "ok",
       "expect_asset": "ok",
-      "digest": "e7a8c846d89d107c5abd194352f1ffd2b1e35c2743bc4ad3b7acb3eb2a948dfe",
+      "digest": "d05578d1d7b4a8121a37e77a12c47d4a5169b61a98002e965e5d3bd53c850be3",
       "target": {
-        "delegate": "f09e64e8cea3c60721532919ee8c69d065ad86fcaa3c0998af6257f6f0e5956f",
-        "update": "f825129919b81499c18d1eb9ca8c4dc0184e2acbc23d3ce8ae7cebf749adb6df",
-        "update_rotate": "e505bf33ab812108dd6efff69ca3488175f96e16fe094ae98d2534eddba95272"
+        "delegate": "e38ebff1f66b11d19c1f0b53fd0a5366be2ce1d33c22a7dcb6b4ed47846e7a67",
+        "update": "2a8462edfdfd379c8129d17d0a7992d5ed57651ee546e26513e6dac1113bc0f1",
+        "update_rotate": "b59a15706f43cee85ba88c3cbe091b2f95ba866291a27100171d246b70f27814"
       }
     },
     {
@@ -4189,7 +4189,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -4234,11 +4234,11 @@
       "now_ms": 1700000000000,
       "expect": "ok",
       "expect_asset": "asset",
-      "digest": "8a4e3965f18b32dd5b2f09e1341984936ce916580e6563b23465051f45244425",
+      "digest": "e657109b468cb24a51a20d6927df2c7172ee6e1d002795dcbdcbc07e55c47e7d",
       "target": {
-        "delegate": "f09e64e8cea3c60721532919ee8c69d065ad86fcaa3c0998af6257f6f0e5956f",
-        "update": "f825129919b81499c18d1eb9ca8c4dc0184e2acbc23d3ce8ae7cebf749adb6df",
-        "update_rotate": "e505bf33ab812108dd6efff69ca3488175f96e16fe094ae98d2534eddba95272"
+        "delegate": "e38ebff1f66b11d19c1f0b53fd0a5366be2ce1d33c22a7dcb6b4ed47846e7a67",
+        "update": "2a8462edfdfd379c8129d17d0a7992d5ed57651ee546e26513e6dac1113bc0f1",
+        "update_rotate": "b59a15706f43cee85ba88c3cbe091b2f95ba866291a27100171d246b70f27814"
       }
     },
     {
@@ -4296,7 +4296,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -4341,11 +4341,11 @@
       "now_ms": 1700000000000,
       "expect": "ok",
       "expect_asset": "asset per-transaction limit",
-      "digest": "8a4e3965f18b32dd5b2f09e1341984936ce916580e6563b23465051f45244425",
+      "digest": "e657109b468cb24a51a20d6927df2c7172ee6e1d002795dcbdcbc07e55c47e7d",
       "target": {
-        "delegate": "af218db238a3528fae7b0a6c7867863755adca4bb1a1070ac1f6cc43ff006360",
-        "update": "b022aea1036b38bda5961db13f4a6a55845cd96a6829b0102f3f0d6330d4da43",
-        "update_rotate": "966fa15f0e43545311439c22c1182c657da4d94beac3453fc51f2f17738189a9"
+        "delegate": "ce948cb4a9113f941413ad0990453e22afc1eb361a7b415665935dbcbb2614d0",
+        "update": "11e24ac699a451d20aa1d98e36f3d4fda454f701b36795c36c31b44bf1eabdfd",
+        "update_rotate": "0aea64d02683e69a5ae0070d01f5111321a15aaf2bf1f8fe216678ff0e863d95"
       }
     },
     {
@@ -4396,7 +4396,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -4512,11 +4512,11 @@
       "now_ms": 1700000000000,
       "expect": "ok",
       "expect_asset": "ok",
-      "digest": "4c267bd24d2fc8a3e83522bba01f33a4453e2ea4a4a61bd7fdfa21cf819fc7f0",
+      "digest": "19e08757ea9ba446cef7ce34cb210bf03a98fc197bbdfb390edb90efb0cd07c7",
       "target": {
-        "delegate": "f09e64e8cea3c60721532919ee8c69d065ad86fcaa3c0998af6257f6f0e5956f",
-        "update": "f825129919b81499c18d1eb9ca8c4dc0184e2acbc23d3ce8ae7cebf749adb6df",
-        "update_rotate": "e505bf33ab812108dd6efff69ca3488175f96e16fe094ae98d2534eddba95272"
+        "delegate": "e38ebff1f66b11d19c1f0b53fd0a5366be2ce1d33c22a7dcb6b4ed47846e7a67",
+        "update": "2a8462edfdfd379c8129d17d0a7992d5ed57651ee546e26513e6dac1113bc0f1",
+        "update_rotate": "b59a15706f43cee85ba88c3cbe091b2f95ba866291a27100171d246b70f27814"
       }
     },
     {
@@ -4567,7 +4567,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -4683,11 +4683,11 @@
       "now_ms": 1700000000000,
       "expect": "asset",
       "expect_asset": "asset price",
-      "digest": "773d06c30719c2ebb8b247fac53c0b228a0fcafb1e2599436d95a82b27489141",
+      "digest": "6c8a3b2eb48c397b05652313a4b8ae9e0053387d69574d32ec57a0a5231ee46e",
       "target": {
-        "delegate": "f09e64e8cea3c60721532919ee8c69d065ad86fcaa3c0998af6257f6f0e5956f",
-        "update": "f825129919b81499c18d1eb9ca8c4dc0184e2acbc23d3ce8ae7cebf749adb6df",
-        "update_rotate": "e505bf33ab812108dd6efff69ca3488175f96e16fe094ae98d2534eddba95272"
+        "delegate": "e38ebff1f66b11d19c1f0b53fd0a5366be2ce1d33c22a7dcb6b4ed47846e7a67",
+        "update": "2a8462edfdfd379c8129d17d0a7992d5ed57651ee546e26513e6dac1113bc0f1",
+        "update_rotate": "b59a15706f43cee85ba88c3cbe091b2f95ba866291a27100171d246b70f27814"
       }
     },
     {
@@ -4745,7 +4745,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -4790,11 +4790,11 @@
       "now_ms": 1700000000000,
       "expect": "ok",
       "expect_asset": "ok",
-      "digest": "dc75b15c5f9a4a52f8848675010ea7b3968b84e23c5eb5969bd724f82f46b816",
+      "digest": "81f5d5a6ae57f0fea4adfddce642d68c3e94363c5f8998281706750f19932342",
       "target": {
-        "delegate": "7a6fb6f89c9ed45be3aef907da413caeaaf728a7244633662f47bca9a53f359d",
-        "update": "26754623707127efd83a156455167ffdbedf7cabfa43341a63b0086ab229e8a4",
-        "update_rotate": "69a3d71c75cc19ebac13269ce64ac7c383ff002153fd73e6c10770a0c932f427"
+        "delegate": "78802093eefff99f70d3cdb6fe32ae6085d29ef02355085fd30dc58e77195a88",
+        "update": "aa8fe392a0bfc2a7453acb7392dcd3f5445dc33998c6de8760d83ab7e2e65a6e",
+        "update_rotate": "b8d54fee0689f084f578d6292e8dff091929ad761dc7b57a22e5bdb4f93b7d44"
       }
     },
     {
@@ -4852,7 +4852,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -4897,11 +4897,11 @@
       "now_ms": 1700000000000,
       "expect": "ok",
       "expect_asset": "asset daily limit",
-      "digest": "dc75b15c5f9a4a52f8848675010ea7b3968b84e23c5eb5969bd724f82f46b816",
+      "digest": "81f5d5a6ae57f0fea4adfddce642d68c3e94363c5f8998281706750f19932342",
       "target": {
-        "delegate": "7a6fb6f89c9ed45be3aef907da413caeaaf728a7244633662f47bca9a53f359d",
-        "update": "26754623707127efd83a156455167ffdbedf7cabfa43341a63b0086ab229e8a4",
-        "update_rotate": "69a3d71c75cc19ebac13269ce64ac7c383ff002153fd73e6c10770a0c932f427"
+        "delegate": "78802093eefff99f70d3cdb6fe32ae6085d29ef02355085fd30dc58e77195a88",
+        "update": "aa8fe392a0bfc2a7453acb7392dcd3f5445dc33998c6de8760d83ab7e2e65a6e",
+        "update_rotate": "b8d54fee0689f084f578d6292e8dff091929ad761dc7b57a22e5bdb4f93b7d44"
       }
     },
     {
@@ -4959,7 +4959,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -5004,11 +5004,11 @@
       "now_ms": 1700000000000,
       "expect": "ok",
       "expect_asset": "asset per-transaction limit",
-      "digest": "68008b2f6a18a31e641cc58e54e16ff27b7f30d95f7634b65565a8977fd8e21f",
+      "digest": "852e325821f1a612ded84a1f9753ec475ce700cb644aba77a20987251479a459",
       "target": {
-        "delegate": "7a6fb6f89c9ed45be3aef907da413caeaaf728a7244633662f47bca9a53f359d",
-        "update": "26754623707127efd83a156455167ffdbedf7cabfa43341a63b0086ab229e8a4",
-        "update_rotate": "69a3d71c75cc19ebac13269ce64ac7c383ff002153fd73e6c10770a0c932f427"
+        "delegate": "78802093eefff99f70d3cdb6fe32ae6085d29ef02355085fd30dc58e77195a88",
+        "update": "aa8fe392a0bfc2a7453acb7392dcd3f5445dc33998c6de8760d83ab7e2e65a6e",
+        "update_rotate": "b8d54fee0689f084f578d6292e8dff091929ad761dc7b57a22e5bdb4f93b7d44"
       }
     },
     {
@@ -5066,7 +5066,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -5111,11 +5111,11 @@
       "now_ms": 1700000000000,
       "expect": "ok",
       "expect_asset": "asset price",
-      "digest": "9e9bffd3b7f5ad384b3ddd5cf411a4adae88a37f74f583be7c56ab9705f17069",
+      "digest": "84d9dd3d3badfe6027b91eee7503e16c201170b0270cf1fdfe41f6f3236c1ed0",
       "target": {
-        "delegate": "7a6fb6f89c9ed45be3aef907da413caeaaf728a7244633662f47bca9a53f359d",
-        "update": "26754623707127efd83a156455167ffdbedf7cabfa43341a63b0086ab229e8a4",
-        "update_rotate": "69a3d71c75cc19ebac13269ce64ac7c383ff002153fd73e6c10770a0c932f427"
+        "delegate": "78802093eefff99f70d3cdb6fe32ae6085d29ef02355085fd30dc58e77195a88",
+        "update": "aa8fe392a0bfc2a7453acb7392dcd3f5445dc33998c6de8760d83ab7e2e65a6e",
+        "update_rotate": "b8d54fee0689f084f578d6292e8dff091929ad761dc7b57a22e5bdb4f93b7d44"
       }
     },
     {
@@ -5173,7 +5173,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -5218,11 +5218,11 @@
       "now_ms": 1700000000000,
       "expect": "ok",
       "expect_asset": "asset",
-      "digest": "60c786a6ec0fab681aad4b099e22f4d07aa3e0c10c69aa5613234aed0fa27bee",
+      "digest": "c11c2c1719f83ca49c4be110be4cead93cdba033c23da62c345b137404343efb",
       "target": {
-        "delegate": "7a6fb6f89c9ed45be3aef907da413caeaaf728a7244633662f47bca9a53f359d",
-        "update": "26754623707127efd83a156455167ffdbedf7cabfa43341a63b0086ab229e8a4",
-        "update_rotate": "69a3d71c75cc19ebac13269ce64ac7c383ff002153fd73e6c10770a0c932f427"
+        "delegate": "78802093eefff99f70d3cdb6fe32ae6085d29ef02355085fd30dc58e77195a88",
+        "update": "aa8fe392a0bfc2a7453acb7392dcd3f5445dc33998c6de8760d83ab7e2e65a6e",
+        "update_rotate": "b8d54fee0689f084f578d6292e8dff091929ad761dc7b57a22e5bdb4f93b7d44"
       }
     },
     {
@@ -5273,7 +5273,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -5318,11 +5318,11 @@
       "now_ms": 1700000000000,
       "expect": "ok",
       "expect_asset": "ok",
-      "digest": "033983395574c14f0244b6171499b09daafd5b4ae87dbf512b93cf636b0c83f2",
+      "digest": "7d51f8a2349c5d51d525443532d27187071b89c7af32761b96e61ecba25c94cf",
       "target": {
-        "delegate": "b38b13f3fe6e966beed732d54b8725531b287592c6bc5c324fa8b3024a5dcaf5",
-        "update": "a82196be323904e11ca0481bc22025c3c2c9732559c12d616da82d6d713f3a70",
-        "update_rotate": "daa2dc4cf0c65e5ad8430bb5b9158e1d3eb5f51812ad7d03a04138e98ebe864a"
+        "delegate": "4cd904ff8a3034786bf27620cd11f4b0fec6cf3e679fe2a78584411f32bf3bf9",
+        "update": "28f8b8e0069b4453a8737976cd389ff6f5c304c0f46cc670e2df0e63ecde9ed2",
+        "update_rotate": "dd16b30ae4927e1dd887c2b975c62237ef2f53110411b6664198429e4f71f3ec"
       }
     },
     {
@@ -5383,7 +5383,7 @@
           {
             "machine_did": "did:tenzro:machine:serving-a",
             "operator_did": "did:tenzro:human:operator",
-            "dpop_public_key": "",
+            "node_public_key": "",
             "dpop_jkt": "",
             "key_certification": "",
             "sealing_public_key": ""
@@ -5428,11 +5428,11 @@
       "now_ms": 1700000000000,
       "expect": "settlement plan",
       "expect_asset": "ok",
-      "digest": "06ece641484fd476283f67e8bfd6ef6b8ff9daca1bd6be7a054522ab056fe51d",
+      "digest": "85f60abc8e6cfbd4b730f92bff9367dafaf6188104039f2cf321be3cc715acc5",
       "target": {
-        "delegate": "57953f190f3462712d7424c54e39a64eb80342ff24d451b6ce6fb635cbc08356",
-        "update": "4e94233fb38f6911ee0cfc19f1610b4bba411fc9432fb4f283531420cc4b629e",
-        "update_rotate": "2084192f8045a8666861fd6faf57c3083c849748ab114aa1b9284436df1fdfff"
+        "delegate": "17795f647ba1fb2385a0ab8a1e02eee8067d2be37dd441d6cf610e5681fc48cd",
+        "update": "c9c277b925b735121046ba31265e6b589ae1828584d6359c0b56fff9e4600063",
+        "update_rotate": "dfe394bc26a6625bb05d7e1df392545ac2288c64f1f5c8178e9032ba998f9db0"
       }
     }
   ],
@@ -5442,8 +5442,8 @@
       "key": "73746f726167653a666666666666666666666666666666666666666666666666666666666666666666666666666666663a363136373635366537343566373436353732366437333361363436393634336137343635366537613732366633613631363736353665373433613635373836313664373036633635",
       "served": {
         "height": 1,
-        "state_root": "1c9d14a8f0423a07b648ea4f1a99a601c71ff30f9bf7d70f31d8f6e77042b2cd",
-        "value": "7b227465726d73223a7b22636f6e74726f6c6c65725f646964223a226469643a74656e7a726f3a68756d616e3a636f6e74726f6c6c6572222c226167656e745f6e616d65223a226578616d706c65222c2264656c65676174696f6e5f73636f7065223a7b226d61785f7472616e73616374696f6e5f76616c7565223a2231303030222c226d61785f6461696c795f7370656e64223a2235303030222c22616c6c6f7765645f6f7065726174696f6e73223a5b227472616e73666572222c22706179222c226372656174655f657363726f77222c22726566756e645f657363726f77222c2272656d6f74655f6772616e74222c22676f7665726e616e63652e766f7465222c22676f7665726e616e63652e7665746f5f7369676e616c222c22736574746c656d656e745f706c616e222c22696e666572656e6365225d2c22616c6c6f7765645f7061796d656e745f70726f746f636f6c73223a5b5d2c22616c6c6f7765645f636861696e73223a5b2274656e7a726f222c226569703135353a38343533225d2c22616c6c6f7765645f6d6f64656c73223a5b5d2c22616c6c6f7765645f636f756e74657270617274696573223a5b5d2c226d61785f686f75726c795f7370656e64223a6e756c6c2c226d61785f616374696f6e735f7065725f686f7572223a6e756c6c2c226d61785f616374696f6e735f7065725f646179223a6e756c6c2c22616c6c6f7765645f686f7572735f757463223a6e756c6c2c22737465705f75705f61626f7665223a6e756c6c2c22737465705f75705f6e65775f636f756e7465727061727479223a66616c73652c227461696e7465645f76616c75655f6c696d6974223a6e756c6c2c2272656d6f74655f6772616e745f74746c5f6d73223a6e756c6c2c2272656d6f74655f6c696d697473223a5b5d2c22636f7369676e5f61626f7665223a6e756c6c2c2261737365745f6c696d697473223a5b5d2c22676f7665726e616e6365223a6e756c6c2c22636f756e74657270617274795f6b7963223a6e756c6c2c226d61785f73706c69745f6665655f627073223a6e756c6c2c226d61785f636f6d6d697373696f6e5f627073223a6e756c6c2c22746f6f6c5f70696e73223a5b5d7d2c226361706162696c6974696573223a5b5d2c2273657276696e675f6e6f646573223a5b7b226d616368696e655f646964223a226469643a74656e7a726f3a6d616368696e653a73657276696e672d61222c226f70657261746f725f646964223a226469643a74656e7a726f3a68756d616e3a6f70657261746f72222c2264706f705f7075626c69635f6b6579223a22222c2264706f705f6a6b74223a22222c226b65795f63657274696669636174696f6e223a22222c227365616c696e675f7075626c69635f6b6579223a22227d5d2c226d696e5f64697374696e63745f6f70657261746f7273223a312c22657870697265735f61745f6d73223a6e756c6c2c2274726966656374615f657863657074696f6e223a66616c73652c226175746f5f617070726f7665223a6e756c6c2c2263726564656e7469616c73223a5b5d7d2c22726f6f74223a22706173736b6579222c2276657273696f6e223a332c22617070726f76616c5f646967657374223a2261616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161222c22757064617465645f61745f6d73223a313730303030303030303030302c2272656e657765645f61745f6d73223a6e756c6c7d",
+        "state_root": "89ae97e305be2b03536f5396d291770a69b084e34601350aa47c4da3a8e0b7e9",
+        "value": "7b227465726d73223a7b22636f6e74726f6c6c65725f646964223a226469643a74656e7a726f3a68756d616e3a636f6e74726f6c6c6572222c226167656e745f6e616d65223a226578616d706c65222c2264656c65676174696f6e5f73636f7065223a7b226d61785f7472616e73616374696f6e5f76616c7565223a2231303030222c226d61785f6461696c795f7370656e64223a2235303030222c22616c6c6f7765645f6f7065726174696f6e73223a5b227472616e73666572222c22706179222c226372656174655f657363726f77222c22726566756e645f657363726f77222c2272656d6f74655f6772616e74222c22676f7665726e616e63652e766f7465222c22676f7665726e616e63652e7665746f5f7369676e616c222c22736574746c656d656e745f706c616e222c22696e666572656e6365225d2c22616c6c6f7765645f7061796d656e745f70726f746f636f6c73223a5b5d2c22616c6c6f7765645f636861696e73223a5b2274656e7a726f222c226569703135353a38343533225d2c22616c6c6f7765645f6d6f64656c73223a5b5d2c22616c6c6f7765645f636f756e74657270617274696573223a5b5d2c226d61785f686f75726c795f7370656e64223a6e756c6c2c226d61785f616374696f6e735f7065725f686f7572223a6e756c6c2c226d61785f616374696f6e735f7065725f646179223a6e756c6c2c22616c6c6f7765645f686f7572735f757463223a6e756c6c2c22737465705f75705f61626f7665223a6e756c6c2c22737465705f75705f6e65775f636f756e7465727061727479223a66616c73652c227461696e7465645f76616c75655f6c696d6974223a6e756c6c2c2272656d6f74655f6772616e745f74746c5f6d73223a6e756c6c2c2272656d6f74655f6c696d697473223a5b5d2c22636f7369676e5f61626f7665223a6e756c6c2c2261737365745f6c696d697473223a5b5d2c22676f7665726e616e6365223a6e756c6c2c22636f756e74657270617274795f6b7963223a6e756c6c2c226d61785f73706c69745f6665655f627073223a6e756c6c2c226d61785f636f6d6d697373696f6e5f627073223a6e756c6c2c22746f6f6c5f70696e73223a5b5d7d2c226361706162696c6974696573223a5b5d2c2273657276696e675f6e6f646573223a5b7b226d616368696e655f646964223a226469643a74656e7a726f3a6d616368696e653a73657276696e672d61222c226f70657261746f725f646964223a226469643a74656e7a726f3a68756d616e3a6f70657261746f72222c226e6f64655f7075626c69635f6b6579223a22222c2264706f705f6a6b74223a22222c226b65795f63657274696669636174696f6e223a22222c227365616c696e675f7075626c69635f6b6579223a22227d5d2c226d696e5f64697374696e63745f6f70657261746f7273223a312c22657870697265735f61745f6d73223a6e756c6c2c2274726966656374615f657863657074696f6e223a66616c73652c226175746f5f617070726f7665223a6e756c6c2c2263726564656e7469616c73223a5b5d7d2c22726f6f74223a2268756d616e222c2276657273696f6e223a332c22617070726f76616c5f646967657374223a2261616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161222c22757064617465645f61745f6d73223a313730303030303030303030302c2272656e657765645f61745f6d73223a6e756c6c7d",
         "proof": {
           "siblings": [
             [
@@ -6073,7 +6073,7 @@
       "key": "73746f726167653a666666666666666666666666666666666666666666666666666666666666666666666666666666663a363136373635366537343566373337303635366537343361363436393634336137343635366537613732366633613631363736353665373433613635373836313664373036633635336133313339333633373335",
       "served": {
         "height": 1,
-        "state_root": "1c9d14a8f0423a07b648ea4f1a99a601c71ff30f9bf7d70f31d8f6e77042b2cd",
+        "state_root": "89ae97e305be2b03536f5396d291770a69b084e34601350aa47c4da3a8e0b7e9",
         "value": "223435303022",
         "proof": {
           "siblings": [
@@ -6112,38 +6112,38 @@
               144
             ],
             [
-              66,
-              89,
-              1,
-              207,
-              147,
-              173,
-              9,
-              36,
-              209,
-              10,
-              141,
-              199,
-              226,
-              169,
-              232,
+              104,
+              185,
+              227,
+              21,
               222,
-              36,
-              195,
-              62,
-              166,
-              229,
-              219,
+              106,
+              72,
+              211,
+              235,
+              120,
+              21,
+              56,
               1,
-              253,
-              143,
-              110,
+              186,
+              44,
+              164,
+              99,
+              84,
+              73,
+              94,
+              89,
+              108,
+              21,
+              181,
+              175,
+              108,
+              137,
+              35,
               31,
-              218,
-              160,
-              130,
-              36,
-              183
+              176,
+              246,
+              83
             ],
             [
               78,
@@ -6636,7 +6636,7 @@
       "key": "73746f726167653a666666666666666666666666666666666666666666666666666666666666666666666666666666663a36313637363536653734356636313633373437333361363436393634336137343635366537613732366633613631363736353665373433613635373836313664373036633635336133313339333633373335",
       "served": {
         "height": 1,
-        "state_root": "1c9d14a8f0423a07b648ea4f1a99a601c71ff30f9bf7d70f31d8f6e77042b2cd",
+        "state_root": "89ae97e305be2b03536f5396d291770a69b084e34601350aa47c4da3a8e0b7e9",
         "value": "3132",
         "proof": {
           "siblings": [
@@ -6947,38 +6947,38 @@
               0
             ],
             [
-              81,
-              133,
-              87,
-              123,
-              240,
-              254,
-              247,
-              225,
-              78,
-              197,
-              126,
-              249,
-              138,
-              8,
-              175,
-              233,
-              46,
-              18,
-              75,
-              41,
-              41,
+              136,
+              56,
+              171,
+              10,
+              160,
+              31,
+              11,
+              202,
+              9,
+              230,
+              66,
+              110,
+              45,
               142,
-              218,
-              40,
-              194,
-              122,
-              183,
-              180,
-              170,
-              69,
-              78,
-              233
+              84,
+              213,
+              107,
+              153,
+              57,
+              173,
+              117,
+              91,
+              13,
+              58,
+              214,
+              47,
+              110,
+              70,
+              73,
+              74,
+              28,
+              241
             ]
           ],
           "terminal": {
@@ -7267,43 +7267,43 @@
       "key": "73746f726167653a666666666666666666666666666666666666666666666666666666666666666666666666666666663a3631363736353665373435663631363337343566366536663665363336353361363436393634336137343635366537613732366633613631363736353665373433613635373836313664373036633635",
       "served": {
         "height": 1,
-        "state_root": "1c9d14a8f0423a07b648ea4f1a99a601c71ff30f9bf7d70f31d8f6e77042b2cd",
+        "state_root": "89ae97e305be2b03536f5396d291770a69b084e34601350aa47c4da3a8e0b7e9",
         "value": "37",
         "proof": {
           "siblings": [
             [
-              9,
-              132,
-              199,
-              108,
-              226,
-              8,
-              170,
-              155,
-              114,
-              55,
-              184,
-              108,
-              198,
-              111,
-              234,
-              229,
-              98,
-              72,
-              21,
-              193,
-              90,
-              95,
+              25,
+              143,
+              64,
               59,
-              194,
-              206,
-              27,
-              135,
-              21,
-              94,
-              147,
-              38,
-              52
+              110,
+              141,
+              36,
+              209,
+              139,
+              249,
+              164,
+              61,
+              199,
+              37,
+              14,
+              89,
+              159,
+              155,
+              214,
+              150,
+              130,
+              165,
+              17,
+              115,
+              183,
+              205,
+              195,
+              183,
+              124,
+              47,
+              89,
+              198
             ],
             [
               42,
@@ -7796,43 +7796,43 @@
       "key": "73746f726167653a666666666666666666666666666666666666666666666666666666666666666666666666666666663a3631363736353665373435663730363136393634336136343639363433613734363536653761373236663361363136373635366537343361363537383631366437303663363533613631363236313632363136323631363236313632363136323631363236313632363136323631363236313632363136323631363236313632363136323631363236313632363136323631363236313632",
       "served": {
         "height": 1,
-        "state_root": "1c9d14a8f0423a07b648ea4f1a99a601c71ff30f9bf7d70f31d8f6e77042b2cd",
+        "state_root": "89ae97e305be2b03536f5396d291770a69b084e34601350aa47c4da3a8e0b7e9",
         "value": "74727565",
         "proof": {
           "siblings": [
             [
-              9,
-              132,
-              199,
-              108,
-              226,
-              8,
-              170,
-              155,
-              114,
-              55,
-              184,
-              108,
-              198,
-              111,
-              234,
-              229,
-              98,
-              72,
-              21,
-              193,
-              90,
-              95,
+              25,
+              143,
+              64,
               59,
-              194,
-              206,
-              27,
-              135,
-              21,
-              94,
-              147,
-              38,
-              52
+              110,
+              141,
+              36,
+              209,
+              139,
+              249,
+              164,
+              61,
+              199,
+              37,
+              14,
+              89,
+              159,
+              155,
+              214,
+              150,
+              130,
+              165,
+              17,
+              115,
+              183,
+              205,
+              195,
+              183,
+              124,
+              47,
+              89,
+              198
             ],
             [
               133,
@@ -8291,7 +8291,7 @@
       "key": "73746f726167653a666666666666666666666666666666666666666666666666666666666666666666666666666666663a363136373635366537343566373436353732366437333361363436393634336137343635366537613732366633613631363736353665373433613732363537363666366236353634",
       "served": {
         "height": 1,
-        "state_root": "1c9d14a8f0423a07b648ea4f1a99a601c71ff30f9bf7d70f31d8f6e77042b2cd",
+        "state_root": "89ae97e305be2b03536f5396d291770a69b084e34601350aa47c4da3a8e0b7e9",
         "value": null,
         "proof": {
           "siblings": [
@@ -8330,38 +8330,38 @@
               144
             ],
             [
-              66,
-              89,
-              1,
-              207,
-              147,
-              173,
-              9,
-              36,
-              209,
-              10,
-              141,
-              199,
-              226,
-              169,
-              232,
+              104,
+              185,
+              227,
+              21,
               222,
-              36,
-              195,
-              62,
-              166,
-              229,
-              219,
+              106,
+              72,
+              211,
+              235,
+              120,
+              21,
+              56,
               1,
-              253,
-              143,
-              110,
+              186,
+              44,
+              164,
+              99,
+              84,
+              73,
+              94,
+              89,
+              108,
+              21,
+              181,
+              175,
+              108,
+              137,
+              35,
               31,
-              218,
-              160,
-              130,
-              36,
-              183
+              176,
+              246,
+              83
             ],
             [
               39,
@@ -8475,43 +8475,43 @@
       "key": "73746f726167653a666666666666666666666666666666666666666666666666666666666666666666666666666666663a363136373635366537343566373337303635366537343566363836663735373233613634363936343361373436353665376137323666336136313637363536653734336136353738363136643730366336353361333433373332333233323332",
       "served": {
         "height": 1,
-        "state_root": "1c9d14a8f0423a07b648ea4f1a99a601c71ff30f9bf7d70f31d8f6e77042b2cd",
+        "state_root": "89ae97e305be2b03536f5396d291770a69b084e34601350aa47c4da3a8e0b7e9",
         "value": null,
         "proof": {
           "siblings": [
             [
-              9,
-              132,
-              199,
-              108,
-              226,
-              8,
-              170,
-              155,
-              114,
-              55,
-              184,
-              108,
-              198,
-              111,
-              234,
-              229,
-              98,
-              72,
-              21,
-              193,
-              90,
-              95,
+              25,
+              143,
+              64,
               59,
-              194,
-              206,
-              27,
-              135,
-              21,
-              94,
-              147,
-              38,
-              52
+              110,
+              141,
+              36,
+              209,
+              139,
+              249,
+              164,
+              61,
+              199,
+              37,
+              14,
+              89,
+              159,
+              155,
+              214,
+              150,
+              130,
+              165,
+              17,
+              115,
+              183,
+              205,
+              195,
+              183,
+              124,
+              47,
+              89,
+              198
             ],
             [
               42,

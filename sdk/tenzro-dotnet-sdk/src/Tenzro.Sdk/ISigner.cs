@@ -1,93 +1,51 @@
 using System;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace Tenzro.Sdk
 {
-    /// <summary>
-    /// A key that signs for a Tenzro account in the composite format (<see cref="Composite"/>).
-    /// </summary>
+    /// <summary>A key that signs for a Tenzro account (<see cref="AccountSigning"/>).</summary>
     public interface ISigner
     {
-        /// <summary>The account's P-256 public key, <c>x || y</c> (64 bytes).</summary>
-        byte[] PublicKeyXY { get; }
+        /// <summary>The account's ML-DSA-65 public key (1952 bytes).</summary>
+        byte[] PublicKey { get; }
 
-        /// <summary>The account address the key derives (<see cref="Composite.AccountAddress"/>).</summary>
+        /// <summary>The account address the key derives (<see cref="AccountSigning.AccountAddress"/>).</summary>
         string Address { get; }
 
         /// <summary>Signs <paramref name="message"/> for <paramref name="context"/>.</summary>
-        Task<CompositeSignature> SignAsync(string context, byte[] message, CancellationToken cancellationToken = default);
+        Task<AccountSignature> SignAsync(string context, byte[] message, CancellationToken cancellationToken = default);
     }
 
-    /// <summary>
-    /// A key that makes the ML-DSA-65 leg of an account's composite signature: the account's enrolled
-    /// one, held where its owner keeps it. <see cref="HybridSigner"/> only asks it to sign.
-    /// </summary>
-    public interface IMlDsaSigner
-    {
-        /// <summary>The ML-DSA-65 public key (1952 bytes).</summary>
-        byte[] PublicKey { get; }
-
-        /// <summary>
-        /// Signs <paramref name="message"/>, the composite message representative <c>M'</c>, with
-        /// <paramref name="context"/> as its FIPS 204 context string: the composite label.
-        /// </summary>
-        Task<byte[]> SignAsync(string context, byte[] message, CancellationToken cancellationToken = default);
-    }
-
-    /// <summary>
-    /// An account's whole composite signature: the P-256 leg from one signer and the ML-DSA-65 leg from
-    /// another, both over the same <c>M'</c>.
-    /// </summary>
-    public sealed class HybridSigner : ISigner
-    {
-        /// <summary>The size of an ML-DSA-65 signature.</summary>
-        public const int MlDsaSignatureSize = 3309;
-
-        private readonly ISigner _p256;
-        private readonly IMlDsaSigner _mlDsa;
-
-        /// <summary>A signer whose P-256 leg is <paramref name="p256"/>'s and whose ML-DSA-65 leg is <paramref name="mlDsa"/>'s.</summary>
-        public HybridSigner(ISigner p256, IMlDsaSigner mlDsa)
-        {
-            _p256 = p256;
-            _mlDsa = mlDsa;
-        }
-
-        /// <inheritdoc />
-        public byte[] PublicKeyXY => _p256.PublicKeyXY;
-
-        /// <inheritdoc />
-        public string Address => _p256.Address;
-
-        /// <inheritdoc />
-        public async Task<CompositeSignature> SignAsync(string context, byte[] message, CancellationToken cancellationToken = default)
-        {
-            var classical = (await _p256.SignAsync(context, message, cancellationToken).ConfigureAwait(false)).Classical;
-            var m = Composite.MessageRepresentative(context, message);
-            var leg = await _mlDsa.SignAsync(Composite.LabelContext, m, cancellationToken).ConfigureAwait(false);
-            if (leg.Length != MlDsaSignatureSize)
-            {
-                throw new ArgumentException($"an ML-DSA-65 signature is {MlDsaSignatureSize} bytes");
-            }
-            return new CompositeSignature(classical, leg);
-        }
-    }
-
-    /// <summary>A composite signature: the P-256 leg and, when the signer holds one, the ML-DSA-65 leg.</summary>
-    public sealed class CompositeSignature
+    /// <summary>An account signature: the ML-DSA-65 signature and, on a root object, the SLH-DSA-SHAKE-192s one.</summary>
+    public sealed class AccountSignature
     {
         /// <summary>Creates a signature from its legs.</summary>
-        public CompositeSignature(byte[] classical, byte[]? mlDsa)
+        public AccountSignature(byte[] mlDsa, byte[]? slhDsa = null)
         {
-            Classical = classical;
-            MlDsa = mlDsa;
+            MlDsa = mlDsa ?? throw new ArgumentNullException(nameof(mlDsa));
+            SlhDsa = slhDsa;
         }
 
-        /// <summary>ECDSA P-256 over <c>SHA-256(M')</c>, <c>r || s</c> (64 bytes).</summary>
-        public byte[] Classical { get; }
+        /// <summary>The ML-DSA-65 signature over <c>M'</c> (3309 bytes).</summary>
+        public byte[] MlDsa { get; }
 
-        /// <summary>The ML-DSA-65 leg over <c>M'</c>, or null when the signer holds no ML-DSA-65 key.</summary>
-        public byte[]? MlDsa { get; }
+        /// <summary>The SLH-DSA-SHAKE-192s signature (16224 bytes), when the object needs one.</summary>
+        public byte[]? SlhDsa { get; }
+
+        /// <summary>The wire form: <c>{"ml_dsa":"hex"[,"slh_dsa":"hex"]}</c>.</summary>
+        public string ToJson()
+        {
+            static string Hex(byte[] b)
+            {
+                var sb = new StringBuilder(b.Length * 2);
+                foreach (var x in b) sb.Append(x.ToString("x2"));
+                return sb.ToString();
+            }
+            var json = "{\"ml_dsa\":\"" + Hex(MlDsa) + "\"";
+            if (SlhDsa is not null) json += ",\"slh_dsa\":\"" + Hex(SlhDsa) + "\"";
+            return json + "}";
+        }
     }
 }

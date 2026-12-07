@@ -17,6 +17,10 @@ java {
 
 kotlin { compilerOptions { jvmTarget.set(JvmTarget.JVM_17) } }
 
-dependencies { testImplementation(kotlin("test")) }
+dependencies {
+    // ML-DSA-65: the maintained Bouncy Castle implementation, pinned.
+    api("org.bouncycastle:bcprov-jdk18on:1.87")
+    testImplementation(kotlin("test"))
+}
 
 tasks.test { useJUnitPlatform() }

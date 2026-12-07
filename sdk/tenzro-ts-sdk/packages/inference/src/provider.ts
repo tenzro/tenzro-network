@@ -590,8 +590,7 @@ export class ProviderClient {
 	/**
 	 * Join the network as a micro node. The wallet is bound to the caller's
 	 * identity key: the node never mints one.
-	 * @param identity - The P-256 public key (x || y, hex) with the passkey
-	 *   credential id of a human, or the machine id of a secure-element key
+	 * @param identity - The ML-DSA-65 public key (hex) of the identity, or the machine id of a secure-element key
 	 * @param displayName - Optional display name for the node
 	 * @param participantType - Optional participant type
 	 * @returns Micro node registration response

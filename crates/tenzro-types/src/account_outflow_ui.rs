@@ -116,13 +116,13 @@ pub enum OutflowRequest {
         cap: u128,
         /// Hold, ms.
         hold_ms: u64,
-        /// The guardian: a person's identity (DID) whose passkey approves a
+        /// The guardian: a person's identity (DID) whose key approves a
         /// cancel or an early payment. None for no guardian.
         guardian: Option<String>,
     },
     /// Remove the policy after the hold.
     Remove,
-    /// Cancel a queued loosening. `approval` is the guardian's passkey
+    /// Cancel a queued loosening. `approval` is the guardian's ML-DSA-65
     /// approval when the guardian cancels (the account itself needs none).
     CancelPending {
         /// The guardian's approval, as the chain's `AgentTermsApproval` JSON.
@@ -286,7 +286,7 @@ impl OutflowRequest {
     }
 }
 
-/// The bytes a guardian's passkey signs for one action, bound to the account,
+/// The bytes a guardian's key signs for one action, bound to the account,
 /// the action (`cancel_pending`, `cancel_release`, `claim_release`), the
 /// release number (0 for `cancel_pending`) and the account's approval
 /// counter (`approval_step` in the node's answer). Identical to the chain's

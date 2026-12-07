@@ -1091,7 +1091,7 @@ pub(crate) async fn submit_approval(
     node: &Arc<TenzroNode>,
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
-    let approval: Approval = crate::passkey_rpc::parse_params(params)?;
+    let approval: Approval = crate::custody_rpc::parse_params(params)?;
     let id = approval.condition_id.as_str();
     let open = observe(node).await;
     let condition = open
@@ -1172,7 +1172,7 @@ pub(crate) async fn acknowledge_condition(
     node: &Arc<TenzroNode>,
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
-    let request: Acknowledgement = crate::passkey_rpc::parse_params(params)?;
+    let request: Acknowledgement = crate::custody_rpc::parse_params(params)?;
     let reason = request.reason.trim();
     if reason.is_empty() || reason.chars().count() > MAX_REASON_CHARS {
         return Err(refusal(

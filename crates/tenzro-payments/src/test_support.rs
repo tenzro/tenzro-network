@@ -30,13 +30,12 @@ use crate::types::{
 /// Asking for the binder explicitly is what a test that needs a signable wallet
 /// should do anyway; it does not depend on how a dependency happens to be
 /// compiled.
-/// Enrolled keys for test signers: a `TestHybridSigner::hybrid` account has
-/// enrolled its ML-DSA-65 key, any other account none.
+/// Enrolled keys for test signers: no account has enrolled an SLH-DSA key.
 pub struct SeedKeys;
 
 impl EnrolledKeys for SeedKeys {
-    fn enrolled_pq_key(&self, p256_xy: &[u8]) -> Result<Option<Vec<u8>>> {
-        Ok(tenzro_crypto::composite::testing::TestHybridSigner::hybrid_pq_key(p256_xy))
+    fn enrolled_slh_dsa_key(&self, _account_key: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(None)
     }
 }
 
@@ -119,7 +118,7 @@ impl PaymentProtocol for TestProtocol {
         &self,
         challenge: &PaymentChallenge,
         payer_did: &str,
-        signer: &dyn tenzro_crypto::composite::HybridSigner,
+        signer: &dyn tenzro_crypto::account_signature::AccountSigner,
     ) -> Result<PaymentCredential> {
         sign_credential(
             challenge,
@@ -172,9 +171,9 @@ impl SettlementRail for RecordingRail {
     }
 }
 
-pub fn signer() -> tenzro_crypto::composite::testing::TestHybridSigner {
+pub fn signer() -> tenzro_crypto::account_signature::testing::TestAccountSigner {
     static SEED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
-    tenzro_crypto::composite::testing::TestHybridSigner::hybrid(
+    tenzro_crypto::account_signature::testing::TestAccountSigner::new(
         SEED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     )
 }

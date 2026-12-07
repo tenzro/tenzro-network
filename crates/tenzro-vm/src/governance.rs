@@ -401,6 +401,8 @@ pub const RELEASE_FLOOR_PARAM: &str = "governance.release_floor";
 pub const RELEASE_0_2_1: u64 = 2_001;
 /// Release 0.2.2, encoded as [`RELEASE_FLOOR_PARAM`] counts.
 pub const RELEASE_0_2_2: u64 = 2_002;
+/// Release 0.2.3, encoded as [`RELEASE_FLOOR_PARAM`] counts.
+pub const RELEASE_0_2_3: u64 = 2_003;
 /// Governed key: quorum, bps of bonded stake.
 pub const QUORUM_PARAM: &str = "governance.quorum_bps";
 /// Governed key: standard threshold, bps of participating stake.
@@ -3135,19 +3137,6 @@ macro_rules! status_lever {
     };
 }
 
-/// Governed key: the moment from which stored records must carry hybrid
-/// session signatures, ms since the Unix epoch (see
-/// `tenzro_crypto::session::SessionSignature::verify_record`).
-pub const HYBRID_RECORDS_FROM_PARAM: &str = "session.hybrid_records_from_ms";
-
-/// Governed key: the moment from which a machine identity key must carry a
-/// native ML-DSA-65 leg: a node without one then refuses to start, and a batch
-/// root signed at or after it needs both legs to verify. Before it a node
-/// signs with the classical leg its hardware holds (and the ML-DSA leg when the
-/// hardware provides one, never a software key), and a root with only the
-/// classical leg verifies. The highest value means never.
-pub const PQ_LEG_REQUIRED_FROM_PARAM: &str = "records.pq_leg_required_from_ms";
-
 /// Governed key: how long before the block that carries it a signed record (a
 /// training receipt, inference evidence) and the batch root that signs it may
 /// be dated. The signer's clock supplies those dates, so a verifier bounds
@@ -3395,6 +3384,11 @@ pub const GOVERNED_PARAMS: &[GovernedParam] = &[
         crate::native::gateway_sets::NRAS_JWKS_GATE,
         crate::feature_gate::NEVER,
         "First epoch from which governance may replace the JSON Web Key Set NVIDIA attestation tokens are verified under (`NrasJwksSet`), and from which a validator reads that set from chain state instead of a file of its own. Until then a proposal that names the set is refused.",
+    ),
+    crate::feature_gate::registry_entry(
+        crate::native::gateway_sets::TEE_MINIMUMS_GATE,
+        crate::feature_gate::NEVER,
+        "First epoch whose blocks hold a TEE report to the minimum platform levels of the release's table (`tenzro_tee::verify::minimums::MINIMUMS`): an Intel TDX quote judged under TCB info older than the table's TCB evaluation data number, or an AMD SEV-SNP report whose SNP firmware or microcode level is below the one AMD's bulletins set for its CPU, no longer verifies in the TEE_VERIFY precompile, a training proof or a key release. Until then a block applies no minimum level. Dormant until a vote sets it.",
     ),
     crate::feature_gate::registry_entry(
         crate::native::gateway_sets::BOOT_NODES_GATE,
@@ -6299,8 +6293,8 @@ pub const GOVERNED_PARAMS: &[GovernedParam] = &[
         genesis: crate::native::staking::DEFAULT_SIGNATURE_SCHEMES,
         tighten: Tighten::Neither,
         description: "Signature schemes a validator may register its consensus key \
-                      under, one bit per scheme id: 1 is ML-DSA-65 with P-256, 2 is \
-                      ML-DSA-87 with P-256. Keys already registered are unaffected.",
+                      under, one bit per scheme id: 1 is ML-DSA-65, 2 is ML-DSA-87. \
+                      Keys already registered are unaffected.",
     },
     GovernedParam {
         key: crate::native::validator_machine::MACHINE_IDENTITY_STATUS,
@@ -6325,30 +6319,6 @@ pub const GOVERNED_PARAMS: &[GovernedParam] = &[
                       reads them.",
     },
     GovernedParam {
-        key: HYBRID_RECORDS_FROM_PARAM,
-        min: 0,
-        max: u64::MAX,
-        genesis: u64::MAX,
-        tighten: Tighten::Neither,
-        description: "Milliseconds since the Unix epoch from which stored records \
-                      (receipts, billing, SLA answers, availability attestations) must \
-                      carry hybrid Ed25519 / ML-DSA-65 session signatures. The highest \
-                      value means never.",
-    },
-    GovernedParam {
-        key: PQ_LEG_REQUIRED_FROM_PARAM,
-        min: 0,
-        max: u64::MAX,
-        genesis: u64::MAX,
-        tighten: Tighten::Neither,
-        description: "Milliseconds since the Unix epoch from which a machine identity \
-                      key must carry a native ML-DSA-65 leg: a node without one then \
-                      refuses to start and a batch root signed from then on needs both \
-                      legs. Before it, classical-only roots are accepted. The highest \
-                      value means never; a network whose validators hold ML-DSA-capable \
-                      hardware sets it to zero in its genesis.",
-    },
-    GovernedParam {
         key: MAX_RECORD_AGE_PARAM,
         min: 60_000,
         max: 30 * 24 * 3_600_000,
@@ -6357,21 +6327,7 @@ pub const GOVERNED_PARAMS: &[GovernedParam] = &[
         description: "Milliseconds before a block within which the date of a signed \
                       record and the date of the batch root that signs it must fall. \
                       The signing node supplies those dates, so consensus bounds them \
-                      against block time; together with the ML-DSA requirement being \
-                      judged at block time, a classical-only signer cannot backdate a \
-                      record to before the moment the requirement starts.",
-    },
-    GovernedParam {
-        key: crate::account_keys::PQ_LEG_ON_ENROLMENT_STATUS,
-        min: LeverStatus::Enabled as u64,
-        max: LeverStatus::Retired as u64,
-        genesis: LeverStatus::Paused as u64,
-        tighten: Tighten::Neither,
-        description: "Whether an account that enrolls an ML-DSA-65 key requires from \
-                      then on the ML-DSA-65 leg of every key acting for it (its own \
-                      key, linked passkeys, recovery signers), as if it sent the \
-                      require-leg operation: 0 enabled, 1 paused, 2 retired. Paused \
-                      until the network runs a build that reads it.",
+                      against block time.",
     },
     GovernedParam {
         key: crate::native::staking::UNBONDING_PARAM,
@@ -7974,6 +7930,10 @@ pub const KEYS_SINCE: &[(&str, u64)] = &[
     (HEARTBEAT_SESSION_ISSUE_SKEW_KEY, RELEASE_0_2_2),
     (HEARTBEAT_MAX_SKEW_KEY, RELEASE_0_2_2),
     (crate::native::gateway_sets::NRAS_JWKS_GATE, RELEASE_0_2_2),
+    (
+        crate::native::gateway_sets::TEE_MINIMUMS_GATE,
+        RELEASE_0_2_3,
+    ),
     (crate::native::gateway_sets::BOOT_NODES_GATE, RELEASE_0_2_2),
     (
         crate::native::gateway_sets::UPDATE_NOTICE_KEYS_GATE,
@@ -8616,6 +8576,28 @@ impl Proposal {
             return ProposalStatus::Rejected;
         }
         status
+    }
+
+    /// Why a tally did not carry this proposal, for an error a person can
+    /// act on: the approval share of all eligible stake that a treasury
+    /// payout or a loosened safety bound needs is named when the track's own
+    /// quorum and threshold were met and that share alone was short.
+    pub fn rejection_reason(&self, tally: &Tally, loosens_guard: bool) -> String {
+        let on_track = tally.outcome_on(self.track, &self.rules) == ProposalStatus::Passed;
+        let what = if self.outcome(tally) != ProposalStatus::Passed && on_track {
+            Some("it pays out of the treasury")
+        } else if on_track && loosens_guard {
+            Some("it loosens an economic safety bound")
+        } else {
+            None
+        };
+        match what {
+            Some(what) => format!(
+                "{what}, which needs yes votes of {} bps of all eligible stake ({} yes of {})",
+                self.rules.large_spend_approval_bps, tally.yes, tally.total_eligible
+            ),
+            None => tally.failure_reason(self.track, &self.rules),
+        }
     }
 
     /// When a queued proposal may execute: its track's timelock (doubled once
@@ -9468,6 +9450,9 @@ mod large_spend_tests {
                 ProposalStatus::Passed
             );
             assert_eq!(small.outcome(&tally), ProposalStatus::Rejected);
+            let why = small.rejection_reason(&tally, false);
+            assert!(why.contains("of all eligible stake"), "{why}");
+            assert!(!why.contains("threshold not met"), "{why}");
         }
         // A parameter change moves nothing and keeps the track's bars alone.
         let mut change = grant(1);

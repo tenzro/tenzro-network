@@ -83,13 +83,12 @@ pub struct UsageRecord {
     /// At most [`MAX_COMMITMENTS`], labels 1..=24 of `[a-z0-9_]`.
     #[serde(default)]
     pub commitments: std::collections::BTreeMap<String, String>,
-    /// The meter's hardware P-256 public key (`x || y`, hex). The meter id
-    /// is its account slot (`tenzro_crypto::account_slot`).
+    /// The meter's ML-DSA-65 public key (1952 bytes, hex). The meter id is
+    /// its account slot (`tenzro_crypto::account_slot`).
     pub meter_key: String,
-    /// The meter's signature over [`UsageRecord::preimage`] under the
-    /// usage-record context; an ML-DSA-65 leg is checked against the key
-    /// enrolled in state for the meter id.
-    pub signature: crate::account_signature::CompositeSignature,
+    /// The meter key's ML-DSA-65 signature over [`UsageRecord::preimage`]
+    /// under the usage-record context.
+    pub signature: crate::account_signature::AccountSignature,
 }
 
 impl UsageRecord {
@@ -128,11 +127,11 @@ impl UsageRecord {
         m
     }
 
-    /// The meter's P-256 key as raw bytes, if it is 64 bytes of hex.
+    /// The meter's ML-DSA-65 key as raw bytes, if it is 1952 bytes of hex.
     pub fn meter_public_key(&self) -> Option<Vec<u8>> {
         hex::decode(self.meter_key.trim_start_matches("0x"))
             .ok()
-            .filter(|k| k.len() == crate::payment_authorization::P256_PUBLIC_KEY_LEN)
+            .filter(|k| k.len() == crate::account_signature::ML_DSA_65_PUBLIC_KEY_LEN)
     }
 }
 
@@ -209,11 +208,7 @@ mod tests {
             measured_at_ms: 1,
             commitments: Default::default(),
             meter_key: "00".repeat(64),
-            signature: crate::account_signature::CompositeSignature::classical(
-                crate::account_signature::ClassicalProof::Raw {
-                    signature: Vec::new(),
-                },
-            ),
+            signature: crate::account_signature::AccountSignature::new(Vec::new()),
         }
     }
 

@@ -59,7 +59,7 @@ export CHAINLINK_MCP_URL=https://chainlink-mcp.tenzro.com/mcp
 
 ### Tenzro Blockchain
 
-**Authentication (OAuth 2.1 + DPoP):** `onboard_human`, `onboard_delegated_agent`, `onboard_autonomous_agent` (each provisions a TDIP identity, hardware-rooted wallet, and access + refresh tokens), `refresh_token` (exchange refresh → fresh access token), `revoke_jwt`, `revoke_did`. Tokens follow RFC 6749 + RFC 9449 — pass `dpop_jkt` (RFC 7638 thumbprint of the holder's Ed25519 key) to bind the token to a holder key.
+**Authentication (OAuth 2.1 + DPoP):** `onboard_human`, `onboard_delegated_agent`, `onboard_autonomous_agent` (each provisions a TDIP identity, hardware-rooted wallet, and access + refresh tokens), `refresh_token` (exchange refresh → fresh access token), `revoke_jwt`, `revoke_did`. Tokens follow RFC 6749 + RFC 9449 — pass `dpop_jkt` (RFC 7638 thumbprint of the holder's DPoP key) to bind the token to a holder key.
 
 **Identity (TDIP):** `register_identity`, `resolve_did`, `list_identities`
 
@@ -93,7 +93,7 @@ Every `load_*_model` takes a catalog `model_id` and an optional `visibility`; `l
 
 **AgentBond & Insurance:** `get_agent_bond`, `list_agent_bonds_by_controller`, `get_insurance_claim`, `list_insurance_claims`, `get_insurance_pool_balance`
 
-**Network & Node:** `get_status`, `node_info`, `block_height`, `get_block`, `peer_count`, `syncing`, `node_did_document` — `node_did_document` resolves the node's DID Document, which carries every way of reaching it: its identifiers (TDIP DID, Ed25519 public key, iroh `EndpointId`, relays) plus its JSON-RPC / MCP / A2A / web service URLs, so a caller holding any one of them can get the rest. It is also served at `/.well-known/did.json` for generic DID resolvers.
+**Network & Node:** `get_status`, `node_info`, `block_height`, `get_block`, `peer_count`, `syncing`, `node_did_document` — `node_did_document` resolves the node's DID Document, which carries every way of reaching it: its identifiers (TDIP DID, ML-DSA-65 key, the Ed25519 node transport key, iroh `EndpointId`, relays) plus its JSON-RPC / MCP / A2A / web service URLs, so a caller holding any one of them can get the rest. It is also served at `/.well-known/did.json` for generic DID resolvers.
 
 **Universal RPC Gateway:** `list_rpc_methods`, `call_rpc`, `supports` — the escape hatch for anything without a named wrapper above. `list_rpc_methods` enumerates every method the node serves, each entry carrying how it is gated (`admin`, `owner`, `open` or `reserved`) and its method class, so you can tell what a call needs without provoking the error first; narrow with `namespace` or `contains`, since unfiltered it is ~900 rows. `call_rpc` invokes one by name. `supports` asks the node whether it serves a method rather than checking a list in this file, so it stays correct against a node newer than this skill. Authorization is unchanged — a gateway call passes the same gates as a direct request and reaches exactly what your credentials already allow.
 

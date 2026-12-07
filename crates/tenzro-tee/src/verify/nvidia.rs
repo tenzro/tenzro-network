@@ -228,7 +228,7 @@ pub fn verify_gpu_leg(
 }
 
 /// Verify a composite CPU + GPU report.
-pub fn verify_composite(
+pub fn verify_account_signature(
     report: &AttestationReport,
     policy: &VerifyPolicy,
 ) -> Result<VerifiedAttestation> {
@@ -274,6 +274,7 @@ pub fn verify_composite(
         user_data: cpu_verified.user_data.clone(),
         tcb_status: cpu_verified.tcb_status.clone(),
         platform_id: cpu_verified.platform_id.clone(),
+        custody: cpu_verified.custody,
         measurements: cpu_verified.measurements,
         details,
     })
@@ -458,7 +459,7 @@ mod tests {
         );
         let mut policy = VerifyPolicy::now(vec![0xAB; 64]);
         policy.nvidia_jwks = Some(jwks());
-        assert!(verify_composite(&report, &policy).is_err(), "no CPU leg");
+        assert!(verify_account_signature(&report, &policy).is_err(), "no CPU leg");
         let cpu = AttestationReport {
             vendor: TeeVendor::AmdSevSnp,
             attestation_data: vec![0; 1184],
@@ -468,7 +469,7 @@ mod tests {
             .metadata
             .insert(CPU_ANCHOR_KEY.into(), serde_json::to_string(&cpu).unwrap());
         assert!(
-            verify_composite(&report, &policy).is_err(),
+            verify_account_signature(&report, &policy).is_err(),
             "unsigned CPU leg"
         );
     }
@@ -504,8 +505,9 @@ mod tests {
         };
         let policy = VerifyPolicy {
             nvidia_jwks: None,
+            minimums: crate::verify::minimums::NOT_IN_FORCE,
             ..VerifyPolicy::now(vec![0; 64])
         };
-        assert!(verify_composite(&report, &policy).is_err());
+        assert!(verify_account_signature(&report, &policy).is_err());
     }
 }

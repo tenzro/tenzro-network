@@ -1,11 +1,12 @@
 //! Machine identities bound to transport endpoint keys.
 //!
 //! A node is addressed by its machine identity, `did:tenzro:machine:{id}`,
-//! which derives from a P-256 key held in the machine's TPM 2.0 or Secure
-//! Enclave. The key a transport authenticates the node by (for iroh, the
-//! Ed25519 `EndpointId`) is made fresh at every boot and held only in
-//! memory, so it is never the root of trust: the hardware key signs an
-//! [`EndpointRecord`] naming the transport, the endpoint key, the relays the
+//! which derives from the machine's ML-DSA-65 key: a key derived from, and
+//! usable only with, the machine's TPM 2.0 or Secure Enclave
+//! ([`MachineKey`]). The key a transport authenticates the node by (for
+//! iroh, the Ed25519 `EndpointId`, the transport library's own key format)
+//! is made fresh at every boot and held only in memory, so it is never the
+//! root of trust: the machine key signs an [`EndpointRecord`] naming the transport, the endpoint key, the relays the
 //! endpoint is reachable through, and the record's lifetime. A peer is
 //! accepted by identity only through [`EndpointRecord::verify`]: a record not
 //! signed by the claimed identity, outside its lifetime, or naming another
@@ -28,14 +29,26 @@ use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
-use tenzro_device_key::HardwareSigner;
 use tenzro_types::did_derivation::machine_did;
 use url::Url;
 
 use crate::error::{IrohError, IrohResult};
 
 /// Domain separator of an endpoint record signature.
-pub const ENDPOINT_RECORD_DOMAIN: &[u8] = b"tenzro/transport/endpoint-record";
+pub const ENDPOINT_RECORD_DOMAIN: &[u8] = b"tenzro/transport/endpoint-record/v2";
+
+/// FIPS 204 context of an endpoint record signature.
+pub const ENDPOINT_RECORD_CONTEXT: &[u8] = b"tenzro/transport/endpoint-record";
+
+/// The machine's ML-DSA-65 key: the key its identity derives from, which
+/// signs its endpoint records and what they state.
+pub trait MachineKey: Send + Sync {
+    /// The 1952-byte verifying key.
+    fn public_key(&self) -> IrohResult<Vec<u8>>;
+    /// An ML-DSA-65 signature over `message` under the FIPS 204 context
+    /// `context`.
+    fn sign(&self, context: &'static [u8], message: &[u8]) -> IrohResult<Vec<u8>>;
+}
 
 /// Lifetime of a record this node signs.
 pub const RECORD_LIFETIME_MS: u64 = 6 * 3_600 * 1_000;
@@ -162,8 +175,8 @@ pub struct RelayRef {
 /// A machine's signed statement of its transport endpoint for one boot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointRecord {
-    /// The machine's hardware P-256 key, uncompressed SEC1. The machine's
-    /// identity is [`machine_did`] of this key.
+    /// The machine's ML-DSA-65 key (1952 bytes). The machine's identity is
+    /// [`machine_did`] of this key.
     #[serde(with = "hex_bytes")]
     pub machine_key: Vec<u8>,
     /// The endpoint key peers authenticate the machine's transport by.
@@ -188,18 +201,17 @@ pub struct EndpointRecord {
     pub issued_ms: u64,
     /// When it stops naming the endpoint, in Unix milliseconds.
     pub not_after_ms: u64,
-    /// ECDSA P-256 over SHA-256 of the record message, raw `r || s`.
+    /// The machine key's ML-DSA-65 signature over the record message under
+    /// [`ENDPOINT_RECORD_CONTEXT`].
     #[serde(with = "hex_bytes")]
     pub signature: Vec<u8>,
-    /// The ML-DSA leg of the endpoint's authentication, when the machine
-    /// holds a hardware ML-DSA key (see [`crate::pq_endpoint`]). It is not
-    /// part of the P-256 signed message, so a node that does not read it
-    /// still verifies the record.
+    /// The binding of the ML-DSA key the machine proves its connections
+    /// with (see [`crate::pq_endpoint`]). It is not part of the record
+    /// message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq: Option<crate::pq_endpoint::PqBinding>,
-    /// The software the machine runs, signed by its hardware key (see
-    /// [`crate::update_advert`]). Not part of the P-256 signed message, so a
-    /// node that does not read it still verifies the record.
+    /// The software the machine runs, signed by its machine key (see
+    /// [`crate::update_advert`]). Not part of the record message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<crate::update_advert::SignedUpdateAdvert>,
 }
@@ -288,12 +300,12 @@ pub fn check_relay_url(url: &Url) -> Result<(), RecordError> {
 }
 
 impl EndpointRecord {
-    /// Signs, with the machine's hardware key, record number `sequence` of
+    /// Signs, with the machine's ML-DSA-65 key, record number `sequence` of
     /// `endpoint` reachable through `relays`, shared within `scope`, stating
     /// the `accepted_licences` of the machine's operator, valid from `now_ms`
     /// for [`RECORD_LIFETIME_MS`].
     pub fn sign(
-        signer: &dyn HardwareSigner,
+        signer: &dyn MachineKey,
         endpoint: EndpointKey,
         relays: Vec<RelayRef>,
         forwarders: Vec<EndpointKey>,
@@ -304,9 +316,8 @@ impl EndpointRecord {
         now_ms: u64,
     ) -> IrohResult<Self> {
         let machine_key = signer
-            .public_key_sec1()
-            .map_err(|e| IrohError::Backend(format!("machine key: {e}")))?
-            .to_vec();
+            .public_key()
+            .map_err(|e| IrohError::Backend(format!("machine key: {e}")))?;
         let mut r = Self {
             machine_key,
             endpoint,
@@ -329,9 +340,8 @@ impl EndpointRecord {
         r.check_shape()
             .map_err(|e| IrohError::Backend(e.to_string()))?;
         r.signature = signer
-            .sign(&record_message(&r))
-            .map_err(|e| IrohError::Backend(format!("machine key refused to sign: {e}")))?
-            .to_vec();
+            .sign(ENDPOINT_RECORD_CONTEXT, &record_message(&r))
+            .map_err(|e| IrohError::Backend(format!("machine key refused to sign: {e}")))?;
         Ok(r)
     }
 
@@ -349,9 +359,9 @@ impl EndpointRecord {
     }
 
     fn check_shape(&self) -> Result<(), RecordError> {
-        if self.machine_key.len() != 65 || self.machine_key[0] != 0x04 {
+        if self.machine_key.len() != tenzro_crypto::pq::ML_DSA_65_VK_LEN {
             return Err(RecordError::Malformed(
-                "machine key is not an uncompressed P-256 point",
+                "machine key is not an ML-DSA-65 key",
             ));
         }
         if self.endpoint.transport.is_empty()
@@ -413,14 +423,13 @@ impl EndpointRecord {
     /// by its own machine key.
     pub fn check_signed(&self) -> Result<(), RecordError> {
         self.check_shape()?;
-        if !tenzro_device_key::signer::verify_p256(
+        tenzro_crypto::pq::ml_dsa_verify(
             &self.machine_key,
+            ENDPOINT_RECORD_CONTEXT,
             &record_message(self),
             &self.signature,
-        ) {
-            return Err(RecordError::BadSignature);
-        }
-        Ok(())
+        )
+        .map_err(|_| RecordError::BadSignature)
     }
 
     /// Checks that the record is signed and current at `now_ms`.
@@ -691,45 +700,34 @@ mod hex_bytes {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use p256::ecdsa::signature::hazmat::PrehashSigner;
-    use tenzro_device_key::signer::HardwareBackend;
-    use tenzro_device_key::{DeviceKeyError, DeviceSignature};
 
-    /// A software P-256 key standing in for a machine's hardware key.
-    #[derive(Debug)]
-    pub(crate) struct TestMachineKey(p256::ecdsa::SigningKey);
+    /// A software ML-DSA-65 key standing in for a machine's key.
+    pub(crate) struct TestMachineKey(tenzro_crypto::pq::MlDsaSigningKey);
 
-    impl TestMachineKey {
-        pub(crate) fn from_seed(seed: u8) -> Self {
-            let mut scalar = [0u8; 32];
-            scalar[31] = seed.max(1);
-            scalar[0] = 0x11;
-            Self(p256::ecdsa::SigningKey::from_slice(&scalar).expect("valid scalar"))
-        }
-
-        pub(crate) fn did(&self) -> String {
-            machine_did(&self.public_key_sec1().unwrap())
+    impl fmt::Debug for TestMachineKey {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("TestMachineKey")
         }
     }
 
-    impl HardwareSigner for TestMachineKey {
-        fn backend(&self) -> HardwareBackend {
-            HardwareBackend::Tpm
+    impl TestMachineKey {
+        pub(crate) fn from_seed(seed: u8) -> Self {
+            let mut bytes = [0x11u8; 32];
+            bytes[31] = seed.max(1);
+            Self(tenzro_crypto::pq::MlDsaSigningKey::from_seed(&bytes).expect("a 32-byte seed"))
         }
-        fn label(&self) -> &str {
-            "test"
+
+        pub(crate) fn did(&self) -> String {
+            machine_did(self.0.verifying_key_bytes())
         }
-        fn public_key_sec1(&self) -> Result<[u8; 65], DeviceKeyError> {
-            let point = self.0.verifying_key().to_sec1_point(false);
-            let mut out = [0u8; 65];
-            out.copy_from_slice(point.as_bytes());
-            Ok(out)
+    }
+
+    impl MachineKey for TestMachineKey {
+        fn public_key(&self) -> IrohResult<Vec<u8>> {
+            Ok(self.0.verifying_key_bytes().to_vec())
         }
-        fn sign_prehash(&self, digest: &[u8; 32]) -> Result<DeviceSignature, DeviceKeyError> {
-            let sig: p256::ecdsa::Signature = self.0.sign_prehash(digest).expect("sign");
-            let mut out = [0u8; 64];
-            out.copy_from_slice(&sig.to_bytes());
-            Ok(out)
+        fn sign(&self, context: &'static [u8], message: &[u8]) -> IrohResult<Vec<u8>> {
+            Ok(self.0.sign(context, message))
         }
     }
 
@@ -747,6 +745,45 @@ pub(crate) mod tests {
             did: TestMachineKey::from_seed(seed).did(),
             url: Url::parse("https://relay.example.org").unwrap(),
         }
+    }
+
+    /// A record in the earlier form, whose machine key is a P-256 point and
+    /// whose signature is ECDSA, is refused as malformed, and a record
+    /// signed under the earlier domain does not verify.
+    #[test]
+    fn a_record_with_a_p256_machine_key_is_refused() {
+        let key = TestMachineKey::from_seed(1);
+        let r = EndpointRecord::sign(
+            &key,
+            endpoint(1),
+            vec![],
+            Vec::new(),
+            None,
+            RecordScope::Network,
+            vec![],
+            1,
+            NOW,
+        )
+        .unwrap();
+        r.check_signed().unwrap();
+        assert_eq!(r.machine_key.len(), 1952);
+        assert_eq!(r.signature.len(), 3309);
+        assert_eq!(r.machine_did(), machine_did(&key.public_key().unwrap()));
+
+        let p256 = p256::ecdsa::SigningKey::from_slice(&[0x11; 32]).unwrap();
+        let mut old = r.clone();
+        old.machine_key = p256.verifying_key().to_sec1_point(false).as_bytes().to_vec();
+        old.signature = vec![0u8; 64];
+        assert!(matches!(old.check_signed(), Err(RecordError::Malformed(_))));
+
+        // The same fields signed under the domain of the earlier form.
+        let mut earlier = record_message(&r);
+        let v2 = ENDPOINT_RECORD_DOMAIN.len();
+        let v1 = b"tenzro/transport/endpoint-record";
+        earlier.splice(..4 + v2, [(v1.len() as u32).to_be_bytes().as_slice(), v1].concat());
+        let mut downgraded = r.clone();
+        downgraded.signature = key.sign(ENDPOINT_RECORD_CONTEXT, &earlier).unwrap();
+        assert_eq!(downgraded.check_signed(), Err(RecordError::BadSignature));
     }
 
     #[test]
@@ -794,7 +831,7 @@ pub(crate) mod tests {
         );
         // The victim's key swapped in over the forger's signature.
         let mut swapped = forged.clone();
-        swapped.machine_key = victim.public_key_sec1().unwrap().to_vec();
+        swapped.machine_key = victim.public_key().unwrap();
         assert_eq!(
             swapped.verify(&victim.did(), &endpoint(7), NOW),
             Err(RecordError::BadSignature)

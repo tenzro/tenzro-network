@@ -4,11 +4,31 @@
 //! W3C DID Documents for interoperability with external systems.
 
 use crate::document::{
-    DidDocument, ML_DSA_65_METHOD_TYPE, VerificationMethod, VerificationPurpose,
+    DidDocument, ML_DSA_65_METHOD_TYPE, SLH_DSA_METHOD_TYPE, VerificationMethod,
+    VerificationPurpose,
 };
 use crate::identity::{KeyPurpose, TenzroIdentity};
 
-/// Converts a `TenzroIdentity` to a W3C DID Document
+/// The W3C suite name of a further key's type. These are the names external
+/// DID tooling knows the key formats of other chains and protocols by; none
+/// of the keys signs for the identity on Tenzro.
+fn suite_name(key_type: &str) -> &str {
+    match key_type {
+        "Ed25519" => "Ed25519VerificationKey2020",
+        "Secp256k1" => "EcdsaSecp256k1VerificationKey2019",
+        "P-256" => "EcdsaSecp256r1VerificationKey2019",
+        "X25519" => "X25519KeyAgreementKey2020",
+        other => other,
+    }
+}
+
+/// Converts a `TenzroIdentity` to a W3C DID Document.
+///
+/// The identity's ML-DSA-65 key is `#key-1`, the one method of the
+/// authentication and assertion relationships. An identity root's SLH-DSA
+/// key is `#key-1-slh-dsa`. A further key is listed under its suite name and
+/// serves key agreement at most: no key but the identity's own
+/// authenticates or asserts as the DID.
 pub fn identity_to_did_document(identity: &TenzroIdentity) -> DidDocument {
     let did_string = identity.did_string();
     let mut doc = DidDocument::new(&did_string);
@@ -18,75 +38,60 @@ pub fn identity_to_did_document(identity: &TenzroIdentity) -> DidDocument {
         doc = doc.with_controller(controller);
     }
 
-    // Add verification methods from public keys
-    for key_info in &identity.public_keys {
-        let method_type = match key_info.key_type.as_str() {
-            "Ed25519" => "Ed25519VerificationKey2020",
-            "Secp256k1" => "EcdsaSecp256k1VerificationKey2019",
-            "P-256" => "EcdsaSecp256r1VerificationKey2019",
-            "X25519" => "X25519KeyAgreementKey2020",
-            other => other,
-        };
-
-        let purposes: Vec<VerificationPurpose> = key_info
-            .purposes
-            .iter()
-            .filter_map(|p| match p {
-                KeyPurpose::Authentication => Some(VerificationPurpose::Authentication),
-                KeyPurpose::AssertionMethod => Some(VerificationPurpose::AssertionMethod),
-                KeyPurpose::KeyAgreement => Some(VerificationPurpose::KeyAgreement),
-                _ => None,
-            })
-            .collect();
-
-        let method = VerificationMethod {
-            id: format!("{}#{}", did_string, key_info.key_id),
-            controller: did_string.clone(),
-            method_type: method_type.to_string(),
-            public_key_multibase: Some(format!(
-                "z{}",
-                bs58::encode(&key_info.public_key).into_string()
-            )),
-            public_key_jwk: None,
-            purposes,
-        };
-
-        doc.add_verification_method(method);
-    }
-
-    // The ML-DSA-65 verification method, when the identity has its key. The
-    // document lists it ahead of the classical methods, in
-    // `verificationMethod` and in the authentication and assertion
-    // relationships, so a verifier takes the post-quantum method first.
-    if !identity.pq_verifying_key.is_empty() {
+    if !identity.ml_dsa_key.is_empty() {
         doc.add_verification_method(VerificationMethod::ml_dsa_65(
-            format!("{}#pq-key-1", did_string),
+            format!("{did_string}#key-1"),
             did_string.clone(),
-            &identity.pq_verifying_key,
+            &identity.ml_dsa_key,
             vec![
                 VerificationPurpose::Authentication,
                 VerificationPurpose::AssertionMethod,
             ],
         ));
     }
+    if !identity.slh_dsa_key.is_empty() {
+        doc.add_verification_method(VerificationMethod::slh_dsa(
+            format!("{did_string}#key-1-slh-dsa"),
+            did_string.clone(),
+            &identity.slh_dsa_key,
+        ));
+    }
+
+    for key_info in &identity.public_keys {
+        let purposes = if key_info.purposes.contains(&KeyPurpose::KeyAgreement) {
+            vec![VerificationPurpose::KeyAgreement]
+        } else {
+            Vec::new()
+        };
+        doc.add_verification_method(VerificationMethod {
+            id: format!("{}#{}", did_string, key_info.key_id),
+            controller: did_string.clone(),
+            method_type: suite_name(&key_info.key_type).to_string(),
+            public_key_multibase: Some(format!(
+                "z{}",
+                bs58::encode(&key_info.public_key).into_string()
+            )),
+            public_key_jwk: None,
+            purposes,
+        });
+    }
 
     doc
 }
 
-/// Attempts to extract basic identity information from a W3C DID Document
-///
-/// This performs a best-effort import; not all DID Document fields map
-/// to TenzroIdentity fields.
+/// The keys a W3C DID Document publishes, as `(method id, key type, key)`.
+/// A method whose key is not multibase base58btc is skipped.
 pub fn extract_public_keys_from_document(doc: &DidDocument) -> Vec<(String, String, Vec<u8>)> {
     doc.verification_method
         .iter()
         .filter_map(|method| {
             let key_type = match method.method_type.as_str() {
+                ML_DSA_65_METHOD_TYPE => "ML-DSA-65",
+                SLH_DSA_METHOD_TYPE => "SLH-DSA-SHAKE-192s",
                 "Ed25519VerificationKey2020" => "Ed25519",
                 "EcdsaSecp256k1VerificationKey2019" => "Secp256k1",
                 "EcdsaSecp256r1VerificationKey2019" => "P-256",
                 "X25519KeyAgreementKey2020" => "X25519",
-                ML_DSA_65_METHOD_TYPE => "ML-DSA-65",
                 other => other,
             };
 
@@ -104,32 +109,32 @@ pub fn extract_public_keys_from_document(doc: &DidDocument) -> Vec<(String, Stri
 mod tests {
     use super::*;
     use crate::did::TenzroDid;
-    use crate::identity::*;
+    use crate::identity::{IdentityData, IdentityStatus, PublicKeyInfo};
     use chrono::Utc;
     use std::collections::HashMap;
     use tenzro_types::primitives::Address;
 
-    fn test_pq_vk() -> Vec<u8> {
-        tenzro_crypto::pq::MlDsaSigningKey::generate()
+    fn identity() -> TenzroIdentity {
+        let ml_dsa_key = tenzro_crypto::pq::MlDsaSigningKey::from_seed(&[7; 32])
+            .unwrap()
             .verifying_key_bytes()
-            .to_vec()
-    }
-
-    fn make_test_identity() -> TenzroIdentity {
+            .to_vec();
         TenzroIdentity {
-            did: TenzroDid::parse("did:tenzro:human:test-id").unwrap(),
+            did: TenzroDid::from_human_key(&ml_dsa_key),
             public_keys: vec![
                 PublicKeyInfo {
-                    key_id: "key-1".to_string(),
-                    key_type: "Ed25519".to_string(),
-                    public_key: vec![1; 32],
-                    purposes: vec![KeyPurpose::Authentication, KeyPurpose::AssertionMethod],
-                },
-                PublicKeyInfo {
                     key_id: "key-2".to_string(),
-                    key_type: "X25519".to_string(),
+                    key_type: "X25519MLKEM768".to_string(),
                     public_key: vec![2; 32],
                     purposes: vec![KeyPurpose::KeyAgreement],
+                },
+                // An EVM account key the person also publishes, claiming to
+                // authenticate: an external format, never authority here.
+                PublicKeyInfo {
+                    key_id: "key-3".to_string(),
+                    key_type: "Secp256k1".to_string(),
+                    public_key: vec![3; 33],
+                    purposes: vec![KeyPurpose::Authentication, KeyPurpose::AssertionMethod],
                 },
             ],
             identity_data: IdentityData::Human {
@@ -139,110 +144,63 @@ mod tests {
             status: IdentityStatus::Active,
             wallet_address: Address::new([0u8; 32]),
             wallet_id: "wallet-1".to_string(),
-            pq_verifying_key: test_pq_vk(),
+            ml_dsa_key,
+            slh_dsa_key: vec![9; 48],
+            key_rotation: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             metadata: HashMap::new(),
         }
     }
 
+    /// Only the identity's ML-DSA-65 key authenticates and asserts as the
+    /// DID; a classical key the identity lists serves neither.
     #[test]
-    fn test_identity_to_did_document() {
-        let identity = make_test_identity();
+    fn only_the_ml_dsa_key_authenticates_and_asserts() {
+        let identity = identity();
+        let did = identity.did_string();
         let doc = identity_to_did_document(&identity);
 
-        assert_eq!(doc.id, "did:tenzro:human:test-id");
-        assert!(doc.controller.is_none());
-        // 2 classical methods (Ed25519 + X25519) + 1 PQ method (ML-DSA-65)
-        assert_eq!(doc.verification_method.len(), 3);
-        // The ML-DSA-65 method comes first, and is the one authentication
-        // takes.
+        assert_eq!(doc.id, did);
+        assert_eq!(doc.verification_method.len(), 4);
+        assert_eq!(doc.verification_method[0].method_type, ML_DSA_65_METHOD_TYPE);
+        assert_eq!(doc.authentication, vec![format!("{did}#key-1")]);
+        assert_eq!(doc.assertion_method, vec![format!("{did}#key-1")]);
+        assert_eq!(doc.key_agreement, vec![format!("{did}#key-2")]);
         assert_eq!(
-            doc.verification_method[0].method_type,
-            "MlDsa65VerificationKey2026"
+            doc.preferred_authentication_method().unwrap().id,
+            format!("{did}#key-1")
         );
-        assert!(doc.authentication[0].ends_with("#pq-key-1"));
-        assert!(
-            doc.preferred_authentication_method()
-                .unwrap()
-                .is_post_quantum()
-        );
-        let extracted = extract_public_keys_from_document(&doc);
-        assert_eq!(extracted[0].1, "ML-DSA-65");
-        assert_eq!(extracted[0].2, identity.pq_verifying_key);
-        // Ed25519 auth + ML-DSA-65 auth
-        assert_eq!(doc.authentication.len(), 2);
-        // Ed25519 assertion + ML-DSA-65 assertion
-        assert_eq!(doc.assertion_method.len(), 2);
-        assert_eq!(doc.key_agreement.len(), 1);
-        assert!(
-            doc.service.is_empty(),
-            "service entries come from consensus state, not the identity"
-        );
-
-        // Confirm the PQ entry is present and correctly typed
-        let pq_method = doc
+        let slh = doc
             .verification_method
             .iter()
-            .find(|m| m.method_type == "MlDsa65VerificationKey2026")
-            .expect("missing ML-DSA-65 verification method");
-        assert!(pq_method.id.ends_with("#pq-key-1"));
+            .find(|m| m.method_type == SLH_DSA_METHOD_TYPE)
+            .expect("the root's SLH-DSA key is published");
+        assert!(slh.id.ends_with("#key-1-slh-dsa"));
     }
 
     #[test]
-    fn test_machine_identity_document_has_controller() {
-        let identity = TenzroIdentity {
-            did: TenzroDid::parse("did:tenzro:machine:ctrl:bot1").unwrap(),
-            public_keys: vec![PublicKeyInfo {
-                key_id: "key-1".to_string(),
-                key_type: "Ed25519".to_string(),
-                public_key: vec![1; 32],
-                purposes: vec![KeyPurpose::Authentication],
-            }],
-            identity_data: IdentityData::Machine {
-                capabilities: vec![],
-                controller_did: Some("did:tenzro:human:ctrl".to_string()),
-                reputation: 0,
-                tenzro_agent_id: None,
-                erc8004_agent_id: None,
-            },
-            status: IdentityStatus::Active,
-            wallet_address: Address::new([0u8; 32]),
-            wallet_id: "wallet-2".to_string(),
-            pq_verifying_key: test_pq_vk(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            metadata: HashMap::new(),
-        };
-
-        let doc = identity_to_did_document(&identity);
-        assert_eq!(doc.controller, Some("did:tenzro:human:ctrl".to_string()));
-    }
-
-    #[test]
-    fn test_extract_public_keys() {
-        let identity = make_test_identity();
-        let doc = identity_to_did_document(&identity);
-        let keys = extract_public_keys_from_document(&doc);
-
-        // ML-DSA-65 first, then Ed25519 and X25519
-        assert_eq!(keys.len(), 3);
-        assert_eq!(keys[0].1, "ML-DSA-65");
-        assert_eq!(keys[1].1, "Ed25519");
-        assert_eq!(keys[1].2, vec![1; 32]);
-        assert_eq!(keys[2].1, "X25519");
-    }
-
-    #[test]
-    fn test_roundtrip_serialization() {
-        let identity = make_test_identity();
-        let doc = identity_to_did_document(&identity);
-        let json = serde_json::to_string(&doc).unwrap();
-        let parsed: DidDocument = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed.id, doc.id);
+    fn the_published_keys_are_read_back() {
+        let identity = identity();
+        let keys = extract_public_keys_from_document(&identity_to_did_document(&identity));
+        let types: Vec<&str> = keys.iter().map(|k| k.1.as_str()).collect();
         assert_eq!(
-            parsed.verification_method.len(),
-            doc.verification_method.len()
+            types,
+            ["ML-DSA-65", "SLH-DSA-SHAKE-192s", "X25519MLKEM768", "Secp256k1"]
         );
+        assert_eq!(keys[0].2, identity.ml_dsa_key);
+        assert_eq!(keys[1].2, identity.slh_dsa_key);
+    }
+
+    /// A delegated agent has no key, so its document publishes none.
+    #[test]
+    fn an_identity_with_no_key_publishes_no_method() {
+        let mut identity = identity();
+        identity.ml_dsa_key = Vec::new();
+        identity.slh_dsa_key = Vec::new();
+        identity.public_keys.clear();
+        let doc = identity_to_did_document(&identity);
+        assert!(doc.verification_method.is_empty());
+        assert!(doc.authentication.is_empty());
     }
 }

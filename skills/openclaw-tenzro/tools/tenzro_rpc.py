@@ -1647,7 +1647,7 @@ def enroll_passkey(passkey_public_key_hex, credential_id_hex, authorization,
     }
     if display_name:
         params["display_name"] = display_name
-    return _rpc("tenzro_enrollPasskey", params)
+    return _rpc("tenzro_enrollAccountKey", params)
 
 def get_keystore(account, anchor=None):
     """A passkey account's keystore from consensus state: its linked passkeys

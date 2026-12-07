@@ -2,7 +2,10 @@
 //!
 //! TPM 2.0 and the Secure Enclave sign only with P-256. An Ed25519, X25519
 //! or ML-DSA-65 key is therefore derived at the moment it is needed
-//! from a non-exportable hardware key, used for one operation and wiped:
+//! from a non-exportable hardware key, used for one operation and wiped.
+//! The ML-DSA-65 key is the one that signs as Tenzro authority. The Ed25519
+//! and P-256 keys serve formats other protocols fix (a transport endpoint's
+//! identity, the VRF, ES256) and are never Tenzro authority:
 //!
 //! | Root | Hardware operation | Who can repeat it |
 //! |---|---|---|
@@ -93,6 +96,12 @@ enum KeyKind {
     MlKemD,
     /// The `z` half of an ML-KEM-768 key's seed.
     MlKemZ,
+    /// `SK.seed` of an SLH-DSA-SHAKE-192s key.
+    SlhDsaSkSeed,
+    /// `SK.prf` of an SLH-DSA-SHAKE-192s key.
+    SlhDsaSkPrf,
+    /// `PK.seed` of an SLH-DSA-SHAKE-192s key.
+    SlhDsaPkSeed,
 }
 
 impl KeyKind {
@@ -104,6 +113,9 @@ impl KeyKind {
             Self::P256 => b"p256",
             Self::MlKemD => b"ml-kem-768-d",
             Self::MlKemZ => b"ml-kem-768-z",
+            Self::SlhDsaSkSeed => b"slh-dsa-shake-192s-sk-seed",
+            Self::SlhDsaSkPrf => b"slh-dsa-shake-192s-sk-prf",
+            Self::SlhDsaPkSeed => b"slh-dsa-shake-192s-pk-seed",
         }
     }
 }
@@ -230,6 +242,8 @@ pub trait RemoteDerive: Send + Sync {
     fn x25519_agree(&self, label: &str, peer: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>>;
     fn ml_dsa65_public(&self, label: &str) -> Result<Vec<u8>>;
     fn ml_dsa65_sign(&self, label: &str, ctx: &[u8], message: &[u8]) -> Result<Vec<u8>>;
+    fn slh_dsa_public(&self, label: &str) -> Result<Vec<u8>>;
+    fn slh_dsa_sign(&self, label: &str, ctx: &[u8], message: &[u8]) -> Result<Vec<u8>>;
     fn p256_public(&self, label: &str) -> Result<[u8; 64]>;
     fn p256_sign_prehash(&self, label: &str, hash: &[u8; 32]) -> Result<[u8; 64]>;
     fn ml_kem768_public(&self, label: &str) -> Result<Vec<u8>>;
@@ -431,6 +445,26 @@ impl DerivationRoot {
         Ok(op(&MlDsa65Key(key)))
     }
 
+    /// Derive the SLH-DSA-SHAKE-192s key for `label` and run `op` with it.
+    /// Its three FIPS 205 key generation seeds are derived apart from one
+    /// another and from every other key of the same label.
+    pub fn with_slh_dsa<R>(&self, label: &str, op: impl FnOnce(&SlhDsaKey) -> R) -> Result<R> {
+        const N: usize = tenzro_crypto::slh_dsa::SLH_DSA_SEED_LEN;
+        let mut seeds = Zeroizing::new([[0u8; N]; 3]);
+        let kinds = [
+            KeyKind::SlhDsaSkSeed,
+            KeyKind::SlhDsaSkPrf,
+            KeyKind::SlhDsaPkSeed,
+        ];
+        for (seed, kind) in seeds.iter_mut().zip(kinds) {
+            seed.copy_from_slice(&self.seed(kind, label)?.0[..N]);
+        }
+        let key =
+            tenzro_crypto::slh_dsa::SlhDsaSigningKey::from_seeds(&seeds[0], &seeds[1], &seeds[2]);
+        drop(seeds);
+        Ok(op(&SlhDsaKey(key)))
+    }
+
     /// Derive the ML-KEM-768 key for `label` and run `op` with it. Its seed is
     /// derived apart from the X25519 key of the same label, so breaking one
     /// says nothing about the other.
@@ -557,6 +591,28 @@ impl DerivationRoot {
         }
     }
 
+    /// The SLH-DSA-SHAKE-192s verifying key (48 bytes) for `label`.
+    pub fn slh_dsa_public(&self, label: &str) -> Result<Vec<u8>> {
+        match &self.root {
+            Root::Remote(r) => r.slh_dsa_public(label),
+            _ => self.with_slh_dsa(label, |k| k.verifying_key()),
+        }
+    }
+
+    /// An SLH-DSA-SHAKE-192s signature (16224 bytes) by the key for `label`
+    /// under context `ctx`. Takes seconds.
+    pub fn slh_dsa_sign(
+        &self,
+        label: &str,
+        ctx: &'static [u8],
+        message: &[u8],
+    ) -> Result<Vec<u8>> {
+        match &self.root {
+            Root::Remote(r) => r.slh_dsa_sign(label, ctx, message),
+            _ => self.with_slh_dsa(label, |k| k.sign(ctx, message))?,
+        }
+    }
+
     /// The P-256 public key (`x || y`) for `label`.
     pub fn p256_public(&self, label: &str) -> Result<[u8; 64]> {
         match &self.root {
@@ -620,6 +676,12 @@ impl RemoteDerive for DerivationRoot {
     }
     fn ml_dsa65_sign(&self, label: &str, ctx: &[u8], message: &[u8]) -> Result<Vec<u8>> {
         DerivationRoot::ml_dsa65_sign(self, label, intern_context(ctx)?, message)
+    }
+    fn slh_dsa_public(&self, label: &str) -> Result<Vec<u8>> {
+        DerivationRoot::slh_dsa_public(self, label)
+    }
+    fn slh_dsa_sign(&self, label: &str, ctx: &[u8], message: &[u8]) -> Result<Vec<u8>> {
+        DerivationRoot::slh_dsa_sign(self, label, intern_context(ctx)?, message)
     }
     fn p256_public(&self, label: &str) -> Result<[u8; 64]> {
         DerivationRoot::p256_public(self, label)
@@ -719,6 +781,24 @@ impl MlDsa65Key {
     }
 }
 
+/// An SLH-DSA-SHAKE-192s key derived for one operation. Its secret is wiped
+/// on drop.
+pub struct SlhDsaKey(tenzro_crypto::slh_dsa::SlhDsaSigningKey);
+
+impl SlhDsaKey {
+    /// The 48-byte verifying key.
+    pub fn verifying_key(&self) -> Vec<u8> {
+        self.0.verifying_key_bytes().to_vec()
+    }
+
+    /// A signature under the FIPS 205 context string `ctx`.
+    pub fn sign(&self, ctx: &'static [u8], message: &[u8]) -> Result<Vec<u8>> {
+        self.0
+            .sign(ctx, message)
+            .map_err(|e| DeviceKeyError::Enclave(format!("SLH-DSA signing: {e}")))
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -747,6 +827,18 @@ pub(crate) mod tests {
 
     pub(crate) fn enclave(byte: u8) -> DerivationRoot {
         DerivationRoot::secure_enclave_for_tests(SoftAgreement::new(byte))
+    }
+
+    /// The SLH-DSA key of a label is the same on every derivation, differs
+    /// by label and by root, and is not the ML-DSA-65 key's material.
+    #[test]
+    fn a_derived_slh_dsa_key_is_stable_per_label_and_root() {
+        let a = enclave(41);
+        let k = a.slh_dsa_public(CONSENSUS).unwrap();
+        assert_eq!(k.len(), tenzro_crypto::slh_dsa::SLH_DSA_PK_LEN);
+        assert_eq!(k, enclave(41).slh_dsa_public(CONSENSUS).unwrap());
+        assert_ne!(k, a.slh_dsa_public("tenzro/test/other").unwrap());
+        assert_ne!(k, enclave(42).slh_dsa_public(CONSENSUS).unwrap());
     }
 
     /// The keys of a fresh Mac's root stay out of reach of an attacker who

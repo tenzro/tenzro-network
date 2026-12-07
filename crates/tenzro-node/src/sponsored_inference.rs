@@ -487,7 +487,7 @@ mod tests {
                 auto_approve: None,
                 credentials: Vec::new(),
             },
-            root: RootKind::Passkey,
+            root: RootKind::Human,
             version: 1,
             approval_digest: String::new(),
             updated_at_ms: NOW as i64,

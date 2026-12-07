@@ -56,13 +56,14 @@ pub struct ValidatorRegistryEntry {
     /// Root id of the operator behind the account as the chain derives it;
     /// `None` when the account has no identity on chain.
     pub operator: Option<String>,
-    /// Hardware validator key, ML-DSA-65 leg (1952 bytes), hex-encoded.
+    /// Validator key: ML-DSA-65 (1952 bytes), hex-encoded. It signs votes.
     #[serde(default)]
     pub ml_dsa_pubkey: String,
-    /// Hardware validator key, P-256 leg, hex-encoded.
+    /// Validator machine key: SLH-DSA-SHAKE-192s (48 bytes), hex-encoded.
     #[serde(default)]
-    pub p256_pubkey: String,
-    /// The node's Ed25519 network key (32 bytes), hex-encoded.
+    pub slh_dsa_pubkey: String,
+    /// The node's network endpoint key (32 bytes), hex-encoded: the iroh
+    /// endpoint id, a library format and never authority.
     #[serde(default)]
     pub node_key: String,
     /// Base58-encoded 32-byte withdrawal address.

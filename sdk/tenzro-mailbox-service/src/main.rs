@@ -17,7 +17,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow};
 use clap::Parser;
-use tenzro_crypto::HybridSigner as _;
 use tenzro_mailbox::{HttpLimits, Ledger, Mailbox, MailboxConfig, RpcLedger};
 use tenzro_mailbox_service::{Claimer, ServiceKey, Submit, due_claims};
 use tenzro_sdk::rpc::RpcClient;
@@ -110,7 +109,7 @@ async fn main() -> Result<()> {
         ));
     }
 
-    let hardware = tenzro_device_key::signer::HardwareHybridSigner::open_or_create(&args.key_label)
+    let hardware = tenzro_device_key::signer::HardwareAccountSigner::open_or_create(&args.key_label)
         .context("the service key: this machine has no TPM or Secure Enclave key for it, and the mailbox does not run on a key held in software")?;
     let hardware = Arc::new(hardware);
     let rpc = Arc::new(RpcClient::new(&args.node, Duration::from_secs(30), None)?);
@@ -133,7 +132,7 @@ async fn main() -> Result<()> {
     let info = mailbox.info();
     tracing::info!(
         "mailbox key {} (payee account {}), chain {}",
-        hex::encode(&hardware.public_key().p256),
+        hex::encode(hardware.ml_dsa_public_key()),
         info.payee,
         info.chain_id
     );

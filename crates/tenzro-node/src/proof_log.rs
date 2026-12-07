@@ -506,7 +506,6 @@ mod tests {
             address: tenzro_types::primitives::Address([n as u8; 32]),
             public_key: tenzro_consensus::ValidatorPublicKey {
                 ml_dsa: Vec::new(),
-                p256: Vec::new(),
             },
             stake: 1,
             seats: 1,

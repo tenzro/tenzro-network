@@ -3,14 +3,14 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tenzro_crypto::{
-    CompositePublicKey, CompositeSignature, PqPolicy, SignatureContext, verify_composite,
+    AccountPublicKey, AccountSignature, SlhDsaPolicy, SignatureContext, verify_account_signature,
 };
 use tenzro_types::payment_authorization::EscrowVoucher;
 
 use crate::error::MailboxError;
 
 /// Domain tag at the start of every mailbox preimage.
-const DOMAIN: &[u8] = b"tenzro/mailbox/v1";
+const DOMAIN: &[u8] = b"tenzro/mailbox/v2";
 
 pub(crate) fn tagged(part: &[u8]) -> Vec<u8> {
     let mut m = DOMAIN.to_vec();
@@ -24,42 +24,31 @@ pub(crate) fn push_prefixed(m: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 /// Prefix of a recipient addressed by tag rather than by DID: `tag:` and the
-/// hex SHA-256 of a composite key the recipient made for it ([`recipient_tag`]).
+/// hex SHA-256 of an ML-DSA-65 key the recipient made for it ([`recipient_tag`]).
 ///
 /// A recipient that wants its mailbox unlinked from its DID makes a new tag
 /// key each epoch and tells its contacts the tag inside their sealed
 /// conversation; the operator sees tags, not the DID. Requests for a tag are
-/// signed by its key, P-256 and ML-DSA-65 both.
+/// signed by its key.
 pub const TAG_PREFIX: &str = "tag:";
 
-const TAG_DOMAIN: &[u8] = b"tenzro/mailbox/v1/recipient-tag";
+const TAG_DOMAIN: &[u8] = b"tenzro/mailbox/v2/recipient-tag";
 
-/// The recipient tag of `key`, which must carry an ML-DSA-65 key.
-pub fn recipient_tag(key: &CompositePublicKey) -> Option<String> {
-    let pq = key.pq.as_ref()?;
+/// The recipient tag of `key`: the digest of its ML-DSA-65 key.
+pub fn recipient_tag(key: &AccountPublicKey) -> String {
     let mut h = Sha256::new();
     h.update(TAG_DOMAIN);
-    h.update(&key.p256);
-    h.update(pq);
-    Some(format!("{TAG_PREFIX}{}", hex::encode(h.finalize())))
-}
-
-/// What a request for a tag carries as its `public_key`: the P-256 key
-/// (`x || y`) then the ML-DSA-65 key.
-pub fn tag_key_bytes(key: &CompositePublicKey) -> Vec<u8> {
-    let mut out = key.p256.clone();
-    out.extend_from_slice(key.pq.as_deref().unwrap_or_default());
-    out
+    h.update(&key.ml_dsa);
+    format!("{TAG_PREFIX}{}", hex::encode(h.finalize()))
 }
 
 /// The key a request for the tag `recipient` names, when it is that tag's.
-pub(crate) fn tag_key(recipient: &str, public_key: &[u8]) -> Option<CompositePublicKey> {
-    if !recipient.starts_with(TAG_PREFIX) || public_key.len() <= 64 {
+pub(crate) fn tag_key(recipient: &str, public_key: &[u8]) -> Option<AccountPublicKey> {
+    if !recipient.starts_with(TAG_PREFIX) {
         return None;
     }
-    let (p256, pq) = public_key.split_at(64);
-    let key = CompositePublicKey::new(p256.to_vec(), Some(pq.to_vec())).ok()?;
-    (recipient_tag(&key).as_deref() == Some(recipient)).then_some(key)
+    let key = AccountPublicKey::new(public_key.to_vec(), None).ok()?;
+    (recipient_tag(&key) == recipient).then_some(key)
 }
 
 /// Bytes as base64 in JSON.
@@ -203,13 +192,13 @@ pub fn fetch_binding(operator: &[u8], recipient_did: &str, nonce: &[u8; 16]) -> 
 pub struct SenderProof {
     /// The depositor's DID.
     pub did: String,
-    /// The P-256 key that signed (`x || y`), hex in JSON: the key the DID
+    /// The ML-DSA-65 key that signed, hex in JSON: the key the DID
     /// resolves to, or one its account's keystore links.
     #[serde(with = "hex_bytes")]
     pub public_key: Vec<u8>,
     /// Signature over [`sender_preimage`] under
     /// [`SignatureContext::Mailbox`].
-    pub signature: CompositeSignature,
+    pub signature: AccountSignature,
 }
 
 /// The bytes a depositor signs for a deposit at the mailbox whose operator
@@ -236,8 +225,7 @@ pub fn sender_preimage(
 /// recipient next sets its depositor policy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Capability {
-    /// The mailbox it is for: its operator's P-256 key (`x || y`), hex in
-    /// JSON.
+    /// The mailbox it is for: its operator's ML-DSA-65 key, hex in JSON.
     #[serde(with = "hex_bytes")]
     pub operator_key: Vec<u8>,
     /// The recipient that gives it.
@@ -250,12 +238,12 @@ pub struct Capability {
     pub depositor_did: Option<String>,
     /// Unix milliseconds after which it is refused.
     pub expires_at_ms: u64,
-    /// The recipient's P-256 key that signed (`x || y`), hex in JSON.
+    /// The recipient's ML-DSA-65 key that signed, hex in JSON.
     #[serde(with = "hex_bytes")]
     pub public_key: Vec<u8>,
     /// Signature over [`Capability::preimage`] under
     /// [`SignatureContext::Mailbox`].
-    pub signature: CompositeSignature,
+    pub signature: AccountSignature,
 }
 
 impl Capability {
@@ -324,17 +312,17 @@ pub struct Auth {
     /// 16 random bytes, accepted once. Hex in JSON.
     #[serde(with = "hex_nonce")]
     pub nonce: [u8; 16],
-    /// The P-256 key (`x || y`) that signed: the key the DID resolves to, or
+    /// The ML-DSA-65 key that signed: the key the DID resolves to, or
     /// one its account's keystore links. Hex in JSON.
     #[serde(with = "hex_bytes")]
     pub public_key: Vec<u8>,
     /// Signature over [`auth_preimage`] under
     /// [`SignatureContext::Mailbox`] by `public_key`.
-    pub signature: CompositeSignature,
+    pub signature: AccountSignature,
 }
 
 /// The bytes a recipient signs for `action` at the mailbox whose operator
-/// key is `operator` (its P-256 key, `x || y`): the domain tag, then the
+/// key is `operator` (its ML-DSA-65 key): the domain tag, then the
 /// operator key, the action, the DID and the subject (the message id, the
 /// policy digest, or empty for a list) each prefixed with its length (u32
 /// big-endian), `timestamp_ms` (u64 big-endian) and `nonce`.
@@ -379,7 +367,7 @@ pub struct Receipt {
     pub charge: u128,
     /// The operator's signature over [`Receipt::preimage`] under
     /// [`SignatureContext::Mailbox`].
-    pub signature: CompositeSignature,
+    pub signature: AccountSignature,
 }
 
 impl Receipt {
@@ -399,13 +387,13 @@ impl Receipt {
 
     /// Checks the receipt against the operator key the recipient's DID
     /// document pins for this mailbox.
-    pub fn verify(&self, operator: &CompositePublicKey) -> Result<(), MailboxError> {
-        verify_composite(
+    pub fn verify(&self, operator: &AccountPublicKey) -> Result<(), MailboxError> {
+        verify_account_signature(
             operator,
             SignatureContext::Mailbox,
             &self.preimage(),
             &self.signature,
-            PqPolicy::WhenPresent,
+            SlhDsaPolicy::WhenPresent,
         )
         .map(|_| ())
         .map_err(|e| MailboxError::Unauthorized(format!("receipt signature: {e}")))

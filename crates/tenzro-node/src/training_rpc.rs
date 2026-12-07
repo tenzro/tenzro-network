@@ -89,13 +89,13 @@ async fn attest(result_digest: [u8; 32]) -> Result<Evidence, JsonRpcError> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
     tokio::task::spawn_blocking(move || {
-        use tenzro_crypto::HybridSigner as _;
-        let signer = tenzro_device_key::HardwareHybridSigner::open_or_create(
+        use tenzro_crypto::AccountSigner as _;
+        let signer = tenzro_device_key::HardwareAccountSigner::open_or_create(
             tenzro_types::did_derivation::MACHINE_KEY_LABEL,
         )
         .map_err(|e| format!("this machine has no hardware identity key: {e}"))?;
-        let sec1 = [&[0x04u8][..], &signer.public_key().p256].concat();
-        let device_did = tenzro_types::did_derivation::machine_did(&sec1);
+        let device_did =
+            tenzro_types::did_derivation::machine_did(&signer.public_key().ml_dsa);
         let signature = signer
             .sign(
                 tenzro_crypto::SignatureContext::SensorReading,

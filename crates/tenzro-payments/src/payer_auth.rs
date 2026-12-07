@@ -1,6 +1,6 @@
 //! Binding a payment credential to the account it debits.
 //!
-//! Every Tenzro-native credential (x402 `tenzro-hybrid` and `upto`, MPP) is
+//! Every Tenzro-native credential (x402 `tenzro-mldsa65` and `upto`, MPP) is
 //! signed over one canonical preimage,
 //! [`tenzro_types::payment_authorization::payment_authorization_preimage`].
 //! That preimage names the chain, the challenge id, the payer address, the
@@ -16,85 +16,52 @@
 
 use std::collections::HashMap;
 
-use tenzro_crypto::composite::{
-    CompositePublicKey, CompositeSignature, PqPolicy, SignatureContext, verify_composite,
+use tenzro_crypto::account_signature::{
+    AccountPublicKey, AccountSignature, SlhDsaPolicy, SignatureContext, verify_account_signature,
 };
 use tenzro_types::Address;
+use tenzro_types::account_signature::ML_DSA_65_PUBLIC_KEY_LEN;
 use tenzro_types::payment_authorization::{
-    AppMargin, P256_PUBLIC_KEY_LEN, PaymentAuthorization, PaymentBinding,
+    AppMargin, PaymentAuthorization, PaymentBinding,
     payment_authorization_preimage,
 };
 
 use crate::error::{PaymentError, Result};
 use crate::types::{PaymentChallenge, PaymentCredential};
 
-/// The ledger account a payer's P-256 key (`x || y`) derives, in the 32-byte
+/// The ledger account a payer's ML-DSA-65 key derives, in the 32-byte
 /// account slot.
 pub fn payer_account(public_key: &[u8]) -> Address {
     Address::new(tenzro_crypto::account_slot(public_key))
 }
 
-/// Reads the ML-DSA-65 key an account has enrolled in chain state.
+/// Reads the optional SLH-DSA key an account has enrolled in chain state.
 ///
-/// The enrolled key is the only source of a payer's post-quantum key: a key
-/// carried on the credential itself could be swapped or stripped by whoever
-/// relays it.
+/// Chain state is the only source of that key: one carried on the credential
+/// itself could be swapped or stripped by whoever relays it.
 pub trait EnrolledKeys: Send + Sync {
-    /// The ML-DSA-65 key enrolled for the account `p256_xy` controls, or
-    /// `None` when the account has enrolled none.
-    fn enrolled_pq_key(&self, p256_xy: &[u8]) -> Result<Option<Vec<u8>>>;
-
-    /// When the passkey `p256_xy` may pay alone for `account`, a passkey
-    /// account whose keystore on chain links it: the relying party the
-    /// keystore records it under. A reader with no chain state knows of no
-    /// keystore.
-    fn keystore_rp_id(&self, _p256_xy: &[u8], _account: &Address) -> Result<Option<String>> {
-        Ok(None)
-    }
+    /// The SLH-DSA key enrolled for the account the ML-DSA-65 key
+    /// `account_key` names, or `None` when the account has enrolled none.
+    fn enrolled_slh_dsa_key(&self, account_key: &[u8]) -> Result<Option<Vec<u8>>>;
 }
 
-/// Verify a payer's composite signature against its P-256 key and the
-/// ML-DSA-65 key its account enrolled; an enrolled key makes its leg
-/// mandatory.
+/// Verify a payer's ML-DSA-65 signature under its account key; an account
+/// that enrolled an SLH-DSA key has that leg checked when the signature
+/// carries it. No passkey assertion authorises a payment.
 pub fn verify_payer_signature(
     keys: &dyn EnrolledKeys,
     public_key: &[u8],
     context: SignatureContext,
     message: &[u8],
-    signature: &CompositeSignature,
+    signature: &AccountSignature,
 ) -> std::result::Result<(), String> {
-    verify_payer_signature_for(keys, None, public_key, context, message, signature)
-}
-
-/// [`verify_payer_signature`] with a passkey leg made for the relying party
-/// `rp_id`, the one a keystore records the payer's passkey under; `None` for
-/// a passkey no keystore pins, checked against the relying party its
-/// assertion names. No relying party is fixed for the network.
-pub fn verify_payer_signature_for(
-    keys: &dyn EnrolledKeys,
-    rp_id: Option<&str>,
-    public_key: &[u8],
-    context: SignatureContext,
-    message: &[u8],
-    signature: &CompositeSignature,
-) -> std::result::Result<(), String> {
-    let pq = keys
-        .enrolled_pq_key(public_key)
+    let slh_dsa = keys
+        .enrolled_slh_dsa_key(public_key)
         .map_err(|e| e.to_string())?;
-    let key = CompositePublicKey::new(public_key.to_vec(), pq).map_err(|e| e.to_string())?;
-    match rp_id {
-        Some(rp_id) => tenzro_crypto::composite::verify_composite_for(
-            rp_id,
-            &key,
-            context,
-            message,
-            signature,
-            PqPolicy::Required,
-        ),
-        None => verify_composite(&key, context, message, signature, PqPolicy::Required),
-    }
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+    let key = AccountPublicKey::new(public_key.to_vec(), slh_dsa).map_err(|e| e.to_string())?;
+    verify_account_signature(&key, context, message, signature, SlhDsaPolicy::WhenPresent)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// The account a voucher draws for: an agent's wallet when a serving node
@@ -114,7 +81,7 @@ pub fn keys_control_account(public_key: &[u8], account: &Address) -> bool {
 /// Key in `challenge.extra` carrying the chain id the challenge settles on.
 pub const CHAIN_ID_KEY: &str = "chain_id";
 
-/// Key in `credential.extra` carrying the payer's P-256 public key, `x || y` (hex).
+/// Key in `credential.extra` carrying the payer's ML-DSA-65 public key (hex).
 pub const PUBLIC_KEY_KEY: &str = "public_key";
 
 /// Key in `credential.extra` carrying a metered ceiling (decimal string).
@@ -335,7 +302,7 @@ pub fn assemble_credential(
     payer_did: &str,
     payer: &Address,
     public_key: &[u8],
-    signature: CompositeSignature,
+    signature: AccountSignature,
     amount: u128,
     max_amount: u128,
 ) -> PaymentCredential {
@@ -363,35 +330,35 @@ pub fn assemble_credential(
     }
 }
 
-/// Sign a credential with a hybrid signer the payer controls, paying from
-/// the account its P-256 key names.
+/// Sign a credential with the payer's account signer, paying from the
+/// account its ML-DSA-65 key names.
 pub fn sign_credential(
     challenge: &PaymentChallenge,
     protocol: &str,
     payer_did: &str,
-    signer: &dyn tenzro_crypto::composite::HybridSigner,
+    signer: &dyn tenzro_crypto::account_signature::AccountSigner,
     amount: u128,
     max_amount: u128,
 ) -> Result<PaymentCredential> {
-    let payer = payer_account(&signer.public_key().p256);
+    let payer = payer_account(&signer.public_key().ml_dsa);
     sign_credential_from(
         challenge, protocol, payer_did, signer, &payer, amount, max_amount,
     )
 }
 
-/// Sign a credential paying from `payer`: the account the signer's P-256
-/// key names, or a passkey account whose keystore on chain links the signer.
+/// Sign a credential paying from `payer`, the account the signer's
+/// ML-DSA-65 key names.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_credential_from(
     challenge: &PaymentChallenge,
     protocol: &str,
     payer_did: &str,
-    signer: &dyn tenzro_crypto::composite::HybridSigner,
+    signer: &dyn tenzro_crypto::account_signature::AccountSigner,
     payer: &Address,
     amount: u128,
     max_amount: u128,
 ) -> Result<PaymentCredential> {
-    let public_key = signer.public_key().p256.clone();
+    let public_key = signer.public_key().ml_dsa.clone();
     let payer = *payer;
     let message = authorization_message(challenge, &payer, max_amount, &challenge.asset)?;
     let sig = signer
@@ -455,39 +422,32 @@ pub fn verify_payer(
         })?;
     let public_key = hex::decode(pk_hex.trim_start_matches("0x"))
         .map_err(|e| PaymentError::CredentialError(format!("public_key is not hex: {e}")))?;
-    if public_key.len() != P256_PUBLIC_KEY_LEN {
+    if public_key.len() != ML_DSA_65_PUBLIC_KEY_LEN {
         return Err(PaymentError::CredentialError(format!(
-            "public_key is {} bytes; a P-256 key (x || y) is {}",
+            "public_key is {} bytes; an ML-DSA-65 key is {}",
             public_key.len(),
-            P256_PUBLIC_KEY_LEN
+            ML_DSA_65_PUBLIC_KEY_LEN
         )));
     }
     let signature = credential.signature.clone().ok_or_else(|| {
         PaymentError::CredentialError("credential carries no signature".to_string())
     })?;
 
-    let (payer, rp_id) = if credential.payer_address.is_empty() {
-        (payer_account(&public_key), None)
+    let payer = if credential.payer_address.is_empty() {
+        payer_account(&public_key)
     } else {
         let named = parse_tenzro_address(&credential.payer_address)?;
-        let rp_id = if keys_control_account(&public_key, &named) {
-            None
-        } else {
-            Some(keys.keystore_rp_id(&public_key, &named)?.ok_or_else(|| {
-                PaymentError::VerificationFailed(
-                    "payer_address is not the account of the signing keys, nor a passkey account whose \
-                     keystore lets them pay"
-                        .to_string(),
-                )
-            })?)
-        };
-        (named, rp_id)
+        if !keys_control_account(&public_key, &named) {
+            return Err(PaymentError::VerificationFailed(
+                "payer_address is not the account of the signing key".to_string(),
+            ));
+        }
+        named
     };
 
     let message = authorization_message(challenge, &payer, max_amount, &credential.asset)?;
-    verify_payer_signature_for(
+    verify_payer_signature(
         keys,
-        rp_id.as_deref(),
         &public_key,
         SignatureContext::PaymentAuthorization,
         &message,
@@ -600,22 +560,17 @@ pub fn verify_escrow_voucher(
         )));
     }
     if let Some(agent_did) = credential.extra.get(AGENT_DID_KEY).and_then(|v| v.as_str()) {
-        // A serving node signed for the agent with its hardware key; only
+        // A serving node signed for the agent with its ML-DSA-65 key; only
         // the agent's terms in chain state say which node may, so the voucher
         // rail's ledger check is the signature check.
         let as_of_ms = field(AS_OF_MS_KEY)?.parse().map_err(|_| {
             PaymentError::CredentialError("as_of_ms is not a valid u64".to_string())
         })?;
         let signature = match &credential.signature {
-            Some(
-                sig @ CompositeSignature {
-                    classical: tenzro_crypto::composite::ClassicalProof::Raw { signature },
-                    pq: None,
-                },
-            ) if signature.len() == 64 => sig.clone(),
+            Some(sig) if sig.has_ml_dsa_leg() && sig.slh_dsa.is_none() => sig.clone(),
             _ => {
                 return Err(PaymentError::CredentialError(
-                    "an agent voucher carries the serving node's raw 64-byte P-256 signature"
+                    "an agent voucher carries the serving node's ML-DSA-65 signature alone"
                         .to_string(),
                 ));
             }
@@ -662,9 +617,9 @@ pub fn verify_voucher_signature(
     use tenzro_types::payment_authorization::{
         attributed_voucher_preimage, escrow_voucher_preimage,
     };
-    if voucher.public_key.len() != P256_PUBLIC_KEY_LEN {
+    if voucher.public_key.len() != ML_DSA_65_PUBLIC_KEY_LEN {
         return Err(PaymentError::CredentialError(
-            "voucher public_key must be a P-256 key (x || y)".to_string(),
+            "voucher public_key must be an ML-DSA-65 key".to_string(),
         ));
     }
     let message = attributed_voucher_preimage(
@@ -718,12 +673,12 @@ pub fn bind_payer_did(
 mod tests {
     use super::*;
     use chrono::Utc;
-    use tenzro_crypto::composite::HybridSigner;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::account_signature::AccountSigner;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
 
-    fn signer() -> TestHybridSigner {
+    fn signer() -> TestAccountSigner {
         static SEED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
-        TestHybridSigner::hybrid(SEED.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        TestAccountSigner::new(SEED.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
 
     fn challenge(amount: u128) -> PaymentChallenge {
@@ -760,17 +715,34 @@ mod tests {
         let cred = sign_credential(&ch, "x402", "", &s, 100, 100).unwrap();
         let v = verify_payer(&keys(), &ch, &cred).unwrap();
         let pk = s.public_key();
-        assert_eq!(v.address, payer_account(&pk.p256));
-        assert!(pk.pq.is_some());
+        assert_eq!(v.address, payer_account(&pk.ml_dsa));
     }
 
     #[test]
-    fn a_stripped_ml_dsa_leg_is_refused() {
+    fn a_stripped_ml_dsa_signature_is_refused() {
         let s = signer();
         let ch = challenge(100);
         let mut cred = sign_credential(&ch, "x402", "", &s, 100, 100).unwrap();
-        // The account enrolled an ML-DSA-65 key, so its leg is mandatory.
-        cred.signature.as_mut().unwrap().pq = None;
+        cred.signature.as_mut().unwrap().ml_dsa.clear();
+        assert!(verify_payer(&keys(), &ch, &cred).is_err());
+    }
+
+    /// A P-256 signature by the same signer authorises nothing, under either
+    /// of its keys.
+    #[test]
+    fn a_p256_signature_is_refused() {
+        let s = signer();
+        let ch = challenge(100);
+        let mut cred = sign_credential(&ch, "x402", "", &s, 100, 100).unwrap();
+        let payer = payer_account(&s.public_key().ml_dsa);
+        let message = authorization_message(&ch, &payer, 100, &ch.asset).unwrap();
+        cred.signature.as_mut().unwrap().ml_dsa = s.sign_external(&message).unwrap();
+        assert!(verify_payer(&keys(), &ch, &cred).is_err());
+        cred.extra.insert(
+            PUBLIC_KEY_KEY.to_string(),
+            serde_json::json!(hex::encode(s.external_public_key())),
+        );
+        cred.payer_address = String::new();
         assert!(verify_payer(&keys(), &ch, &cred).is_err());
     }
 
@@ -816,11 +788,11 @@ mod tests {
             b[..20].copy_from_slice(&[0x42u8; 20]);
             b
         });
-        let pk = attacker.public_key().p256.clone();
+        let pk = attacker.public_key().ml_dsa.clone();
         let msg = authorization_message(&ch, &victim, 100, "TNZO").unwrap();
         let sig = attacker
             .sign(
-                tenzro_crypto::composite::SignatureContext::PaymentAuthorization,
+                tenzro_crypto::account_signature::SignatureContext::PaymentAuthorization,
                 &msg,
             )
             .unwrap();
@@ -848,7 +820,7 @@ mod tests {
         let ch = challenge(100);
         let mut cred = sign_credential(&ch, "x402", "", &attacker, 100, 100).unwrap();
         // Present the victim's key and address with the attacker's signature.
-        let vpk = victim.public_key().p256.clone();
+        let vpk = victim.public_key().ml_dsa.clone();
         cred.extra.insert(
             PUBLIC_KEY_KEY.to_string(),
             serde_json::json!(hex::encode(&vpk)),

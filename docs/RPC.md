@@ -2186,12 +2186,12 @@ Submit a contract deployment the deployer signed on their own hardware: the same
 **Errors.**
 
 - Missing params
-- Missing 'public_key': the sender's P-256 key, x || y (64 bytes hex)
+- Missing 'public_key': the sender's ML-DSA-65 key (1952 bytes hex)
 - Invalid hex in 'public_key' field
-- Missing 'signature': a composite signature …, pq?}
+- Missing 'signature': an account signature …
 - the transaction is signed for chain id …; this network is chain id …
-- public_key must be a 64-byte P-256 key (x || y), got … bytes
-- Invalid composite signature: …
+- public_key must be a …-byte ML-DSA-65 key, got … bytes
+- Invalid account signature: …
 - Signature refused: …
 - key release refused: …
 
@@ -2300,9 +2300,9 @@ Discover AI models on the Tenzro Network. Filter by free-text query, modality, o
 {"jsonrpc": "2.0", "id": 1, "method": "tenzro_discoverModels", "params": {"modality": "…", "serving_only": "…", "query": "…"}}
 ```
 
-### `tenzro_enrollPasskey`
+### `tenzro_enrollAccountKey`
 
-Enroll a passkey-bound smart account. Consumes a WebAuthn registration credential (P-256 public key + opaque credential ID) with proof of possession (an assertion over the webauthn_challenge of an enroll_passkey custody challenge), registers the human identity it derives, and returns the account it derives with that account's keystore and, before the account's first change, the anchor its first KeystoreUpdate carries. Nothing about the account is stored by the node; the signing key never leaves the user's device.
+Enroll an account key: the ML-DSA-65 and SLH-DSA keys a person derives from their passkey's PRF output, with proof of possession (both keys sign the challenge of an enroll_key custody challenge). Registers the human identity the key derives, and returns the account it derives with that account's keystore and, before the account's first change, the anchor its first KeystoreUpdate carries. Nothing about the account is stored by the node; the signing key never leaves the user's device.
 
 **Access.** Owner: any caller reaches the handler, which checks a proof from the owner of what is changed (a signed DID envelope, an address signature, a passkey assertion or a DPoP-bound access token).
 
@@ -2314,9 +2314,8 @@ Enroll a passkey-bound smart account. Consumes a WebAuthn registration credentia
 **Errors.**
 
 - Refused by the handler when the owner's proof is missing, malformed or does not verify.
-- this passkey already has a different ML-DSA-65 key enrolled
 - … is not a relying party id (a lowercase DNS name)
-- WebAuthnValidator not initialized on this node
+- KeystoreValidator not initialized on this node
 - IdentityRegistry not initialized
 
 **Bindings.** Rust `enroll`, Python `enroll_passkey`.
@@ -2324,7 +2323,7 @@ Enroll a passkey-bound smart account. Consumes a WebAuthn registration credentia
 **Example.**
 
 ```json
-{"jsonrpc": "2.0", "id": 1, "method": "tenzro_enrollPasskey", "params": []}
+{"jsonrpc": "2.0", "id": 1, "method": "tenzro_enrollAccountKey", "params": []}
 ```
 
 ### `tenzro_estimateGas`
@@ -2643,7 +2642,7 @@ This machine's evidence for the fleet hardware proof an operator sends this rewa
 
 ### `tenzro_forecast`
 
-Run a univariate timeseries forecast on a registered model. Pass `history` (most-recent-last context series), `horizon` (steps ahead), and optional `quantiles` (e.g. [0.1, 0.5, 0.9]) and `frequency_seconds`. Returns point forecasts and (when supported) quantile bands.
+Run a timeseries forecast on a registered model. Pass `history` (most-recent-last context series), `horizon` (steps ahead), and optional `quantiles` (e.g. [0.1, 0.5, 0.9]), `frequency_seconds` and `covariates` (other series read beside the target, each with its past and, where known, its values over the forecast steps; a model that does not read covariates refuses them). Returns point forecasts and (when supported) quantile bands.
 
 **Access.** Open: a read or stateless computation; no credentials needed beyond the node's access policy for the surface.
 
@@ -6052,10 +6051,9 @@ Answer a sign-in challenge and receive a short-lived ES256 access token bound to
 - `challenge_id`
 - `kind`
 - `credential_id`
-- `authenticator_data`
-- `client_data_json`
-- `signature`
+- `ml_dsa_signature`
 - `public_key`
+- `signature`
 
 **Returns.** The method's result object; see the SDK binding for its type.
 
@@ -6075,7 +6073,7 @@ Answer a sign-in challenge and receive a short-lived ES256 access token bound to
 **Example.**
 
 ```json
-{"jsonrpc": "2.0", "id": 1, "method": "tenzro_issueAccessToken", "params": {"proof": "…", "pairing_code": "…", "credentials": "…", "challenge_id": "0x…", "kind": "…", "credential_id": "0x…", "authenticator_data": "…", "client_data_json": "…", "signature": "…", "public_key": "…"}}
+{"jsonrpc": "2.0", "id": 1, "method": "tenzro_issueAccessToken", "params": {"proof": "…", "pairing_code": "…", "credentials": "…", "challenge_id": "0x…", "kind": "…", "credential_id": "0x…", "ml_dsa_signature": "…", "public_key": "…", "signature": "…"}}
 ```
 
 ### `tenzro_issueKyaCredential`
@@ -8468,6 +8466,7 @@ Provisions a machine identity with `controller_did = self` (no human controller)
 - `ttl_secs`
 - `dpop_jwk`
 - `dpop_jkt`
+- `slh_dsa_public_key`
 
 **Returns.** The method's result object; see the SDK binding for its type.
 
@@ -8481,13 +8480,15 @@ Provisions a machine identity with `controller_did = self` (no human controller)
 - dpop_jkt is empty — pass the RFC 7638 thumbprint or omit the param
 - dpop_jwk is not serializable: …
 - dpop_jwk thumbprint computation failed: …
+- Invalid 'slh_dsa_public_key' hex: …
+- the identity key: …
 
 **Bindings.** Rust `onboard_autonomous_agent`, Python `onboard_autonomous_agent`, MCP `onboard_autonomous_agent`.
 
 **Example.**
 
 ```json
-{"jsonrpc": "2.0", "id": 1, "method": "tenzro_onboardAutonomousAgent", "params": {"machine_id": "0x…", "capabilities": "…", "ttl_secs": "…", "dpop_jwk": "…", "dpop_jkt": "…"}}
+{"jsonrpc": "2.0", "id": 1, "method": "tenzro_onboardAutonomousAgent", "params": {"machine_id": "0x…", "capabilities": "…", "ttl_secs": "…", "dpop_jwk": "…", "dpop_jkt": "…", "slh_dsa_public_key": "…"}}
 ```
 
 ### `tenzro_onboardDelegatedAgent`
@@ -8507,6 +8508,7 @@ Create a delegated agent from the completed terms and its root's approval (a hum
 - `ttl_secs`
 - `dpop_jwk`
 - `dpop_jkt`
+- `slh_dsa_public_key`
 
 **Returns.** The method's result object; see the SDK binding for its type.
 
@@ -8521,13 +8523,15 @@ Create a delegated agent from the completed terms and its root's approval (a hum
 - dpop_jkt is empty — pass the RFC 7638 thumbprint or omit the param
 - dpop_jwk is not serializable: …
 - dpop_jwk thumbprint computation failed: …
+- Invalid 'slh_dsa_public_key' hex: …
+- the identity key: …
 
 **Bindings.** Rust `onboard_delegated_agent`, Python `onboard_delegated_agent`.
 
 **Example.**
 
 ```json
-{"jsonrpc": "2.0", "id": 1, "method": "tenzro_onboardDelegatedAgent", "params": {"delegation": "…", "device_public_key": "…", "machine_id": "0x…", "controller_did": "did:tenzro:human:…", "capabilities": "…", "delegation_scope": "…", "ttl_secs": "…", "dpop_jwk": "…", "dpop_jkt": "…"}}
+{"jsonrpc": "2.0", "id": 1, "method": "tenzro_onboardDelegatedAgent", "params": {"delegation": "…", "device_public_key": "…", "machine_id": "0x…", "controller_did": "did:tenzro:human:…", "capabilities": "…", "delegation_scope": "…", "ttl_secs": "…", "dpop_jwk": "…", "dpop_jkt": "…", "slh_dsa_public_key": "…"}}
 ```
 
 ### `tenzro_onboardHuman`
@@ -8538,10 +8542,10 @@ Provisions a human TDIP identity + wallet, returns an `AuthEngine` JWT scoped fo
 
 **Params.**
 
-- `ml_dsa_public_key_hex`
 - `display_name`
 - `ttl_secs`
 - `credential_id`
+- `slh_dsa_public_key`
 - `authorization`
 - `dpop_jwk`
 - `dpop_jkt`
@@ -8554,20 +8558,20 @@ Provisions a human TDIP identity + wallet, returns an `AuthEngine` JWT scoped fo
 - Identity registry not initialized
 - Identity registration failed: …
 - Invalid 'credential_id' hex: …
+- Invalid 'slh_dsa_public_key' hex: …
+- the identity key: …
 - Invalid '…' hex: …
 - Invalid 'authorization': …
-- ml_dsa_public_key_hex must be a …-byte ML-DSA-65 verifying key, got … bytes
 - dpop_jwk must be a JWK object or its JSON string form
 - dpop_jkt is empty — pass the RFC 7638 thumbprint or omit the param
 - dpop_jwk is not serializable: …
-- dpop_jwk thumbprint computation failed: …
 
 **Bindings.** Rust `onboard_human`, Python `onboard_human`, MCP `onboard_human`.
 
 **Example.**
 
 ```json
-{"jsonrpc": "2.0", "id": 1, "method": "tenzro_onboardHuman", "params": {"ml_dsa_public_key_hex": "…", "display_name": "…", "ttl_secs": "…", "credential_id": "0x…", "authorization": "…", "dpop_jwk": "…", "dpop_jkt": "…"}}
+{"jsonrpc": "2.0", "id": 1, "method": "tenzro_onboardHuman", "params": {"display_name": "…", "ttl_secs": "…", "credential_id": "0x…", "slh_dsa_public_key": "…", "authorization": "…", "dpop_jwk": "…", "dpop_jkt": "…"}}
 ```
 
 ### `tenzro_openPaymentChannel`
@@ -9263,6 +9267,7 @@ Register a human or machine identity on the Tenzro Decentralized Identity Protoc
 - `capabilities`
 - `proof`
 - `credential_id`
+- `slh_dsa_public_key`
 
 **Returns.** The method's result object; see the SDK binding for its type.
 
@@ -9278,14 +9283,14 @@ Register a human or machine identity on the Tenzro Decentralized Identity Protoc
 - Machine registration failed: …
 - Unknown identity_type '…': expected 'human', 'machine', or 'autonomous'
 - the identity registration was not submitted, nothing was recorded: …
-- Invalid proof: expected a composite signature: …
+- Invalid proof: expected an account signature: …
 
 **Bindings.** Rust `register_human`, Python `register_identity`.
 
 **Example.**
 
 ```json
-{"jsonrpc": "2.0", "id": 1, "method": "tenzro_registerIdentity", "params": {"identity_type": "…", "display_name": "…", "metadata": "…", "public_key": "…", "controller_did": "did:tenzro:human:…", "capabilities": "…", "proof": "…", "credential_id": "0x…"}}
+{"jsonrpc": "2.0", "id": 1, "method": "tenzro_registerIdentity", "params": {"identity_type": "…", "display_name": "…", "metadata": "…", "public_key": "…", "controller_did": "did:tenzro:human:…", "capabilities": "…", "proof": "…", "credential_id": "0x…", "slh_dsa_public_key": "…"}}
 ```
 
 ### `tenzro_registerKeyRelease`
@@ -9305,12 +9310,12 @@ Register a model's key-release policy: a KeyRelease transaction signed by the ac
 
 - Refused by the handler when the owner's proof is missing, malformed or does not verify.
 - Missing params
-- Missing 'public_key': the sender's P-256 key, x || y (64 bytes hex)
+- Missing 'public_key': the sender's ML-DSA-65 key (1952 bytes hex)
 - Invalid hex in 'public_key' field
-- Missing 'signature': a composite signature …, pq?}
+- Missing 'signature': an account signature …
 - the transaction is signed for chain id …; this network is chain id …
-- public_key must be a 64-byte P-256 key (x || y), got … bytes
-- Invalid composite signature: …
+- public_key must be a …-byte ML-DSA-65 key, got … bytes
+- Invalid account signature: …
 - Signature refused: …
 - key release refused: …
 
@@ -9333,6 +9338,7 @@ Register a machine identity under its owner; needs the owner's signed proof, mad
 - `controller_did`
 - `capabilities`
 - `public_key`
+- `slh_dsa_public_key`
 
 **Returns.** The method's result object; see the SDK binding for its type.
 
@@ -9347,13 +9353,15 @@ Register a machine identity under its owner; needs the owner's signed proof, mad
 - Machine registration failed: …
 - Identity serialization failed: …
 - Identity persistence failed: …
+- Invalid 'slh_dsa_public_key' hex: …
+- the identity key: …
 
 **Bindings.** Rust `register_machine`, Python `register_machine_identity`, MCP `register_machine_identity`.
 
 **Example.**
 
 ```json
-{"jsonrpc": "2.0", "id": 1, "method": "tenzro_registerMachineIdentity", "params": {"controller_did": "did:tenzro:human:…", "capabilities": "…", "public_key": "…"}}
+{"jsonrpc": "2.0", "id": 1, "method": "tenzro_registerMachineIdentity", "params": {"controller_did": "did:tenzro:human:…", "capabilities": "…", "public_key": "…", "slh_dsa_public_key": "…"}}
 ```
 
 ### `tenzro_registerModelEndpoint`
@@ -9790,12 +9798,12 @@ Admit a signed RevokeIdentity transaction that revokes a delegated agent with it
 
 - Refused by the handler when the owner's proof is missing, malformed or does not verify.
 - Missing params
-- Missing 'public_key': the sender's P-256 key, x || y (64 bytes hex)
+- Missing 'public_key': the sender's ML-DSA-65 key (1952 bytes hex)
 - Invalid hex in 'public_key' field
-- Missing 'signature': a composite signature …, pq?}
+- Missing 'signature': an account signature …
 - the transaction is signed for chain id …; this network is chain id …
-- public_key must be a 64-byte P-256 key (x || y), got … bytes
-- Invalid composite signature: …
+- public_key must be a …-byte ML-DSA-65 key, got … bytes
+- Invalid account signature: …
 - Signature refused: …
 - key release refused: …
 
@@ -9852,12 +9860,12 @@ Revoke a model's key-release policy: a KeyRelease transaction signed by the acco
 
 - Refused by the handler when the owner's proof is missing, malformed or does not verify.
 - Missing params
-- Missing 'public_key': the sender's P-256 key, x || y (64 bytes hex)
+- Missing 'public_key': the sender's ML-DSA-65 key (1952 bytes hex)
 - Invalid hex in 'public_key' field
-- Missing 'signature': a composite signature …, pq?}
+- Missing 'signature': an account signature …
 - the transaction is signed for chain id …; this network is chain id …
-- public_key must be a 64-byte P-256 key (x || y), got … bytes
-- Invalid composite signature: …
+- public_key must be a …-byte ML-DSA-65 key, got … bytes
+- Invalid account signature: …
 - Signature refused: …
 - key release refused: …
 
@@ -9893,34 +9901,28 @@ Revoke a machine-access grant; it stops applying at once. Needs the machine owne
 {"jsonrpc": "2.0", "id": 1, "method": "tenzro_revokeMachineAccess", "params": []}
 ```
 
-### `tenzro_rotateIdentityToPq`
+### `tenzro_rotateIdentityKey`
 
 Rotate an identity to a post-quantum composite key; needs the identity's signed rotation proof. Permissionless write.
 
-**Access.** Open write: rotates only with the current root key's signature and the new key's own proof
+**Access.** Open write: rotates only with the root key's signature, the enrolled ML-DSA key's once there is one, and the new key's own proof
 
 **Params.**
-
-- `backend`
-- `did`
-- `sequence`
+ None.
 
 **Returns.** The method's result object; see the SDK binding for its type.
 
 **Errors.**
 
 - identity registry not initialized
-- Missing backend
-- Missing did
-- Missing sequence
-- backend: …
+- not a key rotation: …
 
 **Bindings.** Rust `rotate_identity_to_pq`, Python `rotate_identity_to_pq`, MCP `rotate_identity_to_pq`.
 
 **Example.**
 
 ```json
-{"jsonrpc": "2.0", "id": 1, "method": "tenzro_rotateIdentityToPq", "params": {"backend": "…", "did": "did:tenzro:human:…", "sequence": "…"}}
+{"jsonrpc": "2.0", "id": 1, "method": "tenzro_rotateIdentityKey", "params": []}
 ```
 
 ### `tenzro_scanModelFiles`
@@ -10029,12 +10031,12 @@ Submit a transaction the sender signed on their own hardware: `from`, `to`, `val
 **Errors.**
 
 - Missing params
-- Missing 'public_key': the sender's P-256 key, x || y (64 bytes hex)
+- Missing 'public_key': the sender's ML-DSA-65 key (1952 bytes hex)
 - Invalid hex in 'public_key' field
-- Missing 'signature': a composite signature …, pq?}
+- Missing 'signature': an account signature …
 - the transaction is signed for chain id …; this network is chain id …
-- public_key must be a 64-byte P-256 key (x || y), got … bytes
-- Invalid composite signature: …
+- public_key must be a …-byte ML-DSA-65 key, got … bytes
+- Invalid account signature: …
 - Signature refused: …
 - key release refused: …
 
@@ -10287,11 +10289,11 @@ Choose what asset you are paid in. **Permissionless and self-service.** A settle
 **Errors.**
 
 - Refused by the handler when the owner's proof is missing, malformed or does not verify.
-- missing required parameter: signature (a composite signature)
+- missing required parameter: signature (an account signature)
 - missing required parameter: timestamp_ms
 - identity registry is not initialized on this node
 - public_key must be hex
-- public_key must be a P-256 key, x || y (64 bytes hex)
+- public_key must be an ML-DSA-65 key (1952 bytes hex)
 - Storage not available
 - signature does not verify over the preference change
 - settlement preferences are not initialized on this node
@@ -10930,13 +10932,13 @@ Record a signed Proof-of-Reserve attestation backing a tokenized asset, so attes
 
 - Refused by the handler when the owner's proof is missing, malformed or does not verify.
 - Missing params
-- reserve attestation requires a composite signature
+- reserve attestation requires an account signature
 - identity registry unavailable; cannot verify reserve attestation
 - Storage not available
 - reserve attestation signature did not verify
 - invalid reserve attestation: …
 - reserve attestor … not registered: …
-- reserve attestor … has no P-256 assertion key on file
+- reserve attestor … has no ML-DSA-65 key on file
 - reserve attestor key: …
 - Serialization error: …
 
@@ -11289,6 +11291,7 @@ Move a machine to another identity. The authority required is whatever anchors t
 - authority must be 'controller' or 'machine_key', got '…'
 - ownership transfer could not be recorded: …
 - controller_did is required for a controller-authorised transfer
+- controller_signature_hex is not hex: …
 - machine_signature_hex is not hex: …
 
 **Bindings.** Rust `transfer_machine_ownership`, Python `transfer_machine_ownership`, MCP `transfer_machine_ownership`.
@@ -12233,7 +12236,7 @@ Verify a cryptographic signature against a public key and message. Returns wheth
 
 - Missing params
 - Missing …
-- Invalid composite signature: …
+- Invalid account signature: …
 - public_key: …
 - Invalid hex: …
 

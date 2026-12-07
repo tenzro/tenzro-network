@@ -1,5 +1,5 @@
-// web.HybridPayer signs the authorization message the facilitator rebuilds
-// for a tenzro-hybrid requirement (vector pinned by the node's tests).
+// web.AccountPayer signs the authorization message the facilitator rebuilds
+// for a tenzro-mldsa65 requirement (vector pinned by the node's tests).
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -17,7 +17,7 @@ test("the payer derives the account the facilitator debits", async () => {
 });
 
 test("the authorization message matches the node's", async () => {
-  const message = await sdk.web.hybridAuthorizationMessage(
+  const message = await sdk.web.accountAuthorizationMessage(
     vector.requirement,
     vector.resource.url,
     Buffer.from(vector.payer_address, "hex"),
@@ -26,20 +26,20 @@ test("the authorization message matches the node's", async () => {
   assert.equal(Buffer.from(message).toString("hex"), vector.message);
 });
 
-test("pay signs the composite representative of that message and names the key", async () => {
+test("pay signs the message representative of that message and names the key", async () => {
   const signed = [];
   const signer = {
-    p256PublicKey: () => publicKey,
-    signComposite: async (m) => {
+    mlDsaPublicKey: () => publicKey,
+    signAccount: async (m) => {
       signed.push(m);
-      return [new Uint8Array(64).fill(1), new Uint8Array(3309).fill(2)];
+      return { mlDsa: new Uint8Array(3309).fill(1) };
     },
   };
-  const payer = new sdk.web.HybridPayer(signer, "did:tenzro:human:p");
+  const payer = new sdk.web.AccountPayer(signer, "did:tenzro:human:p");
   assert.ok(payer.supports(vector.requirement));
   assert.ok(!payer.supports({ ...vector.requirement, scheme: "batch-settlement" }));
   const credential = await payer.pay(vector.requirement, vector.resource);
-  const expected = await sdk.compositeMessageRepresentative(
+  const expected = await sdk.messageRepresentative(
     sdk.web.PAYMENT_AUTHORIZATION_CONTEXT,
     Buffer.from(vector.message, "hex"),
   );

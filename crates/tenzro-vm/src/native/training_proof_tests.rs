@@ -26,29 +26,25 @@ fn signer() -> &'static tenzro_crypto::session::SessionSigner {
 
 fn session(seed: u8) -> tenzro_crypto::session::SessionSigner {
     tenzro_crypto::session::SessionSigner::new(
-        std::sync::Arc::new(tenzro_crypto::testing::TestHybridSigner::hybrid(seed)),
+        std::sync::Arc::new(tenzro_crypto::testing::TestAccountSigner::new(seed)),
         tenzro_crypto::session::SESSION_LIFETIME,
     )
     .unwrap()
 }
 
-fn register(state: &mut StateAdapter, did: &str, key: &tenzro_crypto::CompositePublicKey) {
+fn register(state: &mut StateAdapter, did: &str, key: &tenzro_crypto::AccountPublicKey) {
     let record = tenzro_types::identity::RegisterIdentityPayload {
         did: did.into(),
         identity_type: "machine".into(),
         display_name: String::new(),
-        controller_pubkey: key.p256.clone(),
-        key_type: "p256".into(),
+        controller_pubkey: key.ml_dsa.clone(),
+        key_type: "ML-DSA-65".into(),
         wallet_id: String::new(),
         wallet_address: tenzro_types::primitives::Address::new([5; 32]),
-        pq_verifying_key: key.pq.clone().unwrap_or_default(),
+        slh_dsa_verifying_key: key.slh_dsa.clone().unwrap_or_default(),
         metadata: Default::default(),
         proof: tenzro_types::identity::RegistrationProof::Hardware {
-            signature: tenzro_types::account_signature::CompositeSignature::classical(
-                tenzro_types::account_signature::ClassicalProof::Raw {
-                    signature: Vec::new(),
-                },
-            ),
+            signature: tenzro_crypto::AccountSignature::new(Vec::new()),
         },
     };
     state.set_storage(
@@ -922,7 +918,7 @@ fn sign_batched_by(
 ) -> tenzro_types::training_verification::SignedTrainingReceipt {
     use tenzro_crypto::batch::{BatchParams, BatchService};
     let svc = BatchService::new(
-        std::sync::Arc::new(tenzro_crypto::testing::TestHybridSigner::hybrid(seed)),
+        std::sync::Arc::new(tenzro_crypto::testing::TestAccountSigner::new(seed)),
         BatchParams {
             max_batch: 1,
             flush_interval_ms: 1_000,

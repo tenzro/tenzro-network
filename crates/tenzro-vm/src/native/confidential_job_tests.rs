@@ -24,8 +24,8 @@ use super::*;
 use crate::VmType;
 use crate::state_adapter::StateAdapter;
 use sha2::{Digest, Sha256};
-use tenzro_crypto::composite::testing::TestHybridSigner;
-use tenzro_crypto::composite::{HybridSigner as _, SignatureContext};
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
+use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
 use tenzro_tee::confidential_job::{
     AttestedUnitReceipt, JobAttestationPolicy, JobEvidence, verify_job_evidence,
 };
@@ -180,7 +180,7 @@ fn govern_gpu(state: &mut StateAdapter) {
 /// Returns the voucher for everything verified, or the verification error.
 fn pay_for_units(
     state: &StateAdapter,
-    payer: &TestHybridSigner,
+    payer: &TestAccountSigner,
     escrow: [u8; 32],
     job: &Job,
 ) -> std::result::Result<(EscrowVoucher, Vec<AttestedUnitReceipt>), String> {
@@ -193,6 +193,7 @@ fn pay_for_units(
             gpu_roots: &roots,
             gpu_references: &references,
             now: job.now,
+            minimums: super::gateway_sets::tee_minimums_for_block(state),
         },
     )
     .map_err(|e| e.to_string())?;
@@ -209,7 +210,7 @@ fn pay_for_units(
             escrow_id: escrow,
             cumulative_amount: cumulative,
             binding: head,
-            public_key: payer.public_key().p256.clone(),
+            public_key: payer.public_key().ml_dsa.clone(),
             signature: payer
                 .sign(
                     SignatureContext::EscrowVoucher,
@@ -227,7 +228,7 @@ fn pay_for_units(
 async fn open_escrow(
     ex: &NativeExecutor,
     state: &mut StateAdapter,
-    payer: &TestHybridSigner,
+    payer: &TestAccountSigner,
     nonce: u64,
 ) -> [u8; 32] {
     #[derive(serde::Serialize)]
@@ -259,8 +260,7 @@ async fn attested_job_settles_per_unit(job: Job) {
     let ex = NativeExecutor::new(crate::config::VmConfig::default()).unwrap();
     let mut state = StateAdapter::new();
     govern_gpu(&mut state);
-    let payer = TestHybridSigner::hybrid(0x51);
-    super::agent_terms::tests::enroll(&mut state, &payer);
+    let payer = TestAccountSigner::new(0x51);
     state.set_balance(payer.address().as_bytes(), 1_000_000 * WEI_PER_TNZO);
     state.set_balance(&PROVIDER, 1_000_000 * WEI_PER_TNZO);
 
@@ -364,8 +364,7 @@ async fn a_gpu_off_the_governed_reference_values_is_refused() {
         &mut changes,
     )
     .unwrap();
-    let payer = TestHybridSigner::hybrid(0x52);
-    super::agent_terms::tests::enroll(&mut state, &payer);
+    let payer = TestAccountSigner::new(0x52);
     state.set_balance(payer.address().as_bytes(), 1_000_000 * WEI_PER_TNZO);
     let escrow = open_escrow(&ex, &mut state, &payer, 0).await;
     let err = pay_for_units(&state, &payer, escrow, &gpu_job()).unwrap_err();

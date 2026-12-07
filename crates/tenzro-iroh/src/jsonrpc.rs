@@ -801,11 +801,9 @@ mod tests {
         let server_pq = Arc::new(TestMachinePq::generate());
         let client_pq = Arc::new(TestMachinePq::generate());
         let server_keys = ChannelKeys {
-            p256: Arc::new(TestMachineKey::from_seed(60)),
             ml_dsa: server_pq.clone(),
         };
         let client_keys = ChannelKeys {
-            p256: Arc::new(TestMachineKey::from_seed(61)),
             ml_dsa: client_pq.clone(),
         };
         let server_record = bound(60, server_ep.id(), &server_pq);
@@ -844,7 +842,6 @@ mod tests {
         // gets nothing served, even if it goes on to send a request.
         let impostor = PqChannel::new(Arc::new(DiscoveryStore::new()));
         impostor.set_own_key(ChannelKeys {
-            p256: Arc::new(TestMachineKey::from_seed(99)),
             ml_dsa: Arc::new(TestMachinePq::generate()),
         });
         let conn = client_ep

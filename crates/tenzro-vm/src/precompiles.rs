@@ -353,12 +353,17 @@ fn precompile_tee_verify(call: &mut PrecompileCall<'_>) -> Result<PrecompileResu
     } else {
         None
     };
+    let minimums = crate::native::gateway_sets::tee_minimums(
+        call.state
+            .feature_live(crate::native::gateway_sets::TEE_MINIMUMS_GATE),
+    );
     Ok(PrecompileResult::success(
         bool_word(tee_report_acceptable(
             &parsed.report,
             &parsed.expected_binding,
             call.env.block_timestamp,
             jwks,
+            minimums,
         )),
         0,
     ))
@@ -367,13 +372,17 @@ fn precompile_tee_verify(call: &mut PrecompileCall<'_>) -> Result<PrecompileResu
 /// The policy a block verifies a report under: the block's own time and, from
 /// the gate's epoch, the chain's key set alone (`Some(None)` refuses every GPU
 /// report). Before the gate (`None`) the process's own set applies, as before.
+/// `minimums` is the table of minimum platform levels from the epoch of
+/// `feature.tee_minimums.activation_epoch`, and none before it.
 pub(crate) fn block_policy(
     expected_user_data: Vec<u8>,
     block_secs: u64,
     nras_jwks: Option<Option<String>>,
+    minimums: tenzro_tee::verify::minimums::Minimums,
 ) -> tenzro_tee::VerifyPolicy {
     let mut policy = tenzro_tee::VerifyPolicy::now(expected_user_data);
     policy.now = block_secs;
+    policy.minimums = minimums;
     if let Some(set) = nras_jwks {
         policy.nvidia_jwks = set;
     }
@@ -390,9 +399,10 @@ pub(crate) fn tee_report_acceptable(
     expected_binding: &[u8],
     block_secs: u64,
     nras_jwks: Option<Option<String>>,
+    minimums: tenzro_tee::verify::minimums::Minimums,
 ) -> bool {
     let expected = tenzro_types::tee::pack_user_data_for_vendor(report.vendor, expected_binding);
-    let policy = block_policy(expected, block_secs, nras_jwks);
+    let policy = block_policy(expected, block_secs, nras_jwks, minimums);
     tenzro_tee::verify_report(report, &policy).is_ok()
 }
 
@@ -679,6 +689,7 @@ mod tests {
                 vec![],
                 0,
                 crate::native::gateway_sets::nras_jwks_for_block(&chain),
+                crate::native::gateway_sets::tee_minimums_for_block(&chain),
             )
             .nvidia_jwks
         };

@@ -5,87 +5,83 @@ import {
 } from "./types";
 
 /**
- * A hardware signer for a Tenzro account. The P-256 key of a TPM, Secure
- * Enclave or other hardware module names the account; where the same
- * hardware holds an ML-DSA-65 key and the account enrolled it in state, that
- * key signs the post-quantum leg. The SDK never holds a private key: this
- * interface is implemented over the hardware (see `HardwareKeySigner`), and
- * it is what lets `WalletClient.sendSelfCustody` and `TypedTxClient.send`
- * build the canonical transaction hash, obtain the composite signature and
- * submit it via `tenzro_sendRawTransaction`.
+ * The legs of an account signature: the ML-DSA-65 signature (3309 bytes) that
+ * is the account authority and, for a key with an SLH-DSA key, the SLH-DSA
+ * leg (16224 bytes).
  */
-export interface HybridSigner {
-  /** The hardware P-256 public key, `x ‖ y` (64 bytes). It derives the account address (`accountAddress`). */
-  p256PublicKey(): Uint8Array;
-
-  /**
-   * The hardware ML-DSA-65 verifying key (1952 bytes), when the hardware
-   * holds one: the account's enrolled key, or the key an `AccountKeys`
-   * transaction enrolls (`AccountKeysClient`).
-   */
-  mlDsaPublicKey?(): Uint8Array | null;
-
-  /**
-   * Sign the composite message representative `mPrime` (built by
-   * `compositeMessageRepresentative`): the P-256 leg over `SHA-256(mPrime)`,
-   * and, when the hardware holds an ML-DSA-65 key (`mlDsaPublicKey`), the
-   * ML-DSA-65 leg over `mPrime` with the FIPS 204 context string
-   * `COMPOSITE_LABEL_MLDSA65_P256` (`null` otherwise). A TPM or Secure
-   * Enclave returns the P-256 leg as a prehash signature `r ‖ s` (64 bytes);
-   * a passkey returns its WebAuthn assertion over the challenge
-   * `base64url(SHA-256(mPrime))` (`webauthnChallengeOf`).
-   */
-  signComposite(mPrime: Uint8Array): Promise<[ClassicalLeg, Uint8Array | null]>;
+export interface AccountSignatureLegs {
+  mlDsa: Uint8Array;
+  slhDsa?: Uint8Array | null;
 }
-
-/** A passkey's assertion, the WebAuthn form of the P-256 leg. */
-export interface WebAuthnAssertion {
-  authenticatorData: Uint8Array;
-  /** `clientDataJSON`, byte-exact. */
-  clientDataJson: Uint8Array;
-  /** The assertion signature, DER or `r ‖ s`. */
-  signature: Uint8Array;
-}
-
-/** The P-256 leg: raw `r ‖ s` from a TPM or Secure Enclave, or a passkey assertion. */
-export type ClassicalLeg = Uint8Array | WebAuthnAssertion;
-
-/** The WebAuthn challenge a passkey signs for `mPrime`: `base64url(SHA-256(mPrime))`, unpadded. */
-export async function webauthnChallengeOf(mPrime: Uint8Array): Promise<string> {
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", mPrime as BufferSource));
-  let bin = "";
-  for (const b of digest) bin += String.fromCharCode(b);
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-/** Fixed prefix of every composite message representative. */
-export const COMPOSITE_PREFIX = new TextEncoder().encode("CompositeAlgorithmSignatures2025");
 
 /**
- * Composite label for ML-DSA-65 paired with ECDSA P-256. Also the FIPS 204
- * context string the ML-DSA-65 component signs under.
+ * The signer of a Tenzro account. The ML-DSA-65 key (1952 bytes) names the
+ * account and is the only authority; it is held by hardware or derived from
+ * it for one operation (see `HardwareKeySigner`). The SDK never holds a
+ * private key: this interface is implemented over the hardware, and it is
+ * what lets `WalletClient.sendSelfCustody` and `TypedTxClient.send` build the
+ * canonical transaction hash, obtain the account signature and submit it via
+ * `tenzro_sendRawTransaction`.
  */
-export const COMPOSITE_LABEL_MLDSA65_P256 = new TextEncoder().encode(
-  "COMPSIG-MLDSA65-ECDSA-P256-SHA512"
-);
+export interface AccountSigner {
+  /** The ML-DSA-65 verifying key (1952 bytes). It derives the account address (`accountAddress`). */
+  mlDsaPublicKey(): Uint8Array;
+
+  /**
+   * The SLH-DSA-SHAKE-192s verifying key (48 bytes), when the key has one:
+   * the key an `AccountKeys` transaction enrolls (`AccountKeysClient`).
+   */
+  slhDsaPublicKey?(): Uint8Array | null;
+
+  /**
+   * Sign the message representative `mPrime` (built by
+   * `messageRepresentative`): the ML-DSA-65 signature over `mPrime` with the
+   * FIPS 204 context string `LABEL_MLDSA65`, and, when the key has an
+   * SLH-DSA key (`slhDsaPublicKey`), the SLH-DSA leg over `mPrime` with the
+   * FIPS 205 context string `LABEL_SLH_DSA`.
+   */
+  signAccount(mPrime: Uint8Array): Promise<AccountSignatureLegs>;
+}
+
+/** Fixed prefix of every message representative. */
+export const SIGNATURE_PREFIX = new TextEncoder().encode("TenzroSignature2026");
 
 /**
- * The 32-byte ledger account slot of a hardware P-256 key, identical to
+ * Label of ML-DSA-65 over a SHA-512 pre-hash. Part of the message
+ * representative and the FIPS 204 context string of the ML-DSA-65 leg.
+ */
+export const LABEL_MLDSA65 = new TextEncoder().encode("TENZRO-MLDSA65-SHA512");
+
+/** FIPS 205 context string of the SLH-DSA leg. */
+export const LABEL_SLH_DSA = new TextEncoder().encode("TENZRO-SLHDSA-SHAKE192S-SHA512");
+
+/** Length of an ML-DSA-65 verifying key. */
+export const ML_DSA_65_PUBLIC_KEY_LEN = 1952;
+/** Length of an ML-DSA-65 signature. */
+export const ML_DSA_65_SIGNATURE_LEN = 3309;
+/** Length of an SLH-DSA-SHAKE-192s verifying key. */
+export const SLH_DSA_PUBLIC_KEY_LEN = 48;
+/** Length of an SLH-DSA-SHAKE-192s signature. */
+export const SLH_DSA_SIGNATURE_LEN = 16224;
+
+/**
+ * The 32-byte ledger account slot of an ML-DSA-65 key, identical to
  * `tenzro_crypto::account_slot`:
- * `SHA-256("tenzro/account" ‖ 0x02 ‖ 0x40 ‖ x ‖ y)[..20]` followed by 12 zero
- * bytes. The address commits to the P-256 key only, so enrolling or rotating
- * the ML-DSA-65 key never moves an account.
+ * `SHA-256("tenzro/account" ‖ 0x03 ‖ vk)[..20]` followed by 12 zero bytes.
+ * The address commits to the ML-DSA-65 key only, so enrolling or replacing
+ * an SLH-DSA key never moves an account.
  */
-export async function accountAddress(p256PublicKey: Uint8Array): Promise<Uint8Array> {
-  if (p256PublicKey.length !== 64) {
-    throw new Error(`P-256 public key must be 64 bytes (x || y), got ${p256PublicKey.length}`);
+export async function accountAddress(mlDsaPublicKey: Uint8Array): Promise<Uint8Array> {
+  if (mlDsaPublicKey.length !== ML_DSA_65_PUBLIC_KEY_LEN) {
+    throw new Error(
+      `ML-DSA-65 public key must be ${ML_DSA_65_PUBLIC_KEY_LEN} bytes, got ${mlDsaPublicKey.length}`
+    );
   }
   const domain = new TextEncoder().encode("tenzro/account");
-  const preimage = new Uint8Array(domain.length + 2 + 64);
+  const preimage = new Uint8Array(domain.length + 1 + mlDsaPublicKey.length);
   preimage.set(domain, 0);
-  preimage[domain.length] = 2;
-  preimage[domain.length + 1] = 64;
-  preimage.set(p256PublicKey, domain.length + 2);
+  preimage[domain.length] = 3;
+  preimage.set(mlDsaPublicKey, domain.length + 1);
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", preimage));
   const slot = new Uint8Array(32);
   slot.set(digest.subarray(0, 20), 0);
@@ -96,23 +92,23 @@ export async function accountAddress(p256PublicKey: Uint8Array): Promise<Uint8Ar
 export const TRANSACTION_SIGNATURE_CONTEXT = new TextEncoder().encode("tenzro/tx");
 
 /**
- * The composite message representative both components sign, identical to
- * `tenzro_crypto::composite::message_representative`:
+ * The message representative every account leg signs, identical to
+ * `tenzro_crypto::account_signature::message_representative`:
  * `Prefix ‖ Label ‖ len(ctx) ‖ ctx ‖ SHA-512(message)`.
  */
-export async function compositeMessageRepresentative(
+export async function messageRepresentative(
   context: Uint8Array,
   message: Uint8Array
 ): Promise<Uint8Array> {
   const ph = new Uint8Array(await crypto.subtle.digest("SHA-512", message as BufferSource));
   const out = new Uint8Array(
-    COMPOSITE_PREFIX.length + COMPOSITE_LABEL_MLDSA65_P256.length + 1 + context.length + ph.length
+    SIGNATURE_PREFIX.length + LABEL_MLDSA65.length + 1 + context.length + ph.length
   );
   let off = 0;
-  out.set(COMPOSITE_PREFIX, off);
-  off += COMPOSITE_PREFIX.length;
-  out.set(COMPOSITE_LABEL_MLDSA65_P256, off);
-  off += COMPOSITE_LABEL_MLDSA65_P256.length;
+  out.set(SIGNATURE_PREFIX, off);
+  off += SIGNATURE_PREFIX.length;
+  out.set(LABEL_MLDSA65, off);
+  off += LABEL_MLDSA65.length;
   out[off] = context.length;
   off += 1;
   out.set(context, off);
@@ -122,31 +118,20 @@ export async function compositeMessageRepresentative(
 }
 
 /**
- * The JSON form of a composite signature, as `tenzro_sendRawTransaction`
- * takes it: the P-256 leg in raw or WebAuthn form, and the ML-DSA-65 leg when
- * present.
+ * The JSON form of an account signature, as `tenzro_sendRawTransaction`
+ * takes it: the ML-DSA-65 signature and, when present, the SLH-DSA leg.
  */
-export function compositeSignatureJson(
-  classical: ClassicalLeg,
-  mlDsa: Uint8Array | null
-): {
-  classical:
-    | { form: "raw"; signature: string }
-    | { form: "web_authn"; authenticator_data: string; client_data_json: string; signature: string };
-  pq?: string;
-} {
-  const sig: ReturnType<typeof compositeSignatureJson> = {
-    classical:
-      classical instanceof Uint8Array
-        ? { form: "raw", signature: hexEncode(classical) }
-        : {
-            form: "web_authn",
-            authenticator_data: hexEncode(classical.authenticatorData),
-            client_data_json: hexEncode(classical.clientDataJson),
-            signature: hexEncode(classical.signature),
-          },
-  };
-  if (mlDsa) sig.pq = hexEncode(mlDsa);
+export function accountSignatureJson(legs: AccountSignatureLegs): { ml_dsa: string; slh_dsa?: string } {
+  if (legs.mlDsa.length !== ML_DSA_65_SIGNATURE_LEN) {
+    throw new Error(`an ML-DSA-65 signature is ${ML_DSA_65_SIGNATURE_LEN} bytes, got ${legs.mlDsa.length}`);
+  }
+  const sig: { ml_dsa: string; slh_dsa?: string } = { ml_dsa: hexEncode(legs.mlDsa) };
+  if (legs.slhDsa) {
+    if (legs.slhDsa.length !== SLH_DSA_SIGNATURE_LEN) {
+      throw new Error(`an SLH-DSA signature is ${SLH_DSA_SIGNATURE_LEN} bytes, got ${legs.slhDsa.length}`);
+    }
+    sig.slh_dsa = hexEncode(legs.slhDsa);
+  }
   return sig;
 }
 
@@ -263,26 +248,25 @@ export class WalletClient {
   }
 
   /**
-   * Sign a TNZO transfer with a hardware {@link HybridSigner} and submit it
+   * Sign a TNZO transfer with a hardware {@link AccountSigner} and submit it
    * via `tenzro_sendRawTransaction`; the node never holds the key.
    *
-   * The account of the signer's P-256 key is the `from` account. This method
-   * fetches the nonce and chain id, builds the canonical `Transaction::hash()`
-   * preimage, has the hardware sign its composite representative, and
-   * submits the pre-signed transaction. The node requires the ML-DSA-65 leg
-   * when the account enrolled an ML-DSA-65 key.
+   * The account of the signer's ML-DSA-65 key is the `from` account. This
+   * method fetches the nonce and chain id, builds the canonical
+   * `Transaction::hash()` preimage, has the hardware sign its message
+   * representative, and submits the pre-signed transaction.
    *
    * @param value - amount in wei (smallest TNZO unit).
    * @returns The submitted transaction hash (64-char lowercase hex).
    */
   async sendSelfCustody(args: {
-    signer: HybridSigner;
+    signer: AccountSigner;
     to: Address;
     value: bigint;
     /**
-     * The account sent from, 20 or 32 bytes of hex: a passkey account whose
-     * keystore on chain links the signer's passkey. By default the account
-     * the signer's P-256 key names.
+     * The account sent from, 20 or 32 bytes of hex: an account whose
+     * keystore on chain holds the signer's key. By default the account the
+     * signer's ML-DSA-65 key names.
      */
     from?: Address;
     gasLimit?: number;
@@ -296,7 +280,7 @@ export class WalletClient {
      */
     acknowledgeRecipient?: string;
   }): Promise<string> {
-    const publicKey = args.signer.p256PublicKey();
+    const publicKey = args.signer.mlDsaPublicKey();
     let fromBytes = args.from === undefined ? await accountAddress(publicKey) : hexDecode(args.from);
     if (fromBytes.length === 20) {
       const slot = new Uint8Array(32);
@@ -348,8 +332,8 @@ export class WalletClient {
       validUntilMs,
       amountWei: args.value,
     });
-    const mPrime = await compositeMessageRepresentative(TRANSACTION_SIGNATURE_CONTEXT, hash);
-    const [p256Sig, mlDsaSig] = await args.signer.signComposite(mPrime);
+    const mPrime = await messageRepresentative(TRANSACTION_SIGNATURE_CONTEXT, hash);
+    const legs = await args.signer.signAccount(mPrime);
 
     return this.rpc.call<string>("tenzro_sendRawTransaction", {
       from: fromHex,
@@ -362,7 +346,7 @@ export class WalletClient {
       timestamp: timestampMs,
       valid_until: validUntilMs,
       public_key: hexEncode(publicKey),
-      signature: compositeSignatureJson(p256Sig, mlDsaSig),
+      signature: accountSignatureJson(legs),
     });
   }
 }

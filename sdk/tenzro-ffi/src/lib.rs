@@ -155,12 +155,12 @@ pub struct ProvenIdentity {
     pub did: String,
     /// `human`, `machine` or `institution`.
     pub identity_type: String,
-    /// The controller's public key.
+    /// The controller's ML-DSA-65 public key (1952 bytes).
     pub controller_key: Vec<u8>,
-    /// Key type of `controller_key`.
+    /// Key type of `controller_key`: `ML-DSA-65`.
     pub key_type: String,
-    /// The ML-DSA-65 verifying key; empty when the identity enrolled none.
-    pub ml_dsa_key: Vec<u8>,
+    /// The SLH-DSA-SHAKE-192s verifying key (required second leg of the identity root).
+    pub slh_dsa_key: Vec<u8>,
     /// Whether the identity is revoked.
     pub revoked: bool,
     /// Index of the checkpoint the answer is proven under.
@@ -180,7 +180,7 @@ impl From<identity::ProvenIdentity> for ProvenIdentity {
             identity_type: p.identity_type,
             controller_key: p.controller_key,
             key_type: p.key_type,
-            ml_dsa_key: p.ml_dsa_key,
+            slh_dsa_key: p.slh_dsa_key,
             revoked: p.revoked,
             checkpoint_index: p.checkpoint_index,
             checkpoint_time_ms: p.checkpoint_time_ms,
@@ -194,8 +194,6 @@ impl From<identity::ProvenIdentity> for ProvenIdentity {
 pub struct KeyEpoch {
     /// The key's version: 1 for the first, rising by one.
     pub version: u64,
-    /// The Ed25519 public key.
-    pub ed25519: Vec<u8>,
     /// The ML-DSA-65 public key.
     pub ml_dsa: Vec<u8>,
     /// Block time (ms) the chain recorded the key.
@@ -208,7 +206,6 @@ impl From<&identity::IdentityKeyEpoch> for KeyEpoch {
     fn from(k: &identity::IdentityKeyEpoch) -> Self {
         KeyEpoch {
             version: k.version,
-            ed25519: k.ed25519.to_vec(),
             ml_dsa: k.ml_dsa.clone(),
             effective_from_ms: k.effective_from_ms,
             compromised_from_ms: k.compromised_from_ms,
@@ -440,11 +437,11 @@ mod tests {
             did: DID.to_string(),
             identity_type: "human".into(),
             display_name: "A".into(),
-            controller_pubkey: vec![key; 65],
-            key_type: "P256".into(),
+            controller_pubkey: vec![key; 1952],
+            key_type: "ML-DSA-65".into(),
             wallet_id: "w".into(),
             wallet_address: Address::new([9; 32]),
-            pq_verifying_key: vec![key; 1952],
+            slh_dsa_verifying_key: vec![key; 48],
             metadata: Default::default(),
             proof: RegistrationProof::Hardware {
                 signature: Default::default(),
@@ -474,7 +471,6 @@ mod tests {
             let keys = serde_json::to_vec(&IdentityKeyHistory {
                 epochs: vec![identity::IdentityKeyEpoch {
                     version: 1,
-                    ed25519: [key; 32],
                     ml_dsa: vec![key; 1952],
                     effective_from_ms: checkpoint.timestamp_ms - 1_000,
                     compromised_from_ms: None,
@@ -570,8 +566,8 @@ mod tests {
             .resolve_identity(node.clone(), DID.into(), node.clock())
             .unwrap()
             .unwrap();
-        assert_eq!(id.controller_key, vec![1; 65]);
-        assert_eq!(id.ml_dsa_key, vec![1; 1952]);
+        assert_eq!(id.controller_key, vec![1; 1952]);
+        assert_eq!(id.slh_dsa_key, vec![1; 48]);
         assert!(!id.revoked);
         assert_eq!(id.key_digest.len(), 32);
 
@@ -680,13 +676,24 @@ mod tests {
     }
 
     /// A transport that answers each call with the reply the fixture recorded.
+    /// Parameters are matched as JSON values: the order of an object's keys
+    /// depends on whether `serde_json` keeps insertion order in the build,
+    /// which other crates of a workspace build decide.
     struct Replay(Vec<Value>);
 
     impl Transport for Replay {
         fn call(&self, method: String, params_json: String) -> Result<String, TransportError> {
+            let asked: Option<Value> = serde_json::from_str(&params_json).ok();
             self.0
                 .iter()
-                .find(|c| c["method"] == method.as_str() && c["params"] == params_json.as_str())
+                .find(|c| {
+                    c["method"] == method.as_str()
+                        && asked.is_some()
+                        && c["params"]
+                            .as_str()
+                            .and_then(|p| serde_json::from_str::<Value>(p).ok())
+                            == asked
+                })
                 .and_then(|c| c["result"].as_str())
                 .map(str::to_string)
                 .ok_or_else(|| TransportError::Failed {
@@ -731,7 +738,7 @@ mod tests {
                 "identity_type": id.identity_type,
                 "key_type": id.key_type,
                 "controller_key": hex::encode(&id.controller_key),
-                "ml_dsa_key": hex::encode(&id.ml_dsa_key),
+                "slh_dsa_key": hex::encode(&id.slh_dsa_key),
                 "revoked": id.revoked,
                 "checkpoint_index": id.checkpoint_index,
                 "key_digest": hex::encode(&id.key_digest),
@@ -740,7 +747,6 @@ mod tests {
             "key_history": {
                 "keys": history.epochs().len(),
                 "version": key.version,
-                "ed25519": hex::encode(&key.ed25519),
                 "effective_from_ms": key.effective_from_ms,
                 "sequence": history.sequence(),
                 "head": hex::encode(history.head()),

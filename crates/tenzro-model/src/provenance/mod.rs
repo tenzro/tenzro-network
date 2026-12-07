@@ -145,14 +145,14 @@ pub type SharedProvenanceSigner = Arc<dyn ProvenanceSigner>;
 /// types.
 #[derive(Debug, thiserror::Error)]
 pub enum ProvenanceError {
-    /// The signer's underlying crypto primitive (e.g. Ed25519) failed.
+    /// The signer's underlying crypto primitive (ML-DSA-65) failed.
     #[error("Provenance signature error: {0}")]
     SignatureFailure(String),
     /// The provenance manifest's signature did not verify against the
     /// embedded public key + canonical preimage.
     #[error("Provenance signature verification failed")]
     VerificationFailed,
-    /// The signer key type is not the supported algorithm (`ecdsa-p256`).
+    /// The signer key type is not the supported algorithm (`ml-dsa-65`).
     #[error("Unsupported signature algorithm: {0}")]
     UnsupportedAlgorithm(String),
     /// The manifest's `content_hash` does not match the SHA-256 of the
@@ -183,11 +183,14 @@ pub fn verify_manifest(manifest: &ContentProvenanceManifest) -> Result<(), Prove
         ));
     }
     let preimage = manifest.canonical_preimage();
-    if tenzro_device_key::signer::verify_p256(
+    if tenzro_crypto::verify_ml_dsa_component(
         &manifest.signer_public_key,
+        tenzro_crypto::SignatureContext::ContentProvenance,
         &preimage,
         &manifest.signature,
-    ) {
+    )
+    .is_ok()
+    {
         Ok(())
     } else {
         Err(ProvenanceError::VerificationFailed)
@@ -196,7 +199,7 @@ pub fn verify_manifest(manifest: &ContentProvenanceManifest) -> Result<(), Prove
 
 /// Verify every field of a provider-attached response manifest: the content
 /// hash must match the actual output bytes, the model id must match the
-/// routed request, the manifest must be signed by the P-256 leg of
+/// routed request, the manifest must be signed by the ML-DSA-65 key of
 /// `registered` (the hardware identity key registered for the provider's
 /// machine DID), and the signature must verify. A provider with no
 /// registered key cannot attach a verifiable manifest: `None` is refused.
@@ -204,7 +207,7 @@ pub fn verify_response_manifest(
     manifest: &ContentProvenanceManifest,
     output: &[u8],
     model_id: &str,
-    registered: Option<&tenzro_crypto::composite::CompositePublicKey>,
+    registered: Option<&tenzro_crypto::account_signature::AccountPublicKey>,
 ) -> Result<(), ProvenanceError> {
     if manifest.content_hash != hash_content(output) {
         return Err(ProvenanceError::ContentHashMismatch);
@@ -216,7 +219,7 @@ pub fn verify_response_manifest(
         });
     }
     let registered = registered.ok_or(ProvenanceError::KeyMismatch)?;
-    if manifest.signer_public_key.strip_prefix(&[0x04]) != Some(registered.p256.as_slice()) {
+    if manifest.signer_public_key != registered.ml_dsa {
         return Err(ProvenanceError::KeyMismatch);
     }
     verify_manifest(manifest)

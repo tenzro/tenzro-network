@@ -19,7 +19,7 @@ struct GenesisFile {
 struct Validator {
     address: String,
     ml_dsa_public_key: String,
-    p256_public_key: String,
+    slh_dsa_public_key: String,
     node_key: String,
     stake: u64,
 }
@@ -46,11 +46,16 @@ pub fn committee_root_of(genesis: &str) -> Result<[u8; 32]> {
         .validators
         .iter()
         .map(|v| {
-            let key = ValidatorPublicKey::new(
-                bytes("ml_dsa_public_key", &v.ml_dsa_public_key)?,
-                bytes("p256_public_key", &v.p256_public_key)?,
-            )
+            let key = ValidatorPublicKey::new(bytes("ml_dsa_public_key", &v.ml_dsa_public_key)?)
             .map_err(|e| anyhow!("genesis validator {}: {e}", v.address))?;
+            if bytes("slh_dsa_public_key", &v.slh_dsa_public_key)?.len()
+                != tenzro_crypto::slh_dsa::SLH_DSA_PK_LEN
+            {
+                return Err(anyhow!(
+                    "genesis validator {}: slh_dsa_public_key must be 48 bytes",
+                    v.address
+                ));
+            }
             Ok(ValidatorInfo::new(
                 Address::new(bytes32("address", &v.address)?),
                 key,
@@ -92,10 +97,10 @@ mod tests {
             let address = Address::new([party as u8 + 1; 32]);
             let node_key = [party as u8 + 101; 32];
             text.push_str(&format!(
-                "[[validators]]\naddress = \"0x{}\"\nml_dsa_public_key = \"{}\"\np256_public_key = \"{}\"\nnode_key = \"{}\"\nproof_of_possession = \"00\"\nstake = {stake}\n",
+                "[[validators]]\naddress = \"0x{}\"\nml_dsa_public_key = \"{}\"\nslh_dsa_public_key = \"{}\"\nnode_key = \"{}\"\nproof_of_possession = \"00\"\nstake = {stake}\n",
                 hex::encode(address.0),
                 hex::encode(&key.ml_dsa),
-                hex::encode(&key.p256),
+                hex::encode([party as u8 + 201; 48]),
                 hex::encode(node_key),
             ));
             infos.push(ValidatorInfo::new(address, key, node_key, *stake as u128));

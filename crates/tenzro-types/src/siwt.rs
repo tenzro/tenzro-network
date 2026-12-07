@@ -6,7 +6,7 @@
 //! structure to Tenzro identities: the message contains the requesting
 //! domain, the Tenzro address, a nonce, the chain id (the one the network's
 //! genesis sets, 133801 on the preview network), and an issued-at timestamp; the
-//! user signs it with their wallet's hybrid Ed25519+ML-DSA-65 key; and
+//! user signs it with their account's ML-DSA-65 key; and
 //! the verifier checks the signature against the registered identity.
 //!
 //! The message ABNF is byte-identical to EIP-4361 (so existing SIWE

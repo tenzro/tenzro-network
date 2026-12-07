@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    EmbedModelEntry, HfModelEntry, LicenseTier, MediaGenModelEntry, OmniModelEntry, OnnxAudioEntry,
+    EmbedModelEntry, HfModelEntry, LicenseTier, ModelArchitecture, MediaGenModelEntry, OmniModelEntry, OnnxAudioEntry,
     OnnxDetectionEntry, OnnxForecastEntry, OnnxSegmentationEntry, OnnxTextEmbeddingEntry,
     OnnxTextSegmentationEntry, OnnxVideoEntry, OnnxVisionEntry, TtsModelEntry,
 };
@@ -25,6 +25,9 @@ use crate::{
 pub enum ModelSpec {
     /// A GGUF language model served by the llama.cpp engine.
     Gguf(HfModelEntry),
+    /// A GGUF in the layout the Praecise engine's ds4 backend serves (Amazon
+    /// Ergo, with SSD expert streaming), not llama.cpp.
+    Ds4(HfModelEntry),
     /// A GGUF cross-encoder reranker served by the Praecise engine.
     Rerank(HfModelEntry),
     /// A GGUF decision model (typed questions answered in one forward pass)
@@ -47,6 +50,35 @@ pub enum ModelSpec {
     /// Image, video and 3D generation, in the node's process on the Praecise
     /// diffusion engine.
     MediaGen(MediaGenModelEntry),
+    /// A safetensors checkpoint no engine on this release loads. It is listed
+    /// and pinned so operators can fetch and verify the weights, and served
+    /// by an external vLLM or SGLang operator through the connector; a node
+    /// never serves it itself.
+    Safetensors(SafetensorsModelEntry),
+}
+
+/// A safetensors language-model checkpoint served by an external operator.
+///
+/// The files are the entry's `components`, all hub files at one commit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SafetensorsModelEntry {
+    pub id: String,
+    pub name: String,
+    pub family: String,
+    /// Hugging Face repository the checkpoint is published in.
+    pub hf_repo: String,
+    pub parameters: String,
+    pub architecture: ModelArchitecture,
+    pub context_length: u32,
+    /// Weight precision, as the checkpoint's config names it (`MXFP4`).
+    pub quantization: String,
+    /// Total size of the weight shards in bytes.
+    pub size_bytes: u64,
+    /// Accelerator memory, in GB, the full checkpoint needs.
+    pub min_accelerator_gb: u32,
+    pub description: String,
+    /// Why no node serves it: the external operator that does.
+    pub served_by: String,
 }
 
 /// What runs a catalog entry on this release.
@@ -63,6 +95,10 @@ pub enum Loader {
     Planned,
     /// Nothing loads the entry; the reason says why.
     Missing(String),
+    /// No engine on this release loads the entry on purpose: an external
+    /// operator serves it through the connector, and a node refuses to serve
+    /// it. The text names that operator.
+    External(String),
 }
 
 impl ModelSpec {
@@ -71,7 +107,10 @@ impl ModelSpec {
     /// family; [`Loader::Missing`] means no engine on this release loads it.
     pub fn loader(&self) -> Loader {
         match self {
-            ModelSpec::Gguf(e) | ModelSpec::Rerank(e) | ModelSpec::Decision(e) => {
+            ModelSpec::Gguf(e)
+            | ModelSpec::Ds4(e)
+            | ModelSpec::Rerank(e)
+            | ModelSpec::Decision(e) => {
                 match e.architecture.engine_architectures() {
                     Ok(archs) => Loader::Engine(archs),
                     Err(why) => Loader::Missing(format!("architecture {}: {why}", e.architecture)),
@@ -93,6 +132,7 @@ impl ModelSpec {
                 crate::MediaGenStatus::Native => Loader::Media,
                 crate::MediaGenStatus::Planned => Loader::Planned,
             },
+            ModelSpec::Safetensors(e) => Loader::External(e.served_by.clone()),
             ModelSpec::OnnxVision(_)
             | ModelSpec::OnnxForecast(_)
             | ModelSpec::OnnxTextEmbedding(_)
@@ -106,7 +146,10 @@ impl ModelSpec {
 
     pub fn id(&self) -> &str {
         match self {
-            ModelSpec::Gguf(e) | ModelSpec::Rerank(e) | ModelSpec::Decision(e) => &e.id,
+            ModelSpec::Gguf(e)
+            | ModelSpec::Ds4(e)
+            | ModelSpec::Rerank(e)
+            | ModelSpec::Decision(e) => &e.id,
             ModelSpec::OnnxVision(e) => &e.id,
             ModelSpec::OnnxForecast(e) => &e.id,
             ModelSpec::OnnxTextEmbedding(e) => &e.id,
@@ -119,6 +162,7 @@ impl ModelSpec {
             ModelSpec::Omni(e) => &e.id,
             ModelSpec::OnnxVideo(e) => &e.id,
             ModelSpec::MediaGen(e) => &e.id,
+            ModelSpec::Safetensors(e) => &e.id,
         }
     }
 
@@ -126,6 +170,7 @@ impl ModelSpec {
     pub fn engine(&self) -> &'static str {
         match self {
             ModelSpec::Gguf(_) => "gguf",
+            ModelSpec::Ds4(_) => "ds4",
             ModelSpec::Rerank(_) => "rerank",
             ModelSpec::Decision(_) => "decision",
             ModelSpec::OnnxVision(_) => "onnx-vision",
@@ -140,6 +185,7 @@ impl ModelSpec {
             ModelSpec::Omni(_) => "omni",
             ModelSpec::OnnxVideo(_) => "onnx-video",
             ModelSpec::MediaGen(_) => "media-gen",
+            ModelSpec::Safetensors(_) => "safetensors",
         }
     }
 
@@ -152,6 +198,7 @@ impl ModelSpec {
     /// completion tokens.
     pub fn billed_on(&self) -> &'static [&'static str] {
         match self {
+            ModelSpec::Ds4(_) => &["input_tokens", "output_tokens"],
             ModelSpec::Gguf(_) => &[
                 "input_tokens",
                 "output_tokens",
@@ -172,12 +219,16 @@ impl ModelSpec {
             ModelSpec::Omni(_) => &["input_tokens", "output_tokens", "audio_ms", "audio_out_ms"],
             ModelSpec::OnnxVideo(_) => &["video_ms", "frames"],
             ModelSpec::MediaGen(_) => &["pixel_steps"],
+            ModelSpec::Safetensors(_) => &["input_tokens", "output_tokens"],
         }
     }
 
     pub fn name(&self) -> &str {
         match self {
-            ModelSpec::Gguf(e) | ModelSpec::Rerank(e) | ModelSpec::Decision(e) => &e.name,
+            ModelSpec::Gguf(e)
+            | ModelSpec::Ds4(e)
+            | ModelSpec::Rerank(e)
+            | ModelSpec::Decision(e) => &e.name,
             ModelSpec::OnnxVision(e) => &e.name,
             ModelSpec::OnnxForecast(e) => &e.name,
             ModelSpec::OnnxTextEmbedding(e) => &e.name,
@@ -190,6 +241,7 @@ impl ModelSpec {
             ModelSpec::Omni(e) => &e.name,
             ModelSpec::OnnxVideo(e) => &e.name,
             ModelSpec::MediaGen(e) => &e.name,
+            ModelSpec::Safetensors(e) => &e.name,
         }
     }
 }
@@ -594,7 +646,7 @@ impl CatalogEntry {
     pub fn downloads(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
         match &self.model {
-            ModelSpec::Gguf(e) => {
+            ModelSpec::Gguf(e) | ModelSpec::Ds4(e) => {
                 out.extend(
                     e.download_files()
                         .into_iter()
@@ -695,6 +747,30 @@ impl CatalogEntry {
                     return Err(fail("a planned media entry has no engine revision".into()));
                 }
                 _ => {}
+            }
+        }
+        if let ModelSpec::Safetensors(m) = &self.model {
+            if self.components.is_empty()
+                || self
+                    .components
+                    .iter()
+                    .any(|c| c.repo != m.hf_repo || !matches!(c.source, Source::Hub { .. }))
+            {
+                return Err(fail(
+                    "a safetensors entry pins hub files of its own repository".into(),
+                ));
+            }
+            let weights: u64 = self
+                .components
+                .iter()
+                .filter(|c| c.path.ends_with(".safetensors"))
+                .map(|c| c.size)
+                .sum();
+            if weights != m.size_bytes {
+                return Err(fail(format!(
+                    "the safetensors shards total {weights} bytes, not {}",
+                    m.size_bytes
+                )));
             }
         }
         if self.gated && self.licence.governing().id.is_none() {
@@ -798,10 +874,24 @@ impl CatalogEntry {
         Ok(())
     }
 
-    /// The GGUF description, when the engine family is GGUF.
+    /// Why a node must not serve this entry itself, when an external operator
+    /// does: the serve path refuses with this text before it loads or
+    /// downloads anything. None for every entry a node may serve.
+    pub fn serve_refusal(&self) -> Option<String> {
+        match self.model.loader() {
+            Loader::External(by) => Some(format!(
+                "Model '{}' is served externally, not by this node: {by}",
+                self.id()
+            )),
+            _ => None,
+        }
+    }
+
+    /// The GGUF description, when the engine family serves a GGUF file:
+    /// llama.cpp's or the ds4 backend's.
     pub fn gguf(&self) -> Option<&HfModelEntry> {
         match &self.model {
-            ModelSpec::Gguf(e) => Some(e),
+            ModelSpec::Gguf(e) | ModelSpec::Ds4(e) => Some(e),
             _ => None,
         }
     }

@@ -71,7 +71,7 @@ pub(crate) async fn handle_mirror_settlement(
 ) -> Result<Value, JsonRpcError> {
     use tenzro_payments::settlement_mirror::{MirrorPlan, MirrorTarget};
 
-    let req: MirrorSettlementRequest = crate::passkey_rpc::parse_params(params)?;
+    let req: MirrorSettlementRequest = crate::custody_rpc::parse_params(params)?;
 
     let mut record = req.interaction;
     record

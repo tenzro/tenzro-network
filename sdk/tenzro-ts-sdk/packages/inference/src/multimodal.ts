@@ -36,12 +36,22 @@ export interface ForecastCatalogEntry {
   [k: string]: unknown;
 }
 
+/** Another series read beside a forecast's target. */
+export interface ForecastCovariate {
+  /** Its past, oldest first, aligned with the target's history at the newest sample. */
+  history: number[];
+  /** What is already known of it over the forecast steps, first step first; at most `horizon` values. */
+  future?: number[];
+}
+
 export interface ForecastParams extends TaskRouting {
   model_id: string;
   history: number[];
   horizon: number;
   quantiles?: number[];
   frequency_seconds?: number;
+  /** Covariates read beside the target, 16 at most. A model that does not read covariates refuses them. */
+  covariates?: ForecastCovariate[];
 }
 
 // ─── Vision encoders (CLIP / SigLIP2 / DINOv3) ───────────────────────────

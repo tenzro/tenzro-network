@@ -236,6 +236,10 @@ struct Proposal {
     proposed_cal: i64,
     stage: GovStage,
     retry_at_cal: i64,
+    /// Validators whose vote the chain applied.
+    voted: BTreeSet<u32>,
+    /// Calendar time each validator's vote was last sent.
+    vote_sent: BTreeMap<u32, i64>,
 }
 
 /// Calendar time after which an execute with no result is sent again.
@@ -1148,16 +1152,29 @@ impl World {
                 self.report.verifier_disagreements += 1;
             }
             Event::Unordered(p) => {
-                // The node puts these back in its mempool; here the sender
-                // times out and sends again, so its order is not its own.
+                // A halted core (the epoch it served is over) hands its part
+                // back, and the node keeps those transactions in its mempool
+                // to cut again once the next epoch runs: they go back to the
+                // front of this node's clients, in order. A part that came
+                // back for any other reason (too large) is lost to its
+                // sender, which then sends again from the chain's nonce.
+                let halted = self.nodes[i].core.as_ref().is_some_and(|c| c.is_halted());
+                let mut back: Vec<Envelope> = Vec::new();
                 for part in p.parts().unwrap_or_default() {
                     if let Ok(v) = bincode::deserialize::<Vec<Envelope>>(part) {
-                        for e in v {
-                            if let Some(s) = self.senders.get_mut(&e.tx.sender()) {
-                                s.disturbed = true;
-                            }
-                        }
+                        back.extend(v);
                     }
+                }
+                // Either way its senders' order is no longer one validator's:
+                // later transactions may have gone to another node meanwhile.
+                for e in &back {
+                    if let Some(s) = self.senders.get_mut(&e.tx.sender()) {
+                        s.disturbed = true;
+                    }
+                }
+                if halted {
+                    back.append(&mut self.nodes[i].clients);
+                    self.nodes[i].clients = back;
                 }
             }
         }
@@ -2475,16 +2492,7 @@ impl World {
                         p.stage = GovStage::Voting;
                         p.proposed_cal = cal;
                         self.report.governance.proposed += 1;
-                        let voters: Vec<u32> = self.active_honest();
-                        let id = r.output.clone();
-                        for v in voters {
-                            let id = id.clone();
-                            self.send_tx(v, |nonce| SimTx::Vote {
-                                from: v,
-                                proposal: id,
-                                nonce,
-                            });
-                        }
+                        self.send_votes();
                     } else {
                         let e = format!("{} proposal refused: {}", p.kind, r.error);
                         self.gov.failures.push(e);
@@ -2492,9 +2500,12 @@ impl World {
                     }
                 }
             }
-            SimTx::Vote { .. } => {
+            SimTx::Vote { from, .. } => {
                 if r.applied {
                     self.report.governance.votes += 1;
+                    if let Some(p) = self.gov.active.as_mut() {
+                        p.voted.insert(*from);
+                    }
                 }
             }
             SimTx::Execute { .. } => {
@@ -2513,6 +2524,19 @@ impl World {
                         (GovStage::Enacting | GovStage::Timelock { .. }, true) => {
                             *self.gov.kinds_done.entry(p.kind).or_default() += 1;
                             self.report.governance.enacted += 1;
+                            self.gov.active = None;
+                        }
+                        // The vote is closed and decided against: the chain will
+                        // answer every later execute the same way. It is an
+                        // outcome of the scenario, noted once, not an error to
+                        // retry (a payout from the treasury needs yes votes of
+                        // three quarters of all eligible stake).
+                        (GovStage::Closing | GovStage::Voting, false)
+                            if r.error.contains("did not pass") =>
+                        {
+                            self.gov
+                                .failures
+                                .push(format!("{} execute refused: {}", p.kind, r.error));
                             self.gov.active = None;
                         }
                         (stage, false) => {
@@ -2584,6 +2608,40 @@ impl World {
             .collect()
     }
 
+    /// Sends the vote of every active honest validator the chain has not
+    /// applied one for, again once a vote sent has had `GOV_RESEND_MS` and
+    /// no result: a vote that a busy sender or a lost batch dropped is sent
+    /// again, as a client that heard nothing would.
+    fn send_votes(&mut self) {
+        let cal = self.ledger.calendar_ms;
+        let Some((id, voted, sent)) = self
+            .gov
+            .active
+            .as_ref()
+            .and_then(|p| Some((p.id.clone()?, p.voted.clone(), p.vote_sent.clone())))
+        else {
+            return;
+        };
+        for v in self.active_honest() {
+            if voted.contains(&v) || sent.get(&v).is_some_and(|at| cal < at + GOV_RESEND_MS) {
+                continue;
+            }
+            let id = id.clone();
+            if sent.contains_key(&v) {
+                // The earlier vote never answered: the client gives up on it.
+                self.senders.remove(&v);
+            }
+            if self.send_tx(v, |nonce| SimTx::Vote {
+                from: v,
+                proposal: id,
+                nonce,
+            }) && let Some(p) = self.gov.active.as_mut()
+            {
+                p.vote_sent.insert(v, cal);
+            }
+        }
+    }
+
     fn governance(&mut self) {
         if self.cfg.workload.governance_every_days <= 0.0
             && self.cfg.workload.param_schedule.is_empty()
@@ -2629,6 +2687,8 @@ impl World {
                             proposed_cal: cal,
                             stage: GovStage::Proposing,
                             retry_at_cal: 0,
+                            voted: BTreeSet::new(),
+                            vote_sent: BTreeMap::new(),
                         });
                     }
                     return;
@@ -2678,17 +2738,35 @@ impl World {
                         proposed_cal: cal,
                         stage: GovStage::Proposing,
                         retry_at_cal: 0,
+                        voted: BTreeSet::new(),
+                        vote_sent: BTreeMap::new(),
                     });
                 }
             }
             Some((GovStage::Proposing, proposed, ..)) => {
                 if cal > proposed + 86_400_000 {
                     self.gov.failures.push("proposal never executed".into());
+                    // A scheduled change is proposed again: its day has
+                    // passed, and the sender that lost it is let go.
+                    if self
+                        .gov
+                        .active
+                        .as_ref()
+                        .is_some_and(|p| p.kind == "scheduled parameter")
+                    {
+                        self.gov.sched_idx = self.gov.sched_idx.saturating_sub(1);
+                    }
+                    if let Some(&from) = self.active_honest().first() {
+                        self.senders.remove(&from);
+                    }
                     self.gov.active = None;
                 }
             }
             Some((GovStage::Voting, proposed, retry, Some(id))) => {
                 let close = proposed + rules.voting_period_ms + rules.voting_period_ms / 10;
+                if cal < close {
+                    self.send_votes();
+                }
                 if cal >= close.max(retry) {
                     let Some(&from) = self.active_honest().first() else {
                         return;
@@ -2731,12 +2809,18 @@ impl World {
             // An execute sent to a proposer that then crashed never lands:
             // send it again after a while.
             Some((GovStage::Closing, _, resend, _)) if cal >= resend => {
+                if let Some(&from) = self.active_honest().first() {
+                    self.senders.remove(&from);
+                }
                 if let Some(p) = self.gov.active.as_mut() {
                     p.stage = GovStage::Voting;
                     p.retry_at_cal = 0;
                 }
             }
             Some((GovStage::Enacting, _, resend, _)) if cal >= resend => {
+                if let Some(&from) = self.active_honest().first() {
+                    self.senders.remove(&from);
+                }
                 if let Some(p) = self.gov.active.as_mut() {
                     p.stage = GovStage::Timelock { enact_after: cal };
                 }

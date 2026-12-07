@@ -94,11 +94,11 @@ pub struct OperatorApproval {
 pub struct MemberAcceptance {
     /// The accepting machine's DID.
     pub member_did: String,
-    /// The machine's hardware public key (uncompressed SEC1 P-256), the key
+    /// The machine's ML-DSA-65 public key, the key
     /// `member_did` derives from.
     #[serde(with = "hex_bytes")]
     pub public_key: Vec<u8>,
-    /// ECDSA P-256 over [`acceptance_digest`], raw `r || s`.
+    /// ML-DSA-65 over [`acceptance_digest`], account-owner context.
     #[serde(with = "hex_bytes")]
     pub signature: Vec<u8>,
 }

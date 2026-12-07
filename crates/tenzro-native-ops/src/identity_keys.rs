@@ -59,9 +59,6 @@ const EVENT_DOMAIN: &[u8] = b"tenzro/identity/event/v1";
 pub struct IdentityKeyEpoch {
     /// The key's version: 1 for the first, rising by one.
     pub version: u64,
-    /// The Ed25519 public key.
-    #[serde(with = "hex32")]
-    pub ed25519: [u8; 32],
     /// The ML-DSA-65 public key.
     #[serde(with = "hex_bytes")]
     pub ml_dsa: Vec<u8>,
@@ -137,9 +134,6 @@ pub enum IdentityKeyChange {
     Update {
         /// The version the key takes: one above the latest, or 1.
         version: u64,
-        /// The Ed25519 public key.
-        #[serde(with = "hex32")]
-        ed25519: [u8; 32],
         /// The ML-DSA-65 public key.
         #[serde(with = "hex_bytes")]
         ml_dsa: Vec<u8>,
@@ -177,13 +171,11 @@ impl IdentityKeyChange {
         match self {
             Self::Update {
                 version,
-                ed25519,
                 ml_dsa,
                 next_commitment,
             } => {
                 out.push(1);
                 out.extend_from_slice(&version.to_be_bytes());
-                out.extend_from_slice(ed25519);
                 out.extend_from_slice(&(ml_dsa.len() as u32).to_be_bytes());
                 out.extend_from_slice(ml_dsa);
                 match next_commitment {
@@ -296,7 +288,7 @@ pub fn delegation_revoked_slot(did: &str, delegation_id: &[u8; 32]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tenzro_types::account_signature::{ClassicalProof, CompositeSignature};
+    use tenzro_types::account_signature::AccountSignature;
     use tenzro_types::agent_terms::AgentTermsApproval;
 
     fn op(change: IdentityKeyChange) -> IdentityKeyOp {
@@ -307,10 +299,8 @@ mod tests {
             approval: AgentTermsApproval {
                 account: vec![1; 20],
                 nonce: [2; 16],
-                root_public_key: vec![3; 64],
-                signature: CompositeSignature::classical(ClassicalProof::Raw {
-                    signature: vec![4; 64],
-                }),
+                root_public_key: vec![3; 1952],
+                signature: AccountSignature::new(vec![4; 3309]),
             },
         }
     }
@@ -318,7 +308,6 @@ mod tests {
     fn update(version: u64, next: Option<[u8; 32]>) -> IdentityKeyChange {
         IdentityKeyChange::Update {
             version,
-            ed25519: [5; 32],
             ml_dsa: vec![6; ML_DSA_65_PUBLIC_KEY_LEN],
             next_commitment: next,
         }

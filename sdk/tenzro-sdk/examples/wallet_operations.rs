@@ -2,7 +2,7 @@
 //! transfer from it.
 //!
 //! A transfer is signed by the account's key in the machine's TPM or Secure
-//! Enclave: implement `HybridSigner` over that key (the `tenzro-device-key`
+//! Enclave: implement `AccountSigner` over that key (the `tenzro-device-key`
 //! crate reaches it) and pass it to `client.wallet().send_self_custody(..)`.
 //! The SDK never holds a private key. This example stops at the dry run,
 //! which needs no key: the node encodes the signing payload and the SDK

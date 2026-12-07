@@ -4,25 +4,25 @@ Permissionless Wallet System for Tenzro Network — Auto-Provisioned, Hardware-H
 
 ## Overview
 
-`tenzro-wallet` provisions permissionless wallets for the Tenzro Network blockchain. There is no custodian, no gatekeeper, and no protocol-held key: the classical signing key is held by the identity's own hardware and never leaves the device. The hardware root is the wallet. A wallet also carries the holder's ML-DSA-65 verifying key; the ML-DSA-65 signing key is derived on demand from the same hardware root and never stored. A wallet holds no secret of any kind.
+`tenzro-wallet` provisions permissionless wallets for the Tenzro Network blockchain. There is no custodian, no gatekeeper, and no protocol-held key. A wallet's key is ML-DSA-65 (FIPS 204): the signing seed is derived from the passkey's PRF output or sealed to the hardware root, derived on demand and never stored. The wallet carries only public keys: the ML-DSA-65 verifying key, which names the account, and the SLH-DSA-SHAKE-192s key when the holder has enrolled one. A wallet holds no secret of any kind.
 
-A wallet is always tied to an identity: a **human** signs with a passkey (WebAuthn / FIDO2), a **machine** signs with a TPM 2.0 or Apple Secure Enclave key. The private half of the classical key is generated and used only inside that hardware, so the node never holds signing material.
+A wallet is always tied to an identity: a **human** is rooted in a passkey (WebAuthn / FIDO2), a **machine** in a TPM 2.0 or Apple Secure Enclave. The node never holds signing material.
 
 ## Key Features
 
 - **Onboarding**: Auto-provisioned wallets with no seed phrases and no key ceremony — provision against an identity and start signing
-- **Hardware-Held Keys**: The classical signing key lives in the identity's hardware (passkey / TPM / Secure Enclave) and never enters process memory
-- **Hybrid PQ Signatures**: A wallet pairs the classical device leg with an ML-DSA-65 post-quantum leg, and the network requires both: an account with no ML-DSA-65 key enrolled signs nothing until it enrols one
+- **Hardware-Rooted Keys**: The ML-DSA-65 seed is derived from, or sealed to, the identity's hardware (passkey PRF / TPM / Secure Enclave); the wallet never holds it
+- **Post-Quantum Signatures**: A wallet signs with ML-DSA-65 alone; the account address derives from the ML-DSA-65 key, and an account may enrol an optional SLH-DSA second leg
 - **Multi-Asset Support**: TNZO, USDC, USDT, ETH, SOL, BTC, and custom assets
-- **Encrypted Storage**: Password-protected keystore for the wallet's public record (classical public key and ML-DSA-65 verifying key) using Argon2id (64MB memory, 3 iterations, parallelism 4) — the classical key is in hardware, not the keystore
+- **Encrypted Storage**: Password-protected keystore for the wallet's public record (ML-DSA-65 verifying key and optional SLH-DSA key) using Argon2id (64MB memory, 3 iterations, parallelism 4); no signing key is in the keystore
 - **Transaction Validation**: Chain ID, nonce, gas bounds, address checks, data size limits, memo validation, tx-type-specific rules
-- **Signature Verification**: Automatic post-signing cryptographic verification via `tenzro_crypto::signatures::verify()`
+- **Signature Verification**: Automatic post-signing verification via `tenzro_crypto::verify_account_signature`
 - **Transaction Builder**: Type-safe builder pattern with auto gas estimation per transaction type
 - **Nonce Management**: Per-address sequential nonces with replay protection, on-chain sync support
 - **Transaction History**: Full lifecycle tracking (Created → Pending → Confirmed → Finalized/Failed/Dropped), filtering, pagination
 - **Address Book**: Contact management with name resolution, tag filtering, persistent JSON storage
 - **State Sync**: Pluggable `ChainStateProvider` trait for on-chain balance/nonce synchronization, with `TenzroRpcChainProvider` against a live node and `LocalStateProvider` for offline use
-- **Self-Custodial Signing**: native transactions signed with the device-bound key, so the node never holds signing material
+- **Self-Custodial Signing**: native transactions signed with the holder's ML-DSA-65 key, so the node never holds signing material
 - **Hardware Signers**: `PluggableSigner` trait abstracting Ledger, Trezor, GridPlus Lattice1, and YubiKey behind a public key plus a signature over a 32-byte hash
 - **Key Zeroization**: Sensitive key material zeroized on drop via `zeroize` crate
 
@@ -30,18 +30,18 @@ A wallet is always tied to an identity: a **human** signs with a passkey (WebAut
 
 ### Permissionless Wallet Model
 
-Each wallet is bound to an identity, and the classical key is held by that identity's hardware:
+Each wallet is bound to an identity:
 
 - **Identity Binding**: A `WalletIdentity` is either `Human` (passkey / WebAuthn) or `Machine` (TPM 2.0 / Apple Secure Enclave). The wallet cannot exist without one.
-- **Hardware-Held Classical Key**: The classical private key is generated and used inside the identity's secure element. The `Wallet` type deliberately holds only the classical *public* key — there is no secret half to reconstruct and nothing to distribute.
-- **Hybrid Legs**: Alongside the hardware classical leg, a `HybridSigner` bound to the wallet produces an ML-DSA-65 signature from a key derived on demand from the hardware root. Signing produces a `CompositeSignature` carrying both legs.
-- **Signature Output**: A standard 64-byte Ed25519 signature (or secp256k1, per key type) from the device key, verified under the identity's public key, plus the ML-DSA-65 leg.
-- **Security**: The network / node never holds the signing key. Compromising the node cannot forge signatures because the private half never leaves the hardware root.
+- **Public Keys Only**: The `Wallet` type holds an `AccountPublicKey` (ML-DSA-65 verifying key, optional SLH-DSA key). There is no secret half to reconstruct and nothing to distribute. The address is the account the ML-DSA-65 key names: the first 20 bytes of SHA-256 of `"tenzro/account" || 0x03 || vk`, padded to 32.
+- **Account Signature**: An `AccountSigner` bound to the wallet produces the ML-DSA-65 signature from a seed derived from the passkey's PRF output or sealed to the hardware root. Signing produces an `AccountSignature`. The signed message is FIPS 204 context-bound (`TenzroSignature2026` domain, SHA-512 prehash, context such as `TENZRO-MLDSA65-SHA512`).
+- **Optional SLH-DSA leg**: An account may enrol an SLH-DSA-SHAKE-192s key; once enrolled, signatures from that account must carry both legs.
+- **Security**: The network / node never holds the signing key. Compromising the node cannot forge signatures.
 
 ### Components
 
 - **WalletService**: Main service for wallet operations (provision, sign, balance)
-- **HybridSigner** (`tenzro_crypto`): The signing seam over the hardware-held key; the wallet holds only public keys and signatures come from a signer bound to it
+- **AccountSigner** (`tenzro_crypto`): The signing seam over the holder's ML-DSA-65 key (and SLH-DSA key when enrolled); the wallet holds only public keys and signatures come from a signer bound to it
 - **TransactionValidator**: Validates transactions against security policies
 - **TransactionBuilder**: Type-safe transaction construction with validation
 - **NonceManager**: Per-address nonce tracking with replay protection
@@ -66,18 +66,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Create wallet service
     let service = TenzroWalletService::new()?;
 
-    // Bind the wallet to an identity. A human signs with a passkey;
-    // a machine signs with a TPM 2.0 / Secure Enclave key. The classical
-    // public key comes from the identity's hardware.
-    let identity = WalletIdentity::human(credential_id, passkey_public_key)?;
+    // Bind the wallet to an identity. A human is rooted in a passkey;
+    // a machine in a TPM 2.0 / Secure Enclave. `account_public_key` is the
+    // holder's ML-DSA-65 verifying key (an `AccountPublicKey`).
+    let identity = WalletIdentity::human(credential_id, account_public_key)?;
 
-    // Auto-provision a permissionless wallet. The service mints only the
-    // public keys; every secret stays in hardware.
+    // Auto-provision a permissionless wallet. It holds public keys only;
+    // every secret stays with the holder.
     let wallet = service.provision_wallet(identity).await?;
 
     println!("Wallet ID: {}", wallet.wallet_id);
     println!("Address: {}", wallet.address);
-    println!("Key type: {:?}", wallet.key_type());
 
     Ok(())
 }
@@ -95,7 +94,7 @@ use tenzro_types::primitives::Address;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let service = TenzroWalletService::new()?;
-    let identity = WalletIdentity::human(credential_id, passkey_public_key)?;
+    let identity = WalletIdentity::human(credential_id, account_public_key)?;
     let wallet = service.provision_wallet(identity).await?;
 
     // Build a validated transfer transaction
@@ -106,10 +105,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .transfer(1000)
         .build_validated()?;
 
-    // Sign (validates, produces the hybrid signature over the hardware
-    // classical leg + ML-DSA-65 leg, and verifies it)
+    // Sign (validates, signs with the wallet's bound AccountSigner, and verifies)
     let signature = service.sign_transaction(&wallet.wallet_id, &tx).await?;
-    println!("Signature: {} bytes", signature.len());
+    println!("ML-DSA-65 signature: {} bytes", signature.ml_dsa.len());
 
     Ok(())
 }
@@ -126,7 +124,7 @@ use tenzro_types::asset::AssetId;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let service = TenzroWalletService::new()?;
-    let identity = WalletIdentity::human(credential_id, passkey_public_key)?;
+    let identity = WalletIdentity::human(credential_id, account_public_key)?;
     let wallet = service.provision_wallet(identity).await?;
 
     // Check TNZO balance
@@ -137,27 +135,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-### Key Type Selection
+### Externally Held Signers
 
-```jsonc
-// JSON-RPC: provision a wallet with an Ed25519 device key
-
-// ...or a secp256k1 device key
-```
-
-The returned wallet's `key_type()` reflects the choice. Either way the classical private key is held by the identity's hardware; only the public halves are managed here.
-
-### Watch-Only Wallets
-
-A watch-only wallet tracks an address without a bound signer, so it cannot sign:
-
-```rust
-use tenzro_wallet::wallet::{Wallet, WalletId};
-
-// Address is derived from the classical public key exactly as for a signing wallet.
-let wallet = Wallet::new_watch_only(WalletId::new(), classical_public_key)?;
-assert!(wallet.is_watch_only());
-```
+`TenzroWalletService::provision_watch_only_wallet(signer)` provisions a wallet whose public keys are those of an `AccountSigner` the holder controls (for example one backed by a TPM or Secure Enclave). The wallet holds no secret; every signature is minted by that signer.
 
 ### Transaction History
 
@@ -201,7 +181,7 @@ let alice = book.find_by_name("Alice")?;
 ## Modules
 
 ### `wallet`
-Core wallet types including `Wallet` (hardware classical key + ML-DSA-65 verifying key), `WalletId`, and `WalletIdentity`. `Wallet::new(wallet_id, classical_public_key, pq_verifying_key)` builds a wallet that holds only public keys; signatures come from a `HybridSigner` bound to it.
+Core wallet types including `Wallet` (ML-DSA-65 account key, optional SLH-DSA key) and `WalletId`. `Wallet::new(wallet_id, public_key)` builds a wallet that holds only public keys; signatures come from an `AccountSigner` bound to it.
 
 ### `identity_binding`
 `WalletIdentity` — `Human { credential_id, public_key }` (passkey / WebAuthn) and `Machine { machine_id, public_key }` (TPM 2.0 / Apple Secure Enclave). A wallet is always bound to one.
@@ -228,7 +208,7 @@ Multi-asset balance tracking with support for pending transactions.
 Asset registry managing supported assets and metadata.
 
 ### `keystore`
-Encrypted storage of each wallet's public record using the Argon2id KDF. The classical signing key is held in hardware and is not stored here.
+Encrypted storage of each wallet's public record using the Argon2id KDF. No signing key is stored here.
 
 ### `state_sync`
 On-chain balance/nonce synchronization via the `ChainStateProvider` trait, plus `LocalStateProvider` for offline use.
@@ -240,7 +220,7 @@ On-chain balance/nonce synchronization via the `ChainStateProvider` trait, plus 
 `PluggableSigner` — the hardware-signer seam for advanced custody. Ledger and Trezor speak APDU over HID, GridPlus Lattice1 a REST API, YubiKey FIDO2/CTAP; the trait reduces all of them to `device_kind()`, `public_key()`, `sign_hash(hash)`, and an optional `attest()`, so the rest of the wallet and the on-chain hardware validator module deal only with a public key and a signature over a 32-byte hash. `GenericSigner` covers backends with no device-specific protocol; `HardwareDeviceKind` and `HardwareAttestation` carry the device identifier and its attestation.
 
 ### `service`
-Main `WalletService` implementation with all wallet operations. `provision_wallet(identity)` binds a wallet to the identity's hardware-held classical key and mints no key.
+Main `WalletService` implementation with all wallet operations. `provision_wallet(identity)` binds a wallet to the identity's public keys and mints no key.
 
 ### `traits`
 Core `WalletService` trait defining the wallet interface.
@@ -251,8 +231,8 @@ Core `WalletService` trait defining the wallet interface.
 ## Default Configuration
 
 - **Identity**: Human (passkey / WebAuthn) or Machine (TPM 2.0 / Apple Secure Enclave) — mandatory
-- **Classical Key**: Hardware-held, Ed25519 by default (secp256k1 selectable), private half never leaves the device
-- **Signature Scheme**: Hardware classical leg, plus the ML-DSA-65 post-quantum leg where the account has enrolled one
+- **Account Key**: ML-DSA-65; the seed is derived from the passkey PRF or sealed to the hardware root
+- **Signature Scheme**: ML-DSA-65 (FIPS 204); SLH-DSA-SHAKE-192s as an additional leg once the account has enrolled one
 - **Default Assets**: TNZO, USDT, USDC, ETH, SOL, BTC
 - **Keystore**: Argon2id with 64MB memory, 3 iterations, parallelism 4
 - **Storage**: In-memory with an encrypted keystore for the wallets' public records
@@ -261,10 +241,10 @@ Core `WalletService` trait defining the wallet interface.
 
 ### Components
 
-- **Hardware-Held Classical Key**: Generated and used inside the identity's secure element (passkey / TPM / Secure Enclave); the node never holds the signing key
+- **Hardware-Rooted Key**: The ML-DSA-65 seed is derived from, or sealed to, the identity's hardware; the node never holds the signing key
 - **Keystore Encryption**: Argon2id KDF with 64MB memory cost, 3 iterations, parallelism 4, protecting the wallets' public records
 - **Transaction Validation**: Chain ID, nonce, gas bounds, address format checks, data size limits
-- **Signature Verification**: Automatic post-signing verification via `tenzro_crypto::signatures::verify()`
+- **Signature Verification**: Automatic post-signing verification via `tenzro_crypto::verify_account_signature`
 - **Key Zeroization**: Sensitive key material zeroized on drop
 - **Nonce Management**: Sequential per-address nonces with replay protection
 - **Balance Tracking**: Safe arithmetic with overflow checks
@@ -273,12 +253,12 @@ Core `WalletService` trait defining the wallet interface.
 
 ### 1. Provisioning
 ```
-User/machine presents identity → Auto-provision wallet bound to the identity's hardware key → Store encrypted keystore record
+User/machine presents identity → Auto-provision wallet bound to the identity's public keys → Store encrypted keystore record
 ```
 
 ### 2. Signing
 ```
-Transaction created → Validate → Sign classical leg in hardware (passkey / TPM / Secure Enclave) → Verify → Sign ML-DSA-65 leg with a key derived on demand → Hybrid signature
+Transaction created → Validate → Sign with the ML-DSA-65 key derived on demand (SLH-DSA leg too when enrolled) → Verify → AccountSignature
 ```
 
 ### 3. Balance Updates

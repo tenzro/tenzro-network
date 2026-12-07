@@ -594,8 +594,7 @@ pub(super) fn report_equivocation(
     if da == db {
         return Err(refuse("the two deliveries attest the same message"));
     }
-    // Both of the member's legs must be on both deliveries, so a forger of
-    // secp256k1 signatures alone cannot frame a member.
+    // The member's ML-DSA-65 signature must be on both deliveries.
     let seat_only = VerifierQuorum {
         set_index: 0,
         size: 1,
@@ -608,16 +607,9 @@ pub(super) fn report_equivocation(
             .iter()
             .chain(d.blessing.iter())
             .filter(|(addr, _)| *addr == member)
-            .copied()
-            .collect();
-        let pq: Vec<_> = d
-            .committee_pq
-            .iter()
-            .chain(d.blessing_pq.iter())
-            .filter(|(addr, _)| *addr == member)
             .cloned()
             .collect();
-        !tenzro_bridge::route::attestation::dual_signers(&seat_only, digest, &sigs, &pq).is_empty()
+        !tenzro_bridge::route::attestation::valid_signers(&seat_only, digest, &sigs).is_empty()
     };
     if !signed(&a, &da) || !signed(&b, &db) {
         return Err(refuse("the member's signature is not on both deliveries"));
@@ -670,8 +662,27 @@ mod tests {
         out
     }
 
+    /// The SLH-DSA-SHAKE-192s key of a test signer and its proof over
+    /// `digest`.
+    fn slh_dsa_leg(sk: &SigningKey, digest: &[u8; 32]) -> (Vec<u8>, Vec<u8>) {
+        let seed = |tag: u8| -> [u8; tenzro_crypto::slh_dsa::SLH_DSA_SEED_LEN] {
+            let mut input = sk.to_bytes().to_vec();
+            input.push(tag);
+            let h = tenzro_crypto::hash::keccak256(&input);
+            h.as_bytes()[..tenzro_crypto::slh_dsa::SLH_DSA_SEED_LEN]
+                .try_into()
+                .unwrap()
+        };
+        let k = tenzro_crypto::slh_dsa::SlhDsaSigningKey::from_seeds(&seed(1), &seed(2), &seed(3));
+        (
+            k.verifying_key_bytes().to_vec(),
+            k.sign(tenzro_types::token::BRIDGE_SIGNER_SLH_DSA_CONTEXT, digest)
+                .unwrap(),
+        )
+    }
+
     fn pq_leg(sk: &SigningKey, digest: &[u8; 32]) -> (Vec<u8>, Vec<u8>) {
-        let k = tenzro_bridge::route::attestation::testing::pq_key(&sk.to_bytes());
+        let k = tenzro_bridge::route::attestation::testing::ml_dsa_key(&sk.to_bytes());
         (
             k.verifying_key_bytes().to_vec(),
             k.sign(tenzro_types::token::BRIDGE_SIGNER_PQ_CONTEXT, digest),
@@ -725,6 +736,19 @@ mod tests {
         body: Vec<u8>,
         at: i64,
     ) -> Result<ExecutionResult> {
+        run_as(ex, state, from, selector, body, at, None).await
+    }
+
+    /// [`run`] for a transaction that carries `signature`.
+    async fn run_as(
+        ex: &NativeExecutor,
+        state: &mut StateAdapter,
+        from: &[u8],
+        selector: [u8; 4],
+        body: Vec<u8>,
+        at: i64,
+        signature: Option<tenzro_crypto::AccountSignature>,
+    ) -> Result<ExecutionResult> {
         let mut data = selector.to_vec();
         data.extend(body);
         let mut tx = VmTransaction::new(
@@ -739,7 +763,24 @@ mod tests {
             1337,
         );
         tx.block_timestamp_ms = Some(at);
+        tx.signature = signature;
         ex.execute_transaction(&tx, state).await
+    }
+
+    /// The signature of an account that holds an SLH-DSA key: both legs.
+    /// Admission verifies it; the executor reads only which legs it carries.
+    fn both_legs() -> tenzro_crypto::AccountSignature {
+        use tenzro_crypto::account_signature::testing::TestAccountSigner;
+        use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
+        static SIGNATURE: std::sync::OnceLock<tenzro_crypto::AccountSignature> =
+            std::sync::OnceLock::new();
+        SIGNATURE
+            .get_or_init(|| {
+                TestAccountSigner::with_slh_dsa(1)
+                    .sign(SignatureContext::Transaction, &[0x5a; 32])
+                    .unwrap()
+            })
+            .clone()
     }
 
     /// Bond `account` as an attestor whose bridge signer is `sk`, reading
@@ -766,10 +807,27 @@ mod tests {
         at: i64,
     ) {
         state.set_balance(account, 2 * stake);
+        run_as(
+            ex,
+            state,
+            account,
+            role_stake::SELECTOR_STAKE,
+            bond_op(account, sk, rpc, stake),
+            at,
+            Some(both_legs()),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// The bond of `stake` that registers `sk` as the bridge signer of
+    /// `account`.
+    fn bond_op(account: &[u8], sk: &SigningKey, rpc: &str, stake: u128) -> Vec<u8> {
         let digest = tenzro_types::token::bridge_signer_digest(account);
         let proof = sign(sk, &digest).to_vec();
         let (pq_public_key, pq_proof) = pq_leg(sk, &digest);
-        let op = StakeOp::Bond {
+        let (slh_dsa_public_key, slh_dsa_proof) = slh_dsa_leg(sk, &digest);
+        serde_json::to_vec(&StakeOp::Bond {
             role: NetworkRole::Attestor,
             amount: stake,
             capacity: StakeCapacity::BridgeSigner {
@@ -778,15 +836,48 @@ mod tests {
                 proof,
                 pq_public_key,
                 pq_proof,
+                slh_dsa_public_key,
+                slh_dsa_proof,
             },
-        };
-        run(
-            ex,
-            state,
-            account,
+        })
+        .unwrap()
+    }
+
+    /// A bridge signer registration is a root object: a bond whose
+    /// transaction carries no SLH-DSA signature of the account registers no
+    /// signer.
+    #[tokio::test]
+    async fn a_bridge_signer_bond_without_the_accounts_slh_dsa_signature_is_refused() {
+        let ex = NativeExecutor::new(crate::VmConfig::default()).unwrap();
+        let mut state = StateAdapter::new();
+        let stake = tenzro_types::constants::MIN_ATTESTOR_STAKE;
+        let account = [1u8; 32];
+        let sk = key(1);
+        state.set_balance(&account, 2 * stake);
+        let mut ml_dsa_only = both_legs();
+        ml_dsa_only.slh_dsa = None;
+        for signature in [None, Some(ml_dsa_only)] {
+            let err = run_as(
+                &ex,
+                &mut state,
+                &account,
+                role_stake::SELECTOR_STAKE,
+                bond_op(&account, &sk, "rpc", stake),
+                T0,
+                signature,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("SLH-DSA"), "{err}");
+        }
+        run_as(
+            &ex,
+            &mut state,
+            &account,
             role_stake::SELECTOR_STAKE,
-            serde_json::to_vec(&op).unwrap(),
-            at,
+            bond_op(&account, &sk, "rpc", stake),
+            T0,
+            Some(both_legs()),
         )
         .await
         .unwrap();
@@ -845,6 +936,7 @@ mod tests {
         state.set_balance(&[8u8; 32], 2 * floor);
         let stolen_digest = tenzro_types::token::bridge_signer_digest(&[1u8; 32]);
         let (stolen_pq_key, stolen_pq_proof) = pq_leg(&keys[0], &stolen_digest);
+        let (stolen_slh_dsa_key, stolen_slh_dsa_proof) = slh_dsa_leg(&keys[0], &stolen_digest);
         let stolen = StakeOp::Bond {
             role: NetworkRole::Attestor,
             amount: floor,
@@ -854,6 +946,8 @@ mod tests {
                 proof: sign(&keys[0], &stolen_digest).to_vec(),
                 pq_public_key: stolen_pq_key,
                 pq_proof: stolen_pq_proof,
+                slh_dsa_public_key: stolen_slh_dsa_key,
+                slh_dsa_proof: stolen_slh_dsa_proof,
             },
         };
         assert!(
@@ -935,7 +1029,7 @@ mod tests {
         let drawn = read_bridge_route(&state, BridgeRouteAdapter::Contract, "sui").unwrap();
         let member = drawn.verifiers.members[0].clone();
         let sk = keys.iter().find(|k| address(k) == member.address).unwrap();
-        let delivery = |body: &[u8], with_pq: bool| {
+        let delivery = |body: &[u8], with_ml_dsa: bool| {
             let mut d = Delivery {
                 dest_chain_id: 1337,
                 nonce: 5,
@@ -943,25 +1037,22 @@ mod tests {
                 body: body.to_vec(),
                 proof: Vec::new(),
                 committee: Vec::new(),
-                committee_pq: Vec::new(),
                 blessing: Vec::new(),
-                blessing_pq: Vec::new(),
             };
             let digest = attestation_digest(&drawn, &d);
-            d.committee.push((member.address, sign(sk, &digest)));
-            if with_pq {
-                let k = tenzro_bridge::route::attestation::testing::pq_key(&sk.to_bytes());
-                d.committee_pq
-                    .push(tenzro_bridge::route::attestation::testing::sign_pq(
-                        &k,
-                        member.address,
-                        &digest,
-                    ));
-            }
+            d.committee.push(if with_ml_dsa {
+                tenzro_bridge::route::attestation::testing::sign_member(
+                    &sk.to_bytes(),
+                    member.address,
+                    &digest,
+                )
+            } else {
+                (member.address, sign(sk, &digest).to_vec())
+            });
             d.encode()
         };
-        // Secp256k1 signatures alone do not convict a member: a forger of
-        // that leg could frame an honest one.
+        // A secp256k1 signature is not a member's signature: it convicts
+        // no one.
         let classical_only = tenzro_types::bridge_transfer::BridgeOp::ReportEquivocation {
             adapter: BridgeRouteAdapter::Contract,
             source_chain: "sui".into(),

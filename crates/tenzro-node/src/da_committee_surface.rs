@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use tenzro_consensus::EpochManager;
 use tenzro_crypto::batch::{RecordSignature, RecordSigner};
-use tenzro_crypto::composite::CompositePublicKey;
+use tenzro_crypto::account_signature::AccountPublicKey;
 use tenzro_iroh::{
     ALPN_DA_COMMITTEE, Endpoint, EndpointId, MAX_STORE_REQUEST, Reply, RequestHandler,
 };
@@ -215,7 +215,7 @@ impl CommitteeView for EpochManagerCommitteeView {
                 address: v.address,
                 public_key: crate::identity_bootstrap::registered_machine_key(
                     &self.registry,
-                    &v.public_key.p256,
+                    &v.public_key.ml_dsa,
                 ),
             })
             .collect()
@@ -231,7 +231,7 @@ pub struct IrohDaCommitteeSurface {
     endpoint: Endpoint,
     committee: Arc<dyn CommitteeView>,
     endpoints: MemberEndpoints,
-    local_key: CompositePublicKey,
+    local_key: AccountPublicKey,
 }
 
 impl IrohDaCommitteeSurface {
@@ -244,7 +244,7 @@ impl IrohDaCommitteeSurface {
         endpoint: Endpoint,
         committee: Arc<dyn CommitteeView>,
         endpoints: MemberEndpoints,
-        local_key: CompositePublicKey,
+        local_key: AccountPublicKey,
     ) -> Self {
         Self {
             endpoint,

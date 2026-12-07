@@ -32,6 +32,21 @@ const PATTERNS: &[&str] = &[
 
 /// (file relative to crates/, allowed count, reason)
 const ALLOWED: &[(&str, usize, &str)] = &[
+    // The SLH-DSA release key (FIPS 205): no TPM, Secure Enclave or passkey makes hash-based keys, so
+    // the release command writes it once to an owner-only file. It signs release documents only, as a
+    // second leg beside the hardware key. This entry stays until hardware can hold such keys.
+    (
+        "tenzro-cli/src/commands/release.rs",
+        3,
+        "release keys: the SLH-DSA key (no hardware makes FIPS 205 keys) and the ML-DSA-65 key, each written once to an owner-only file, sign release documents only",
+    ),
+    // The release transparency log's checkpoint key: a file key today.
+    // Migration work: move the checkpoint signature to the hardware batch signer, then remove this entry.
+    (
+        "tenzro-cli/src/commands/update/tlog.rs",
+        1,
+        "release-log checkpoint key: a file key until the checkpoint can be signed by the hardware batch signer (migration work)",
+    ),
     // Migration work: moves to the hardware batch signer, record type by record type.
     (
         "tenzro-node/src/tpm_key_holder.rs",
@@ -51,11 +66,6 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "tenzro-consensus/src/channel.rs",
         3,
         "one operation: x25519 EphemeralSecret, consumed by diffie_hellman, held only across the handshake",
-    ),
-    (
-        "tenzro-device-key/src/session.rs",
-        3,
-        "one operation: P-256 EphemeralSecret, consumed by the agreement, held only across the handshake",
     ),
     (
         "tenzro-device-key/src/envelope.rs",

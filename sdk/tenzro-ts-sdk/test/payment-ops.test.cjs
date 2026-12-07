@@ -43,7 +43,7 @@ test("send, refund and split submit signed Bridge and Payment transactions", asy
       return null;
     },
   };
-  const signer = { p256PublicKey: () => new Uint8Array(64).fill(7), signComposite: async () => { throw new Error("unreachable"); } };
+  const signer = { mlDsaPublicKey: () => new Uint8Array(1952).fill(7), signAccount: async () => { throw new Error("unreachable"); } };
   await assert.rejects(new sdk.BridgeClient(rpc).send(signer, "base", "0xabcd", 5n, "usdc"), /stop before signing/);
   await assert.rejects(new sdk.SettlementClient(rpc).refundPayment(signer, "ab".repeat(32), 5n), /stop before signing/);
   await assert.rejects(new sdk.SettlementClient(rpc).setPayeeSplit(signer, null), /stop before signing/);

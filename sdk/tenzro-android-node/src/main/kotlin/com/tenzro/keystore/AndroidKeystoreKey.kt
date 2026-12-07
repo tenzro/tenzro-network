@@ -27,6 +27,10 @@ enum class SecurityLevel { SOFTWARE, TRUSTED_ENVIRONMENT, STRONGBOX }
  * A P-256 key held by the Android Keystore under a label, and the label's
  * HMAC-SHA256 key, the derivation root the node derives its other keys from.
  *
+ * The P-256 key is hardware attestation evidence and an unseal key (ECDH);
+ * it is never Tenzro authority. The node's ML-DSA-65 account key is derived
+ * from the HMAC root, and that key is what signs.
+ *
  * Keys are made in StrongBox where the device has one, else in the trusted
  * environment; [securityLevel] says which the key got. The aliases are
  * `<label>#p256` and `<label>#hmac`; other key types under the same label use
@@ -124,7 +128,10 @@ class AndroidKeystoreKey private constructor(
     /** The public key, `0x04 || x || y` (65 bytes). */
     fun publicKey(): ByteArray = ecPublic().w.let { Encoding.uncompressed(it.affineX, it.affineY) }
 
-    /** ECDSA over a 32-byte SHA-256 prehash, `r || s` (64 bytes). */
+    /**
+     * ECDSA over a 32-byte SHA-256 prehash, `r || s` (64 bytes): attestation
+     * evidence or an external protocol's ES256 format, not Tenzro authority.
+     */
     fun signPrehash(hash: ByteArray): ByteArray {
         require(hash.size == 32) { "a prehash is 32 bytes" }
         val s = Signature.getInstance("NONEwithECDSA")
@@ -134,8 +141,9 @@ class AndroidKeystoreKey private constructor(
     }
 
     /**
-     * ECDH with [peer] (`0x04 || x || y`): the x-coordinate of the shared
-     * point (32 bytes). Android 12 (API 31) or later.
+     * ECDH with [peer] (`0x04 || x || y`) to unseal a secret to this device: the
+     * x-coordinate of the shared point (32 bytes). Not a key exchange between
+     * Tenzro parties, which is X25519 with ML-KEM-768. Android 12 (API 31) or later.
      */
     fun agree(peer: ByteArray): ByteArray {
         check(Build.VERSION.SDK_INT >= 31) { "key agreement in the Keystore needs Android 12 or later" }

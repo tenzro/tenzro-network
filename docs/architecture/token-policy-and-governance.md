@@ -85,16 +85,16 @@ account's identity is rooted in:
   `root_approval` is empty. A ballot signed by the validator's machine key
   is refused.
 - A validator whose identity is an autonomous machine
-  (`did:tenzro:machine:{id}`) is voted by its machine root: the hardware key
-  (TPM or Secure Enclave) its machine DID derives from, as the on-chain
+  (`did:tenzro:machine:{id}`) is voted by its machine root: the ML-DSA-65 machine key
+  (held by or sealed to its TPM or Secure Enclave) its machine DID derives from, as the on-chain
   identity registry binds it, approves exactly this ballot in
-  `root_approval`. The approval is a composite signature over the custody
+  `root_approval`. The approval is an ML-DSA-65 signature over the custody
   challenge digest for operation `governance_ballot` and target
   `proposal_id || vote || len || validator`, naming the validator account,
   under the account-owner context. It is checked by the same root
   verification as every other root approval (`verify_root_approval`): the
-  ML-DSA-65 key comes from chain state and is mandatory once enrolled, so
-  the P-256 leg alone does not pass. Any account may submit it and pay its
+  public key comes from chain state and the SLH-DSA-SHAKE-192s leg is
+  mandatory once enrolled. Any account may submit it and pay its
   gas. `tenzro governance vote --machine-root` signs it with the node's
   identity key and submits it from the node account; the SDKs build it
   with `machine_root_ballot` (Rust) and `machineRootBallot` (TypeScript).
@@ -152,7 +152,7 @@ step-up approval).
 - `typed_action_digest(tx)` in `tenzro-types` is SHA-256 of the canonical
   JSON `ActionPreimage`: domain, class, chain id, signer, nonce, gas,
   timestamps, the action as its transaction type encodes it, the custody
-  digest of every passkey approval it carries, and the hash of the
+  digest of every root approval it carries, and the hash of the
   post-quantum key. `Transaction::hash` returns it for these transactions,
   so it is the digest the VM verifies.
 - A privileged transaction carries no memo: no text supplied by the
@@ -171,7 +171,7 @@ step-up approval).
   (`TxKind` / `TX_KINDS`, one per `TransactionType` variant, held to it by
   `tenzro-types/tests/sdk_transaction_coverage.rs`) checks that the payload
   decodes to the transaction it built, recomputes the digest, and only then
-  signs with the caller's hybrid key. CLI `tenzro tx signing-payload`, MCP
+  signs with the caller's ML-DSA-65 key. CLI `tenzro tx signing-payload`, MCP
   `transaction_signing_payload`.
 
 ## Governance receipts and decisions on other chains

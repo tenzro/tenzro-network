@@ -40,7 +40,7 @@ use tenzro_iroh::{ALPN_AGENT_KEY, ALPN_AGENT_TOKEN, EndpointId, Reply, RequestHa
 pub use tenzro_types::agent_terms::{AgentAction, AgentTerms, ServingNode, TermsScope};
 
 use crate::node::TenzroNode;
-use crate::passkey_rpc::{
+use crate::custody_rpc::{
     CUSTODY_CHALLENGE_TTL_SECS, CreateCustodyChallengeRequest, CustodyAuthorization,
     CustodyOperation, decode_hex, require_account_control_detailed,
 };
@@ -50,7 +50,9 @@ use crate::rpc::JsonRpcError;
 pub const AGENT_SERVING_CAPABILITY: &str = "agent_serving";
 
 /// Domain of a serving node's statement about its agent key.
-const KEY_CERT_DOMAIN: &[u8] = b"tenzro/agent-key/v1";
+const KEY_CERT_DOMAIN: &[u8] = b"tenzro/agent-key/v2";
+/// FIPS 204 context of the machine key's signature binding a certifying TPM.
+const KEY_CERT_CONTEXT: &[u8] = b"tenzro/agent-key/machine-binding";
 
 /// Domain of the label a serving node derives its agent key from.
 const KEY_LABEL_DOMAIN: &[u8] = b"tenzro/agent-dpop";
@@ -375,10 +377,24 @@ fn take_part<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], String> {
     Ok(v)
 }
 
-/// Check a serving node's key: its TPM certified it with `TPM2_Certify`
-/// over this agent, this machine, this operator and this key, and the
-/// machine identity named in the entry vouches for that TPM's attestation
-/// key. The thumbprint must be the key's.
+/// The P-256 key a serving node's TPM holds for the agent, hex `x || y`,
+/// read from its key certification. DPoP proofs, HTTP message signatures and
+/// the agent's accounts on other chains verify under it: external formats,
+/// never Tenzro authority.
+pub(crate) fn external_key_hex(n: &ServingNode) -> Result<String, String> {
+    use tenzro_device_key::key_certification::KeyCertification;
+    let bytes = hex::decode(&n.key_certification).map_err(|_| "key_certification is not hex")?;
+    let (_, mut rest) = KeyCertification::from_bytes(&bytes)?;
+    Ok(hex::encode(take_part(&mut rest)?))
+}
+
+/// Check a serving node's keys. Its ML-DSA-65 key for the agent is the one
+/// that signs as the node. The evidence that the key lives on that machine
+/// is a `TPM2_Certify` by the machine's TPM of the P-256 key it holds for
+/// the agent, over this agent, this machine, this operator and the ML-DSA-65
+/// key, and the ML-DSA-65 signature of the machine identity named in the
+/// entry vouching for that TPM's attestation key. The thumbprint must be
+/// the certified P-256 key's (the key DPoP proofs are made with).
 ///
 /// The attestation key is trusted only as the key of a machine admitted on
 /// chain with a quote by it, whose endorsement certificate chains to a TPM
@@ -390,30 +406,32 @@ pub fn verify_certification(
     n: &ServingNode,
 ) -> Result<(), String> {
     use tenzro_device_key::key_certification::{KeyCertification, verify};
-    let key = hex::decode(&n.dpop_public_key).map_err(|_| "dpop_public_key is not hex")?;
-    if jkt_of(&key)? != n.dpop_jkt {
-        return Err("dpop_jkt is not the thumbprint of dpop_public_key".to_string());
+    let node_key = hex::decode(&n.node_public_key).map_err(|_| "node_public_key is not hex")?;
+    if node_key.len() != tenzro_crypto::pq::ML_DSA_65_VK_LEN {
+        return Err("node_public_key is not an ML-DSA-65 key".to_string());
     }
     let bytes = hex::decode(&n.key_certification).map_err(|_| "key_certification is not hex")?;
     let (tpm, mut rest) = KeyCertification::from_bytes(&bytes)?;
+    let xy = take_part(&mut rest)?;
     let machine_key = take_part(&mut rest)?;
     let machine_sig = take_part(&mut rest)?;
     if !rest.is_empty() {
         return Err("key_certification has trailing bytes".to_string());
     }
+    if jkt_of(xy)? != n.dpop_jkt {
+        return Err("dpop_jkt is not the thumbprint of the certified key".to_string());
+    }
     if tenzro_types::did_derivation::machine_did(machine_key) != n.machine_did {
         return Err("key_certification is bound by another machine".to_string());
     }
-    let msg = cert_message(agent_did, &n.machine_did, &n.operator_did, &key);
+    let msg = cert_message(agent_did, &n.machine_did, &n.operator_did, &node_key);
     let extra: [u8; 32] = Sha256::digest(&msg).into();
     let attestation_key = admitted_attestation_key(state, &n.machine_did, &tpm.ak_public)?;
-    verify(&tpm, &key, &extra, &attestation_key).map_err(|e| format!("TPM certification: {e}"))?;
+    verify(&tpm, xy, &extra, &attestation_key).map_err(|e| format!("TPM certification: {e}"))?;
     let mut binding = msg;
     binding.extend_from_slice(&tpm.ak_name()?);
-    if !tenzro_device_key::signer::verify_p256(machine_key, &binding, machine_sig) {
-        return Err("the machine does not vouch for the certifying TPM".to_string());
-    }
-    Ok(())
+    tenzro_crypto::pq::ml_dsa_verify(machine_key, KEY_CERT_CONTEXT, &binding, machine_sig)
+        .map_err(|_| "the machine does not vouch for the certifying TPM".to_string())
 }
 
 /// The attestation key `ak_public` names, when it is the key of a TPM the
@@ -515,26 +533,6 @@ fn pq_root() -> Result<tenzro_device_key::DerivationRoot, String> {
     Ok(root)
 }
 
-/// This node's ML-DSA-65 signature for `agent_did` over `digest`, when the
-/// agent's wallet requires the ML-DSA leg in `chain`; `None` otherwise.
-pub(crate) async fn agent_pq_leg(
-    chain: &dyn tenzro_vm::VmState,
-    agent_did: &str,
-    machine_did: &str,
-    digest: [u8; 32],
-) -> Result<Option<Vec<u8>>, String> {
-    let wallet = tenzro_types::agent_terms::agent_wallet(agent_did);
-    if !tenzro_vm::account_keys::pq_required(chain, &wallet) {
-        return Ok(None);
-    }
-    let (agent, machine) = (agent_did.to_string(), machine_did.to_string());
-    tokio::task::spawn_blocking(move || {
-        agent_node_pq_sign(&pq_root()?, &agent, &machine, &digest).map(Some)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
 /// `tenzro_agentNodePqKey { agent_did }`: this node's ML-DSA-65 key for the
 /// agent with its proof of possession, for the controller to put on chain
 /// in `AccountKeysOp::RequireAgentPqLeg`.
@@ -568,25 +566,37 @@ pub(crate) fn this_machine() -> Result<
     let machine_key = machine
         .public_key_sec1()
         .map_err(|e| format!("machine key: {e}"))?;
-    let machine_did = tenzro_types::did_derivation::machine_did(&machine_key);
+    let machine_did = crate::identity_bootstrap::machine_did()
+        .ok_or("this machine's identity key does not open")?;
     Ok((machine, machine_key, machine_did))
 }
 
-/// Answer an agent-key request from this machine's TPM. Blocking.
+/// Answer an agent-key request from this machine's hardware. Blocking.
 ///
-/// The key is a TPM primary derived from a label over the agent and this
-/// machine, so it is the same key after a restart and it never leaves the
-/// chip. The TPM certifies it; a machine that cannot produce that
-/// certification refuses to serve.
+/// The node's key for the agent is an ML-DSA-65 key derived from the
+/// hardware root under a label over the agent and this machine, so it is the
+/// same key after a restart and it exists only on this machine. The TPM
+/// holds a P-256 key under the same label (DPoP and other external formats)
+/// and certifies it over the ML-DSA-65 key; the machine identity key vouches
+/// for the certifying TPM. A machine that cannot produce that certification
+/// refuses to serve.
 pub fn answer_key_request(
     operator_did: Option<&str>,
     sealing_public_key: Option<tenzro_crypto::hybrid_seal::HybridPublicKey>,
     req: &AgentKeyRequest,
 ) -> Result<ServingNode, String> {
+    use tenzro_types::did_derivation::MACHINE_KEY_LABEL;
     let operator_did = operator_did.ok_or("this node has no operator identity")?;
-    let (machine, machine_key, machine_did) = this_machine()?;
+    let (_, _, machine_did) = this_machine()?;
     let label = key_label(&req.agent_did, &machine_did);
-    // The certification's statement covers the key itself, so the key is
+    let root = pq_root()?;
+    let node_key = root
+        .ml_dsa65_public(&label)
+        .map_err(|e| format!("agent key: {e}"))?;
+    let machine_key = root
+        .ml_dsa65_public(MACHINE_KEY_LABEL)
+        .map_err(|e| format!("machine key: {e}"))?;
+    // The certification's statement covers the node key, so the key is
     // derived first; creating a TPM primary is deterministic in the label.
     let agent_key =
         tenzro_device_key::signer::open_or_create(&label).map_err(|e| format!("agent key: {e}"))?;
@@ -594,7 +604,7 @@ pub fn answer_key_request(
         .public_key_sec1()
         .map_err(|e| format!("agent key: {e}"))?;
     let xy = &sec1[1..];
-    let msg = cert_message(&req.agent_did, &machine_did, operator_did, xy);
+    let msg = cert_message(&req.agent_did, &machine_did, operator_did, &node_key);
     let extra: [u8; 32] = Sha256::digest(&msg).into();
     let (certified_xy, tpm) =
         tenzro_device_key::key_certification::certify_local_key(&label, &extra)?;
@@ -603,18 +613,18 @@ pub fn answer_key_request(
     }
     let mut binding = msg;
     binding.extend_from_slice(&tpm.ak_name()?);
-    let machine_sig = machine
-        .sign(&binding)
+    let machine_sig = root
+        .ml_dsa65_sign(MACHINE_KEY_LABEL, KEY_CERT_CONTEXT, &binding)
         .map_err(|e| format!("machine key refused to sign: {e}"))?;
     let mut cert = tpm.to_bytes();
-    for part in [machine_key.as_slice(), machine_sig.as_slice()] {
+    for part in [xy, machine_key.as_slice(), machine_sig.as_slice()] {
         cert.extend_from_slice(&(part.len() as u32).to_be_bytes());
         cert.extend_from_slice(part);
     }
     Ok(ServingNode {
         machine_did,
         operator_did: operator_did.to_string(),
-        dpop_public_key: hex::encode(xy),
+        node_public_key: hex::encode(node_key),
         dpop_jkt: jkt_of(xy)?,
         key_certification: hex::encode(cert),
         sealing_public_key: sealing_public_key
@@ -900,7 +910,7 @@ fn controller_account(
         return Err(no_account());
     }
     let account = match tenzro_types::agent_terms::RootKind::of(controller_did) {
-        Some(tenzro_types::agent_terms::RootKind::Passkey) if identity.is_human() => identity
+        Some(tenzro_types::agent_terms::RootKind::Human) if identity.is_human() => identity
             .metadata
             .get("smart_account_address")
             .ok_or_else(no_account)
@@ -910,7 +920,7 @@ fn controller_account(
                 .ok_or_else(|| failed("chain state unavailable"))?;
             let xy =
                 tenzro_vm::native::machine_root_key(&chain, controller_did).map_err(refused)?;
-            tenzro_crypto::composite::account_slot(&xy).to_vec()
+            tenzro_crypto::account_signature::account_slot(&xy).to_vec()
         }
         _ => return Err(no_account()),
     };
@@ -936,7 +946,7 @@ fn existing_agent(node: &Arc<TenzroNode>, did: &str) -> Option<tenzro_identity::
 #[derive(Debug, Deserialize)]
 struct MachineRootAuthorization {
     challenge_id: String,
-    signature: tenzro_crypto::composite::CompositeSignature,
+    signature: tenzro_crypto::account_signature::AccountSignature,
 }
 
 /// The root's approval of `op` over `target` on `account`, from the
@@ -953,24 +963,16 @@ async fn approve_as_root(
     target: &[u8],
     params: &Value,
 ) -> Result<tenzro_types::agent_terms::AgentTermsApproval, JsonRpcError> {
-    use tenzro_crypto::composite::{ClassicalProof, CompositeSignature};
     use tenzro_types::agent_terms::{AgentTermsApproval, RootKind};
     let approval = match RootKind::of(controller_did) {
-        Some(RootKind::Passkey) => {
+        Some(RootKind::Human) => {
             let auth = parse_authorization(params)?;
             let a = require_account_control_detailed(node, account, op, target, Some(auth)).await?;
             AgentTermsApproval {
                 account: account.to_vec(),
                 nonce: a.nonce,
-                root_public_key: a.passkey_xy.to_vec(),
-                signature: CompositeSignature {
-                    classical: ClassicalProof::WebAuthn {
-                        authenticator_data: a.assertion.authenticator_data,
-                        client_data_json: a.assertion.client_data_json,
-                        signature: a.assertion.signature,
-                    },
-                    pq: a.ml_dsa_signature,
-                },
+                root_public_key: a.public_key,
+                signature: a.signature,
             }
         }
         Some(RootKind::Machine) => {
@@ -1157,7 +1159,6 @@ fn issue_challenge(
     let mut out = serde_json::json!({
         "challenge_id": challenge_id,
         "challenge_hex": format!("0x{}", hex::encode(digest)),
-        "webauthn_challenge": crate::passkey_rpc::custody_webauthn_challenge(&digest),
         "account_address": format!("0x{}", hex::encode(account)),
         "operation": op,
         "target_hex": format!("0x{}", hex::encode(target)),
@@ -1266,7 +1267,7 @@ fn machine_terms(
         serving_nodes: vec![ServingNode {
             machine_did: tenzro_types::did_derivation::machine_did(device_public_key),
             operator_did: controller_did.to_string(),
-            dpop_public_key: hex::encode(device_public_key),
+            node_public_key: hex::encode(device_public_key),
             dpop_jkt: String::new(),
             key_certification: String::new(),
             sealing_public_key: String::new(),
@@ -1593,7 +1594,7 @@ pub(crate) fn delegation_facts(
         agent_name: stored.terms.agent_name.clone(),
         controller_did: stored.terms.controller_did.clone(),
         root_kind: match stored.root {
-            tenzro_types::agent_terms::RootKind::Passkey => "passkey",
+            tenzro_types::agent_terms::RootKind::Human => "human",
             tenzro_types::agent_terms::RootKind::Machine => "machine",
         }
         .to_string(),
@@ -1631,7 +1632,7 @@ fn serving_key_listed(terms: &AgentTerms, public_key: &[u8], dpop_jkt: &str) -> 
         && terms
             .serving_nodes
             .iter()
-            .any(|n| n.dpop_jkt == jkt && hex::decode(&n.dpop_public_key).is_ok_and(|k| k == xy))
+            .any(|n| n.dpop_jkt == jkt)
 }
 
 /// The server name a delegated agent's terms pin this node's own MCP tools
@@ -1945,25 +1946,14 @@ pub(crate) async fn act_signed(
         }
         return Err(err);
     }
-    let label = key_label(&agent_did, &machine_did);
     let digest = action.digest();
+    let (agent, machine) = (agent_did.clone(), machine_did.clone());
     let signature = tokio::task::spawn_blocking(move || {
-        tenzro_device_key::signer::open_or_create(&label)
-            .and_then(|k| k.sign_prehash(&digest))
-            .map_err(|e| e.to_string())
+        agent_node_pq_sign(&pq_root()?, &agent, &machine, &digest)
     })
     .await
     .map_err(|e| failed(e.to_string()))?
     .map_err(|e| failed(format!("agent key: {e}")))?;
-    // The ML-DSA-65 signature follows the P-256 one when the agent's wallet
-    // requires that leg.
-    let mut signature = signature.to_vec();
-    if let Some(pq) = agent_pq_leg(chain, &agent_did, &machine_did, digest)
-        .await
-        .map_err(failed)?
-    {
-        signature.extend_from_slice(&pq);
-    }
     let tx = tenzro_types::TransactionType::AgentAct {
         action: action.clone(),
         signature,
@@ -2101,7 +2091,7 @@ pub(crate) async fn handle_sign_remote_action(
         "nonce": nonce,
         "digest": hex::encode(digest),
         "signature": hex::encode(signature.to_bytes()),
-        "public_key": format!("04{}", node_entry.dpop_public_key),
+        "public_key": format!("04{}", external_key_hex(node_entry).map_err(failed)?),
         "operator_did": node_entry.operator_did,
         "machine_did": machine_did,
         "needs_cosign": action.amount > grant.cosign_above,
@@ -2224,7 +2214,7 @@ pub(crate) async fn handle_sign_remote_channel_voucher(
         "cumulative_amount": cumulative.to_string(),
         "digest": hex::encode(digest),
         "signature": hex::encode(signature.to_bytes()),
-        "public_key": format!("04{}", node_entry.dpop_public_key),
+        "public_key": format!("04{}", external_key_hex(&node_entry).map_err(failed)?),
         "operator_did": node_entry.operator_did,
         "machine_did": machine_did,
     }))
@@ -2261,8 +2251,8 @@ fn parse_step_up(v: &Value) -> Result<tenzro_types::agent_terms::AgentTermsAppro
 
 /// What the root signs to approve `action` when its terms hold it for
 /// step-up: the custody challenge for `agent_step_up` over the action's
-/// digest. A passkey signs `webauthn_challenge`; a TPM or Secure Enclave
-/// signs `challenge_hex` under the account-owner context. The agent sends the
+/// digest. The root's ML-DSA-65 key signs `challenge_hex` under the
+/// account-owner context. The agent sends the
 /// action again, unchanged, with the approval as `step_up`. The data carries
 /// the whole held action as `action` (every field its digest covers: the
 /// serving machine, the taint flag, the amount, the counterparty, the calls),
@@ -2288,7 +2278,6 @@ fn step_up_challenge(chain_id: u64, action: &AgentAction) -> Value {
             "target": hex::encode(target),
             "chain_id": chain_id,
             "challenge_hex": hex::encode(challenge),
-            "webauthn_challenge": crate::passkey_rpc::custody_webauthn_challenge(&challenge),
             "action_nonce": action.nonce,
             "action": AgentAction { step_up: None, ..action.clone() },
         }
@@ -2351,7 +2340,7 @@ pub(crate) fn serving_provider_entries(node: &Arc<TenzroNode>) -> Vec<Value> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The key a node derives for an agent proves itself the way the chain
@@ -2422,7 +2411,6 @@ mod tests {
         };
         let (served, other) = (key(7), key(9));
         let mut t = terms();
-        t.serving_nodes[0].dpop_public_key = hex::encode(&served);
         t.serving_nodes[0].dpop_jkt = jkt_of(&served).unwrap();
         let jkt = jkt_of(&served).unwrap();
         assert!(serving_key_listed(&t, &served, &jkt));
@@ -2494,9 +2482,8 @@ mod tests {
     /// A serving node whose whole certification was made in software: an
     /// "attestation key" claiming every TPM attribute certifies the agent
     /// key, and a software machine key vouches for it.
-    fn software_certified_node(agent_did: &str) -> ServingNode {
+    pub(crate) fn software_certified_node(agent_did: &str) -> ServingNode {
         use p256::ecdsa::SigningKey;
-        use p256::ecdsa::signature::Signer;
         use p256::ecdsa::signature::hazmat::PrehashSigner;
         use tenzro_device_key::tpm_wire::*;
         let point = |k: &SigningKey| -> Vec<u8> {
@@ -2518,13 +2505,13 @@ mod tests {
         };
         let ak = SigningKey::from_slice(&[11u8; 32]).unwrap();
         let agent_key = SigningKey::from_slice(&[12u8; 32]).unwrap();
-        let machine = SigningKey::from_slice(&[13u8; 32]).unwrap();
-        let machine_sec1 = machine
-            .verifying_key()
-            .to_sec1_point(false)
-            .as_bytes()
+        let machine = tenzro_crypto::pq::MlDsaSigningKey::from_seed(&[13u8; 32]).unwrap();
+        let machine_vk = machine.verifying_key_bytes().to_vec();
+        let machine_did = tenzro_types::did_derivation::machine_did(&machine_vk);
+        let node_key = tenzro_crypto::pq::MlDsaSigningKey::from_seed(&[14u8; 32])
+            .unwrap()
+            .verifying_key_bytes()
             .to_vec();
-        let machine_did = tenzro_types::did_derivation::machine_did(&machine_sec1);
         let operator_did = "did:tenzro:human:op".to_string();
         let key = point(&agent_key);
 
@@ -2539,7 +2526,7 @@ mod tests {
         );
         let ak_name = parse_public(&ak_public).unwrap().name().unwrap();
         let key_name = parse_public(&key_public).unwrap().name().unwrap();
-        let msg = cert_message(agent_did, &machine_did, &operator_did, &key);
+        let msg = cert_message(agent_did, &machine_did, &operator_did, &node_key);
         let extra: [u8; 32] = Sha256::digest(&msg).into();
         let mut a = Writer::new();
         a.u32(TPM2_GENERATED_VALUE).u16(TPM2_ST_ATTEST_CERTIFY);
@@ -2562,16 +2549,16 @@ mod tests {
         };
         let mut binding = msg;
         binding.extend_from_slice(&ak_name);
-        let machine_sig: p256::ecdsa::Signature = machine.sign(&binding);
+        let machine_sig = machine.sign(KEY_CERT_CONTEXT, &binding);
         let mut cert = tpm.to_bytes();
-        for part in [machine_sec1.as_slice(), machine_sig.to_bytes().as_slice()] {
+        for part in [key.as_slice(), machine_vk.as_slice(), machine_sig.as_slice()] {
             cert.extend_from_slice(&(part.len() as u32).to_be_bytes());
             cert.extend_from_slice(part);
         }
         ServingNode {
             machine_did,
             operator_did,
-            dpop_public_key: hex::encode(&key),
+            node_public_key: hex::encode(&node_key),
             dpop_jkt: jkt_of(&key).unwrap(),
             key_certification: hex::encode(cert),
             ..Default::default()
@@ -2623,17 +2610,13 @@ mod tests {
             identity_type: "machine".into(),
             display_name: "machine root".into(),
             controller_pubkey: key.to_vec(),
-            key_type: "P-256".into(),
+            key_type: "ML-DSA-65".into(),
             wallet_id: String::new(),
             wallet_address: tenzro_types::primitives::Address::new([9u8; 32]),
-            pq_verifying_key: Vec::new(),
+            slh_dsa_verifying_key: Vec::new(),
             metadata,
             proof: tenzro_types::identity::RegistrationProof::Hardware {
-                signature: tenzro_types::account_signature::CompositeSignature::classical(
-                    tenzro_types::account_signature::ClassicalProof::Raw {
-                        signature: Vec::new(),
-                    },
-                ),
+                signature: tenzro_crypto::account_signature::AccountSignature::new(Vec::new()),
             },
         };
         state.set_storage(
@@ -2644,11 +2627,9 @@ mod tests {
     }
 
     fn machine_key() -> Vec<u8> {
-        p256::ecdsa::SigningKey::from_slice(&[13u8; 32])
+        tenzro_crypto::pq::MlDsaSigningKey::from_seed(&[13u8; 32])
             .unwrap()
-            .verifying_key()
-            .to_sec1_point(false)
-            .as_bytes()
+            .verifying_key_bytes()
             .to_vec()
     }
 
@@ -2670,8 +2651,8 @@ mod tests {
     /// that TPM certifies is accepted under the machine DID.
     #[test]
     fn after_attaching_its_attestation_a_root_certifies_its_serving_key() {
-        use p256::ecdsa::signature::hazmat::PrehashSigner;
-        use tenzro_crypto::composite::{SignatureContext, signing_digest};
+        use tenzro_crypto::account_signature::testing::TestAccountSigner;
+        use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
         use tenzro_vm::traits::VmState;
         let agent = "did:tenzro:agent:x";
         let n = software_certified_node(agent);
@@ -2704,21 +2685,16 @@ mod tests {
         let attestation = serde_json::to_string(&att).unwrap();
         let statement =
             tenzro_types::identity::attach_attestation_statement(&n.machine_did, &attestation);
-        let identity_key = p256::ecdsa::SigningKey::from_slice(&[13u8; 32]).unwrap();
-        let sig: p256::ecdsa::Signature = identity_key
-            .sign_prehash(&signing_digest(
-                SignatureContext::IdentityRegistration,
-                &statement,
-            ))
+        // The machine root's identity key is the ML-DSA-65 key of seed 13.
+        let identity_key = TestAccountSigner::new(13);
+        assert_eq!(identity_key.public_key().ml_dsa, machine_key());
+        let signature = identity_key
+            .sign(SignatureContext::IdentityRegistration, &statement)
             .unwrap();
         let op = tenzro_types::identity::AttachMachineAttestationOp {
             did: n.machine_did.clone(),
             attestation,
-            signature: tenzro_types::account_signature::CompositeSignature::classical(
-                tenzro_types::account_signature::ClassicalProof::Raw {
-                    signature: sig.to_bytes().to_vec(),
-                },
-            ),
+            signature,
         };
         tenzro_vm::native::machine_attestation::attach(
             &mut state,

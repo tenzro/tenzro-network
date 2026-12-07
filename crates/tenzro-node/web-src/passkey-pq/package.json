@@ -1,0 +1,16 @@
+{
+  "name": "tenzro-passkey-pq",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "vector": "esbuild entry.ts --bundle --format=esm --outfile=.vector-entry.mjs --log-level=error && node gen_vector.mjs vector.json && rm .vector-entry.mjs",
+    "build": "esbuild entry.ts --bundle --minify --format=iife --global-name=TenzroPq --target=es2022 --legal-comments=none --outfile=../../res/web/passkey_pq.js"
+  },
+  "dependencies": {
+    "@noble/hashes": "2.4.0",
+    "@noble/post-quantum": "0.7.1"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

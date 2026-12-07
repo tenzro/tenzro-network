@@ -5,8 +5,8 @@
 //! DID is controlled by a specific key, and how that is known. Every claim in
 //! it is re-checkable from the credential alone:
 //!
-//! - **The issuer.** The issuing node signs with a P-256 key held in its TPM
-//!   or Secure Enclave, and its issuer DID is the machine DID that key
+//! - **The issuer.** The issuing node signs with the ML-DSA-65 key held in or
+//!   sealed to its TPM or Secure Enclave, and its issuer DID is the machine DID that key
 //!   derives (`did:tenzro:machine:{f(key)}`). The key travels in the
 //!   credential, so a verifier checks the proof and the issuer DID with no
 //!   directory lookup.
@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use tenzro_device_key::HardwareSigner;
+use tenzro_crypto::account_signature::AccountSigner;
 
 use crate::data_integrity;
 use crate::node::TenzroNode;
@@ -59,10 +59,10 @@ fn refused(message: impl Into<String>) -> JsonRpcError {
 }
 
 /// The issuer DID a signing key derives.
-pub fn issuer_did(public_key_sec1: &[u8]) -> String {
+pub fn issuer_did(public_key: &[u8]) -> String {
     format!(
         "did:tenzro:machine:{}",
-        tenzro_types::did_derivation::machine_device_id(public_key_sec1)
+        tenzro_types::did_derivation::machine_device_id(public_key)
     )
 }
 
@@ -82,7 +82,7 @@ pub struct Subject<'a> {
 /// Refuses a subject whose binding does not hold: the credential would state
 /// something a verifier could not confirm.
 pub fn issue(
-    signer: &dyn HardwareSigner,
+    signer: &dyn AccountSigner,
     subject: &Subject<'_>,
     now: chrono::DateTime<chrono::Utc>,
     validity_secs: i64,
@@ -98,7 +98,7 @@ pub fn issue(
         ));
     }
     let validity = validity_secs.clamp(1, MAX_VALIDITY_SECS);
-    let public_key = signer.public_key_sec1().map_err(|e| e.to_string())?;
+    let public_key = signer.public_key().ml_dsa.clone();
     let issuer = issuer_did(&public_key);
     let method = format!("{issuer}#hardware-key");
     let evidence = match subject
@@ -125,7 +125,7 @@ pub fn issue(
         "type": ["VerifiableCredential", CREDENTIAL_TYPE],
         "issuer": {
             "id": issuer,
-            "publicKeyJwk": data_integrity::p256_jwk(&public_key),
+            "publicKeyJwk": data_integrity::ml_dsa_jwk(&public_key),
         },
         "validFrom": fmt(now),
         "validUntil": fmt(now + chrono::Duration::seconds(validity)),
@@ -171,8 +171,8 @@ pub fn verify(
         .ok_or("no issuer")?;
     let issuer_key = credential
         .pointer("/issuer/publicKeyJwk")
-        .and_then(data_integrity::p256_from_jwk)
-        .ok_or("issuer key is not a P-256 JWK")?;
+        .and_then(data_integrity::ml_dsa_from_jwk)
+        .ok_or("issuer key is not an ML-DSA-65 JWK")?;
     if issuer_did(&issuer_key) != issuer {
         return Err("the issuer DID does not derive from the issuer key".into());
     }
@@ -252,12 +252,15 @@ fn object_params(params: Option<Value>) -> Value {
     }
 }
 
-fn issuer_signer() -> Result<&'static dyn HardwareSigner, JsonRpcError> {
-    static SIGNER: std::sync::OnceLock<Option<Box<dyn HardwareSigner>>> =
+fn issuer_signer() -> Result<&'static dyn AccountSigner, JsonRpcError> {
+    static SIGNER: std::sync::OnceLock<Option<tenzro_device_key::HardwareAccountSigner>> =
         std::sync::OnceLock::new();
     SIGNER
-        .get_or_init(|| tenzro_device_key::signer::open_or_create(ISSUER_KEY_LABEL).ok())
-        .as_deref()
+        .get_or_init(|| {
+            tenzro_device_key::HardwareAccountSigner::open_or_create(ISSUER_KEY_LABEL).ok()
+        })
+        .as_ref()
+        .map(|signer| signer as &dyn AccountSigner)
         .ok_or_else(|| refused("this node has no TPM or Secure Enclave, so it holds no key to issue credentials with"))
 }
 
@@ -330,7 +333,7 @@ pub(crate) async fn handle_verify(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data_integrity::tests::test_signer;
+    use crate::data_integrity::tests::account_signer as test_signer;
 
     fn human(key: &[u8]) -> String {
         format!(
@@ -344,7 +347,7 @@ mod tests {
         let subject = Subject {
             did,
             controller_key: key,
-            key_type: "P-256",
+            key_type: "ML-DSA-65",
             metadata: &md,
             capabilities: &[],
         };
@@ -353,34 +356,34 @@ mod tests {
 
     #[test]
     fn a_credential_for_a_derived_did_verifies_from_its_own_contents() {
-        let key = [4u8; 64];
+        let key = [4u8; 1952];
         let vc = issue_for(&human(&key), &key).unwrap();
         let v = verify(&vc, chrono::Utc::now(), &[]).unwrap();
         assert_eq!(v.subject, human(&key));
         assert_eq!(v.evidence, "KeyDerivation");
         assert_eq!(
             v.issuer,
-            issuer_did(&test_signer(21).public_key_sec1().unwrap())
+            issuer_did(&test_signer(21).public_key().ml_dsa.clone())
         );
     }
 
     #[test]
     fn no_credential_is_issued_for_a_did_its_key_does_not_derive() {
-        assert!(issue_for(&human(&[4u8; 64]), &[5u8; 64]).is_err());
+        assert!(issue_for(&human(&[4u8; 1952]), &[5u8; 1952]).is_err());
     }
 
     #[test]
     fn a_swapped_subject_key_or_issuer_is_refused() {
-        let key = [4u8; 64];
+        let key = [4u8; 1952];
         let vc = issue_for(&human(&key), &key).unwrap();
 
         let mut swapped = vc.clone();
-        swapped["credentialSubject"]["controllerKey"] = hex::encode([5u8; 64]).into();
+        swapped["credentialSubject"]["controllerKey"] = hex::encode([5u8; 1952]).into();
         assert!(verify(&swapped, chrono::Utc::now(), &[]).is_err());
 
         let mut other_issuer = vc.clone();
         other_issuer["issuer"]["publicKeyJwk"] =
-            data_integrity::p256_jwk(&test_signer(22).public_key_sec1().unwrap());
+            data_integrity::ml_dsa_jwk(&test_signer(22).public_key().ml_dsa.clone());
         assert!(verify(&other_issuer, chrono::Utc::now(), &[]).is_err());
 
         let mut claimed = vc;
@@ -390,7 +393,7 @@ mod tests {
 
     #[test]
     fn an_expired_credential_is_refused() {
-        let key = [4u8; 64];
+        let key = [4u8; 1952];
         let vc = issue_for(&human(&key), &key).unwrap();
         assert!(verify(&vc, chrono::Utc::now() + chrono::Duration::hours(2), &[]).is_err());
     }

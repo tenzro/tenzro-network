@@ -416,7 +416,7 @@ pub mod operator_alert;
 #[cfg(feature = "paired-devices")]
 pub mod paired_listener;
 mod pairing_rpc;
-pub mod passkey_rpc;
+pub mod custody_rpc;
 pub mod payment_channels;
 pub mod payment_gate;
 pub mod payment_rails;
@@ -425,7 +425,7 @@ pub mod payment_rpc;
 #[cfg(feature = "pinned-cert")]
 pub mod pinned_cert;
 mod plan_rpc;
-pub mod pq_rotation_rpc;
+pub mod identity_key_rotation_rpc;
 pub mod prefix_probe;
 mod price_watch;
 pub mod pricing;

@@ -57,7 +57,7 @@ For `charge`, `payload` is the signed payment credential:
 | `payer_did` | The paying DID, or empty to pay by key alone |
 | `payer_address` | The account the signing key controls |
 | `amount`, `asset` | As requested |
-| `signature` | Composite signature (P-256, plus ML-DSA-65 when the account has enrolled one) over the canonical payment authorization: chain id, challenge id, payer, payee, ceiling, asset and the request and quote binding |
+| `signature` | Account signature (ML-DSA-65, plus SLH-DSA-SHAKE-192s when the account has enrolled one) over the canonical payment authorization: chain id, challenge id, payer, payee, ceiling, asset and the request and quote binding |
 
 For `session`, `payload` carries an escrow voucher: `escrow_id`,
 `cumulative_amount`, `binding`, `public_key` and `signature`. Vouchers never
@@ -90,7 +90,7 @@ with `{ "status": "success", "method": "tenzro", "timestamp": "<RFC 3339>", "ref
 - **Replay.** The challenge id is the payment id on the ledger, so a challenge is settled at most once.
 - **Price substitution.** The authorization binds the request and quote digests, so a payment cannot be moved to another price or request.
 - **Agent authority.** A delegated agent pays only inside its Terms. Authority is never read from the credential.
-- **Keys.** Payer keys live in hardware (passkey, TPM or Secure Enclave). The server never holds them.
+- **Keys.** Payer keys are ML-DSA-65 keys derived from hardware (passkey PRF, TPM or Secure Enclave). The server never holds them.
 
 ## 8. Implementation status
 

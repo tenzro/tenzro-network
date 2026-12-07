@@ -151,7 +151,7 @@ Shutdown occurs in reverse order to ensure clean resource cleanup.
 
 - **`terms_gate`** — the one payment-authority check: a delegated payer is held to its consensus Terms over chain state (`check_agent_payment`). Installed on the payment gateway at startup and used by AP2, ACP, paid invocations, intent routing and template agent steps.
 - **`EquivocationJailer`** — drops and jails a validator whose checkpoint equivocation consensus recorded; consensus state slashes its bond into the insurance pool.
-- **`NodeValidatorRegistry`** — answers whether an Ed25519 node key belongs to an active validator (live epoch set, genesis set before consensus runs); gates compute-market observations.
+- **`NodeValidatorRegistry`** — answers whether an Ed25519 node transport key belongs to an active validator (live epoch set, genesis set before consensus runs); gates compute-market observations.
 
 ## JSON-RPC API
 
@@ -199,7 +199,7 @@ The node exposes a JSON-RPC API on the configured RPC address (default: `127.0.0
 
 ### Where wallets come from
 
-A wallet is created on the holder's device, its key in a passkey authenticator, TPM or Secure Enclave. The node never creates a wallet or holds a wallet key; it verifies the signatures it is sent.
+A wallet is created on the holder's device, its ML-DSA-65 key derived from a passkey's PRF output or held by, or sealed to, a TPM or Secure Enclave. The node never creates a wallet or holds a wallet key; it verifies the signatures it is sent.
 
 The same address holds TNZO natively and is the source of truth for all VM projections. Per-chain views and operations are exposed through dedicated RPCs, not through separate wallets:
 

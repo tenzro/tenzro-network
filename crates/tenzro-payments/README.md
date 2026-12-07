@@ -31,7 +31,7 @@ All payment protocols follow the HTTP 402 Payment Required pattern with challeng
 - **PaymentGateway** — Multi-protocol routing and protocol selection
 
 ### AP2 (Agent Payments Protocol)
-- **ap2** — AP2 v0.2 mandates (SD-JWT VCs, ES256), checked statelessly against the paying agent's consensus Terms: the merchant-signed `checkout_jwt`, the closed Payment Mandate (`mandate.payment.1`: `transaction_id`, `payee`, `payment_amount`, `payment_instrument`) signed by the agent's controller, or by the agent key an open Payment Mandate (`mandate.payment.open.1`) names in `cnf`, with the open mandate's constraints (`payment.reference`, `amount_range`, `allowed_payees`, `allowed_payment_instruments`, `allowed_pisps`, `execution_date`). A mandate only narrows the Terms; constraints that need a record of earlier payments (`payment.budget`, `payment.agent_recurrence`) are refused and belong in the Terms' period limits. Mandates ride on an x402 `tenzro-hybrid` or `upto` payment under `extensions.ap2`, checked by the node's facilitator.
+- **ap2** — AP2 v0.2 mandates (SD-JWT VCs, ES256), checked statelessly against the paying agent's consensus Terms: the merchant-signed `checkout_jwt`, the closed Payment Mandate (`mandate.payment.1`: `transaction_id`, `payee`, `payment_amount`, `payment_instrument`) signed by the agent's controller, or by the agent key an open Payment Mandate (`mandate.payment.open.1`) names in `cnf`, with the open mandate's constraints (`payment.reference`, `amount_range`, `allowed_payees`, `allowed_payment_instruments`, `allowed_pisps`, `execution_date`). A mandate only narrows the Terms; constraints that need a record of earlier payments (`payment.budget`, `payment.agent_recurrence`) are refused and belong in the Terms' period limits. Mandates ride on an x402 `tenzro-mldsa65` or `upto` payment under `extensions.ap2`, checked by the node's facilitator.
 
 ### ACP (Agentic Commerce Protocol)
 - **acp** — the seller side, API version 2026-04-17: `POST /checkout_sessions`, `POST|GET /checkout_sessions/{id}`, `.../complete`, `.../cancel`, with `API-Version` and `Idempotency-Key` enforced (replays answered with `Idempotent-Replayed: true`, a reused key with another body refused with 422). A node mounts it under `/acp` and sells its served models: `item.id` is `<model>/<unit>`, priced on its own rate card. The session offers one payment handler, `tenzro`, whose `config.requirement` is the x402 requirement for the session total; `complete` takes `payment_data.instrument = {type: "x402", credential: <x402 payload>}` and settles it through the node's facilitator (payer DID, Terms, AP2 mandates). Card instruments are refused: a card checkout needs a PSP and enters the ledger as an attested record.
@@ -43,20 +43,20 @@ All payment protocols follow the HTTP 402 Payment Required pattern with challeng
 - **MppPaymentServer** — Server-side challenge/verification
 - **MppClient** — Client-side credential creation and payment
 - **MppChallenge** — Payment challenge with amount, resource, and nonce
-- **MppCredential** — Signed payment credential with Ed25519 signature verification
+- **MppCredential** — Payment credential signed by the payer's ML-DSA-65 account key
 - **MppReceipt** — Settlement receipt with proof
 - **MppSessionManager** — sessions paid by payer-signed vouchers against an on-chain escrow
 - **StripeClient** — Stripe Payment Intents API integration with HMAC-SHA256 webhook verification (RFC 2104)
 
 ### x402
 - **X402PaymentServer** — Issues x402 challenges (network `tenzro:<chain id>`), verifies credentials through the scheme registry; optional offer signer and meter signer
-- **X402Client** — Buyer: reads `PAYMENT-REQUIRED`, signs the canonical payment authorization with the payer's hybrid signer, retries with `PAYMENT-SIGNATURE`
+- **X402Client** — Buyer: reads `PAYMENT-REQUIRED`, signs the canonical payment authorization with the payer's ML-DSA-65 account signer, retries with `PAYMENT-SIGNATURE`
 - **X402PaymentRequired** / **X402PaymentRequirement** — the `PAYMENT-REQUIRED` body and one of its options (`scheme`, `network`, `amount`, `asset`, `payTo`, `maxTimeoutSeconds`, `extra.challengeId`)
 - **X402PaymentPayload** — the `PAYMENT-SIGNATURE` body (`accepted`, `payload`)
 - **X402SettlementResponse** — the `PAYMENT-RESPONSE` body (`success`, `transaction`, `network`, `payer`, `amount`)
 - **wire** — maps challenges to requirements and payloads to credentials
-- **X402Facilitator** — the facilitator a node serves to resource servers selling over x402 (`/verify`, `/settle`, `/supported`, x402 v2 shapes). Tenzro schemes (`tenzro-hybrid`, `upto`, `batch-settlement`, `dvp`, `proven`, `plan`) settle in consensus state; a payer naming a DID is bound to it and held to its Terms through `TermsGate`; EVM schemes go through the scheme registry. It holds no funds.
-- **SchemeRegistry** — `tenzro-hybrid` (default, exact amount), `upto` (signed ceiling; charge bound to a meter-signed usage record when the challenge names a meter key), `batch-settlement` (escrow vouchers), `exact-eip3009`, `permit2`, `erc7710` (verification only; no settlement leg)
+- **X402Facilitator** — the facilitator a node serves to resource servers selling over x402 (`/verify`, `/settle`, `/supported`, x402 v2 shapes). Tenzro schemes (`tenzro-mldsa65`, `upto`, `batch-settlement`, `dvp`, `proven`, `plan`) settle in consensus state; a payer naming a DID is bound to it and held to its Terms through `TermsGate`; EVM schemes go through the scheme registry. It holds no funds.
+- **SchemeRegistry** — `tenzro-mldsa65` (default, exact amount), `upto` (signed ceiling; charge bound to a meter-signed usage record when the challenge names a meter key), `batch-settlement` (escrow vouchers), `exact-eip3009`, `permit2`, `erc7710` (verification only; no settlement leg)
 - **CdpFacilitatorClient** — client for a facilitator's HTTP API (`{x402Version, paymentPayload, paymentRequirements}`)
 
 ### Identity Integration
@@ -143,7 +143,7 @@ if verified.is_valid {
 ## Dependencies
 
 - **tenzro-types** — Core types and primitives
-- **tenzro-crypto** — Cryptographic operations (Ed25519, Secp256k1, SHA-256, Keccak-256)
+- **tenzro-crypto** — Cryptographic operations (ML-DSA-65 account signatures, SHA-256, Keccak-256; Ed25519 and Secp256k1 for external formats)
 - **tenzro-identity** — TDIP identity integration with delegation scopes
 - **tenzro-settlement** — On-chain settlement engine
 - **tenzro-bridge** — Cross-chain bridge adapters

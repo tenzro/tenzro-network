@@ -14,10 +14,10 @@ const publicKey = Uint8Array.from(Buffer.from(vector.public_key, "hex"));
 
 function signer(signed) {
   return {
-    p256PublicKey: () => publicKey,
-    signComposite: async (m) => {
+    mlDsaPublicKey: () => publicKey,
+    signAccount: async (m) => {
       signed.push(m);
-      return [new Uint8Array(64).fill(1), null];
+      return { mlDsa: new Uint8Array(3309).fill(1) };
     },
   };
 }
@@ -54,7 +54,7 @@ test("the credential signs that message and names the key's account", async () =
     "did:tenzro:human:p",
     BigInt(vector.max_amount),
   );
-  const expected = await sdk.compositeMessageRepresentative(
+  const expected = await sdk.messageRepresentative(
     sdk.web.PAYMENT_AUTHORIZATION_CONTEXT,
     Buffer.from(vector.message, "hex"),
   );
@@ -65,7 +65,8 @@ test("the credential signs that message and names the key's account", async () =
   assert.equal(credential.amount, BigInt(vector.challenge.amount));
   assert.equal(credential.extra.public_key, vector.public_key);
   assert.equal(credential.extra.upto_max, vector.max_amount);
-  assert.equal(credential.signature.pq, undefined);
+  assert.equal(credential.signature.slh_dsa, undefined);
+  assert.equal(credential.signature.ml_dsa, "01".repeat(3309));
 });
 
 test("a ceiling below the charge is refused; an exact credential has no ceiling", async () => {

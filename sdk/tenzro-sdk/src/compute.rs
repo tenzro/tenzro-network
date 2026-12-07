@@ -23,7 +23,7 @@ use crate::error::{SdkError, SdkResult};
 use crate::rpc::RpcClient;
 use crate::typed_tx::{TxKind, TypedTransaction, TypedTxClient};
 use crate::types::Address;
-use crate::wallet::HybridSigner;
+use crate::wallet::AccountSigner;
 
 /// The hour validators freeze one SLA verdict for, in milliseconds: the epoch
 /// length a rental streams over unless the parties choose another.
@@ -118,7 +118,7 @@ impl ComputeClient {
     /// `tenzro_sendRawTransaction`. The provider draws each accrued epoch
     /// with `ClaimEscrowStream`; the renter stops the rental with
     /// `RefundEscrow`.
-    pub async fn rent(&self, signer: &dyn HybridSigner, request: &RentRequest) -> SdkResult<Value> {
+    pub async fn rent(&self, signer: &dyn AccountSigner, request: &RentRequest) -> SdkResult<Value> {
         let tx = request.transaction(now_ms()?)?;
         TypedTxClient::new(self.rpc.clone()).send(signer, &tx).await
     }
@@ -130,7 +130,7 @@ impl ComputeClient {
     /// epochs it then draws. Returns the node's answer to the rental.
     pub async fn fail_over_rental(
         &self,
-        signer: &dyn HybridSigner,
+        signer: &dyn AccountSigner,
         down_escrow_id: &str,
         next: &RentRequest,
     ) -> SdkResult<Value> {

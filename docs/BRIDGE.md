@@ -89,28 +89,28 @@ skip one of them:
   names this chain, the route, a nonce and an expiry. A signature collected
   for one route or one chain verifies for no other, an expired attestation is
   refused, and each nonce is accepted once.
-- **Both signature legs, from every member.** A member counts toward a
-  committee's threshold only with two signatures over the digest: a
-  secp256k1 signature that recovers to its address, and an ML-DSA-65
-  (FIPS 204) signature, under the context
-  `tenzro/bridge/route-attestation/ml-dsa-65`, that verifies under the
-  ML-DSA-65 key the member declared when it bonded. A signature on one leg
-  alone counts for nothing, so a party that breaks secp256k1 (or ML-DSA)
-  alone cannot forge an attestation. A delivery carries the two legs as
-  separate lists, `committee` and `committee_pq` (and `blessing`,
-  `blessing_pq`). A committee seat requires the key: a member with no
-  ML-DSA-65 key fails the route's rules. Equivocation evidence needs both
-  legs of the member on both deliveries, so a forger of one leg cannot frame
-  an honest member.
+- **ML-DSA-65 from every member.** A member counts toward a committee's
+  threshold only with an ML-DSA-65 (FIPS 204) signature over the digest, under
+  the context `tenzro/bridge/route-attestation/2/ml-dsa-65`, that verifies
+  under the ML-DSA-65 key the member declared when it bonded. No other
+  signature scheme admits a delivery. A member is named in the delivery by its
+  20-byte identifier, the address the bridge contracts on external chains know
+  it by. A delivery carries the signatures as two lists, `committee` and
+  `blessing`. A committee seat requires the key: a member with no ML-DSA-65
+  key fails the route's rules. Equivocation evidence needs the member's
+  signatures on both deliveries.
 - **Independent committees.** Where the transport has a second, independent
   committee, both must attest the same delivery.
 - **Committees drawn from bonded attestors.** Governance sets a committee's
   size and threshold, never its members. Any account bonded as an attestor
   that declared a bridge signing key (`tenzro stake bond --role attestor
   --bridge-signer <address> --rpc-provider <name> --signer-proof <hex>
-  --pq-public-key <hex> --pq-proof <hex>`, the proofs being the secp256k1
-  key's and the ML-DSA-65 key's signatures binding them to the account) is
-  eligible.
+  --pq-public-key <hex> --pq-proof <hex> --slh-dsa-public-key <hex>
+  --slh-dsa-proof <hex>`, the proofs being the secp256k1 key's, the ML-DSA-65
+  key's and the SLH-DSA-SHAKE-192s key's signatures binding them to the
+  account; the secp256k1 address is the identifier external chains know the
+  member by) is eligible. A bridge signer's registration requires the
+  SLH-DSA-SHAKE-192s leg.
   `tenzro bridge draw-committee` (a `DrawCommittee` operation anyone may
   submit) seats members by a hash of the route, the set index, the first
   randomness-beacon value at or after the draw fell due and the account,
@@ -328,20 +328,20 @@ enactment.
 
 ### What a route still depends on
 
-Tenzro's own acceptance of a delivery is post-quantum on every route: both
-committee legs are mandatory, and the light client, where a route has one,
+Tenzro's own acceptance of a delivery is post-quantum on every route: the
+ML-DSA-65 committee signatures are mandatory, and the light client, where a route has one,
 is checked beside them. What a break of classical cryptography can still
 reach is the external chain's side, which Tenzro cannot change:
 
 | Route | Residual classical dependency |
 |---|---|
 | EVM chains (CCIP) | The chain's own transaction signatures (ECDSA) and, on Ethereum, the beacon chain's BLS12-381 sync committee signatures the light client follows. A party that forges them could make the source chain show a deposit that never happened, which the committee members would then read and attest; the contracts that verify Tenzro's outbound committee signatures check secp256k1 only. |
-| Cosmos (IBC, `tendermint.rs`) | The Tendermint light client verifies Ed25519 validator signatures. The ML-DSA committee leg is still required for every delivery admitted, but a forged Ed25519 commit makes the source chain's state forgeable. |
+| Cosmos (IBC, `tendermint.rs`) | The Tendermint light client verifies Ed25519 validator signatures. The ML-DSA-65 committee signatures are still required for every delivery admitted, but a forged Ed25519 commit makes the source chain's state forgeable. |
 | Bitcoin, Solana, Stellar, Sui, Aptos, TON | Each chain's own signatures (ECDSA or Schnorr on Bitcoin, Ed25519 elsewhere), which the light client or the committee's reading of the chain trusts. |
 
 The classical ceiling is what limits the value exposed to these. The outbound
 digests (`outbound`, committee handover) are verified by contracts on the
-external chain and so carry the secp256k1 signature only; they are not an
+external chain and so carry the secp256k1 signature the external chain verifies (an external-format adapter); they are not an
 admission path into Tenzro.
 
 A CCIP route also carries its lane's rate limits: one token bucket for each
@@ -623,7 +623,7 @@ tested on a real proof.
 
 The finality program runs one light-client step inside the RISC Zero zkVM:
 it checks the session certificates the certificate's signers name against
-their hardware keys, each signer's ML-DSA-65 and P-256 signatures over the
+their machine keys and each signer's ML-DSA-65 signature over the
 checkpoint, and that the signers hold a quorum of seats. Its image id is
 on-chain configuration on Tenzro (`finality_program` at genesis, then the
 `FinalityProgramSet` policy) and a constructor argument of the contract. The
@@ -632,7 +632,7 @@ as its context and the built binary is committed
 (`crates/tenzro-finality-prover/methods/finality-guest.bin`; an ignored test
 rebuilds it and checks it is unchanged), so the prover builds on any host,
 aarch64 GPU hosts included, and every build has the same image
-id: `b55ad0d5b678ab4fda264abd31db0ccc779af98e367eede3feb18ceb6c2eae9d`, which
+id: `dcf2a7c17cea8b4ecabc0424d6ced829b8c3b3070843bd78f4a6d58e3e6aaee4`, which
 the production genesis names (`tenzro-finality-prover image-id` prints it; a
 test of the prover fails if the two differ).
 

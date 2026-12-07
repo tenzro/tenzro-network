@@ -225,7 +225,6 @@ async fn welcome(
         device: device.to_string(),
         expires_at,
         signature: vouch.signature,
-        pq_signature: vouch.pq_signature,
     })
 }
 

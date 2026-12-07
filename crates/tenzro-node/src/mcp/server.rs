@@ -244,9 +244,9 @@ pub struct VerifyPaymentParams {
     )]
     pub public_key: String,
     #[schemars(
-        description = "Composite signature over the canonical payment authorization (chain id, challenge id, payer, payee, amount, asset): {\"classical\": {\"form\": \"raw\", \"signature\": hex} or {\"form\": \"webauthn\", \"authenticator_data\", \"client_data_json\", \"signature\"}, \"pq\": hex ML-DSA-65 signature, required when the payer's account enrolled an ML-DSA-65 key}"
+        description = "The payer's account signature over the canonical payment authorization (chain id, challenge id, payer, payee, amount, asset): {\"ml_dsa\": hex ML-DSA-65 signature, \"slh_dsa\": hex SLH-DSA signature, required when the payer's account enrolled an SLH-DSA key}"
     )]
-    pub signature: PayCompositeSignature,
+    pub signature: PayAccountSignature,
 }
 
 // ─── OAuth 2.1 + AAP delegation params ───
@@ -519,9 +519,9 @@ pub struct ClosePaymentChannelParams {
     #[schemars(description = "Payer's hardware P-256 key, x || y (64 bytes hex)")]
     pub public_key: String,
     #[schemars(
-        description = "Payer's composite signature over the close request: {classical: {form, ...}, pq?}"
+        description = "Payer's account signature over the close request: {ml_dsa, slh_dsa?}"
     )]
-    pub signature: PayCompositeSignature,
+    pub signature: PayAccountSignature,
     #[schemars(description = "Unix-millisecond timestamp the signature covers")]
     pub timestamp_ms: i64,
 }
@@ -599,7 +599,7 @@ pub struct CustodyChallengeParams {
     #[schemars(description = "Smart account being changed (0x-prefixed 20-byte address)")]
     pub account_address: String,
     #[schemars(
-        description = "One of: enroll_passkey, grant_session_key, revoke_session_key, set_spending_limit, add_hardware_signer"
+        description = "One of: enroll_key, grant_session_key, revoke_session_key, set_spending_limit, add_hardware_signer"
     )]
     pub operation: String,
     #[schemars(
@@ -1263,7 +1263,7 @@ pub struct CommitChallengeVoteParams {
     )]
     pub commit_hash: String,
     #[schemars(
-        description = "Hex Ed25519 signature by the seat's consensus key over the commit, from tenzro_signChallengeVote on the voter's own node."
+        description = "Hex of the seat's ML-DSA-65 key followed by its signature over the commit, from tenzro_signChallengeVote on the voter's own node."
     )]
     pub signature: String,
 }
@@ -1283,7 +1283,7 @@ pub struct RevealChallengeVoteParams {
     #[schemars(description = "Reveal salt (hex) — must reproduce the earlier commit hash.")]
     pub salt: String,
     #[schemars(
-        description = "Hex Ed25519 signature by the seat's consensus key over the reveal, from tenzro_signChallengeVote on the voter's own node."
+        description = "Hex of the seat's ML-DSA-65 key followed by its signature over the reveal, from tenzro_signChallengeVote on the voter's own node."
     )]
     pub signature: String,
 }
@@ -1442,6 +1442,20 @@ pub struct TrainingRoundParams {
     pub verification: Option<String>,
 }
 
+/// Another series read beside a forecast's target.
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct ForecastCovariate {
+    #[schemars(
+        description = "The covariate's past, most-recent-last, aligned with `history` at the newest sample. Non-empty."
+    )]
+    pub history: Vec<f32>,
+    #[schemars(
+        description = "What is already known of the covariate over the forecast steps, first step first (a holiday, a planned event): at most `horizon` values. Leave out for a covariate known only up to now."
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub future: Option<Vec<f32>>,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ForecastParams {
     #[schemars(description = "Registered forecast model id (e.g. 'timesfm-2.5-200m')")]
@@ -1458,6 +1472,10 @@ pub struct ForecastParams {
         description = "Optional sampling frequency in seconds (used by frequency-aware models)"
     )]
     pub frequency_seconds: Option<u64>,
+    #[schemars(
+        description = "Optional covariates read beside the target, 16 at most: each has its past and, where known, its values over the forecast steps. A model that does not read covariates refuses the call."
+    )]
+    pub covariates: Option<Vec<ForecastCovariate>>,
     #[schemars(description = "Verification level: none, receipt, optimistic or tee")]
     pub verification: Option<String>,
     #[schemars(
@@ -2769,7 +2787,7 @@ pub struct FrozenTokensOutput {
     pub account_hex: String,
 }
 
-/// Whether a composite signature verifies, and whether its ML-DSA leg did.
+/// Whether an account signature verifies, and whether its SLH-DSA leg did.
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SignatureCheckOutput {
     pub valid: bool,
@@ -2813,14 +2831,12 @@ pub struct WalletReadinessOutput {
     pub hardware_bound_devices: u64,
 }
 
-/// A challenge a passkey answers to authorize one custody operation.
+/// A challenge the account's keys answer to authorize one custody operation.
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CustodyChallengeOutput {
     pub challenge_id: String,
     /// The digest to sign, `0x` hex.
     pub challenge_hex: String,
-    /// The same digest as a WebAuthn challenge, base64url.
-    pub webauthn_challenge: String,
     /// The custody account, `0x` hex.
     pub account_address: String,
     /// The operation authorized.
@@ -3223,8 +3239,6 @@ pub struct ValidatorEntryOutput {
     pub operator: Option<String>,
     /// Hex.
     pub ml_dsa_pubkey: String,
-    /// Hex.
-    pub p256_pubkey: String,
     /// Hex.
     pub node_key: String,
     pub withdrawal_address: String,
@@ -4183,13 +4197,16 @@ pub struct GetReserveParams {
 // ─── Passkey-first wallet MCP tool params ───
 
 #[derive(Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
-pub struct PasskeyEnrollParams {
+pub struct EnrollAccountKeyParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    pub passkey_public_key_hex: String,
+    #[schemars(description = "The ML-DSA-65 verifying key being enrolled, hex (1952 bytes)")]
+    pub account_public_key_hex: String,
+    #[schemars(description = "The SLH-DSA-SHAKE-192s verifying key of the identity, hex (48 bytes)")]
+    pub slh_dsa_public_key_hex: String,
     pub credential_id_hex: String,
     #[schemars(
-        description = "For a further wallet (salt above 0): proof the caller holds the passkey, challenge_id, credential_id_hex and the assertion over the webauthn_challenge of an enroll_passkey custody challenge"
+        description = "Proof the caller holds both keys: challenge_id, credential_id_hex and the signature of both keys over the challenge of an enroll_key custody challenge"
     )]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<CustodyAuthorizationWire>,
@@ -4198,6 +4215,11 @@ pub struct PasskeyEnrollParams {
     )]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration_authenticator_data_hex: Option<String>,
+    #[schemars(
+        description = "The identity registration's signature by both keys over registration_statement_hex, from an earlier enrolment of the same identity"
+    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_proof: Option<AccountSignatureWire>,
     #[schemars(
         description = "The relying party the passkey is registered on: the wallet provider's domain"
     )]
@@ -4244,7 +4266,7 @@ pub struct DelegateAgentParams {
     #[schemars(description = "The completed terms the challenge returned, unchanged")]
     pub delegation: PayAgentTerms,
     #[schemars(
-        description = "The root's approval of the challenge: a passkey assertion ({challenge_id, credential_id_hex, assertion, ml_dsa_signature_hex}) for a human root, or {challenge_id, signature} with the composite hardware signature over challenge_hex under the account-owner context for a machine root"
+        description = "The root's approval of the challenge: {challenge_id, credential_id_hex, signature} with the ML-DSA-65 signature of the linked key for a human root, or {challenge_id, signature} with the machine key's ML-DSA-65 signature, each over challenge_hex under the account-owner context"
     )]
     pub authorization: PayRootApproval,
 }
@@ -4258,7 +4280,7 @@ pub struct UpdateAgentTermsParams {
     #[serde(default)]
     pub rotate_tokens: bool,
     #[schemars(
-        description = "The root's approval of the challenge: a passkey assertion ({challenge_id, credential_id_hex, assertion, ml_dsa_signature_hex}) for a human root, or {challenge_id, signature} with the composite hardware signature over challenge_hex under the account-owner context for a machine root"
+        description = "The root's approval of the challenge: {challenge_id, credential_id_hex, signature} with the ML-DSA-65 signature of the linked key for a human root, or {challenge_id, signature} with the machine key's ML-DSA-65 signature, each over challenge_hex under the account-owner context"
     )]
     pub authorization: PayRootApproval,
 }
@@ -4358,7 +4380,7 @@ pub struct MachineAccessAddParams {
     #[schemars(description = "Most bytes moved through the grant")]
     pub max_bytes: Option<u64>,
     #[schemars(
-        description = "The owner's approval of the challenge from machine_access_challenge: challenge_id, credential_id_hex, assertion over its webauthn_challenge, and ml_dsa_signature_hex when the owner has a hardware ML-DSA-65 key enrolled"
+        description = "The owner's approval of the challenge from machine_access_challenge: challenge_id, credential_id_hex and the owner's ML-DSA-65 signature over challenge_hex (with the SLH-DSA leg when the account has an SLH-DSA key)"
     )]
     pub authorization: Option<CustodyAuthorizationWire>,
 }
@@ -4765,12 +4787,12 @@ impl TenzroMcpServer {
     ) -> std::result::Result<Json<Typed<PayVerifyPaymentOutput>>, ErrorData> {
         use tenzro_payments::types::PaymentCredential;
 
-        let signature: tenzro_types::account_signature::CompositeSignature =
+        let signature: tenzro_types::account_signature::AccountSignature =
             serde_json::to_value(&params.signature)
                 .and_then(serde_json::from_value)
                 .map_err(|e| ErrorData {
                     code: ErrorCode::INVALID_PARAMS,
-                    message: Cow::from(format!("Invalid composite signature: {}", e)),
+                    message: Cow::from(format!("Invalid account signature: {}", e)),
                     data: None,
                 })?;
 
@@ -7425,7 +7447,7 @@ impl TenzroMcpServer {
     }
 
     #[tool(
-        description = "Run a univariate timeseries forecast on a registered model. Pass `history` (most-recent-last context series), `horizon` (steps ahead), and optional `quantiles` (e.g. [0.1, 0.5, 0.9]) and `frequency_seconds`. Returns point forecasts and (when supported) quantile bands."
+        description = "Run a timeseries forecast on a registered model. Pass `history` (most-recent-last context series), `horizon` (steps ahead), and optional `quantiles` (e.g. [0.1, 0.5, 0.9]), `frequency_seconds` and `covariates` (other series read beside the target, each with its past and, where known, its values over the forecast steps; a model that does not read covariates refuses them). Returns point forecasts and (when supported) quantile bands."
     )]
     async fn forecast(
         &self,
@@ -7443,6 +7465,9 @@ impl TenzroMcpServer {
         }
         if let Some(f) = params.frequency_seconds {
             payload["frequency_seconds"] = serde_json::json!(f);
+        }
+        if let Some(c) = params.covariates {
+            payload["covariates"] = serde_json::json!(c);
         }
         let result = rpc_dispatch(&self.node, "tenzro_forecast", payload)
             .await
@@ -8362,17 +8387,17 @@ impl TenzroMcpServer {
     }
 
     #[tool(
-        description = "Enroll a passkey-bound smart account. Consumes a WebAuthn registration credential (P-256 public key + opaque credential ID) with proof of possession (an assertion over the webauthn_challenge of an enroll_passkey custody challenge), registers the human identity it derives, and returns the account it derives with that account's keystore and, before the account's first change, the anchor its first KeystoreUpdate carries. Nothing about the account is stored by the node; the signing key never leaves the user's device."
+        description = "Enroll an account key: the ML-DSA-65 and SLH-DSA keys a person derives from their passkey's PRF output, with proof of possession (both keys sign the challenge of an enroll_key custody challenge). Registers the human identity the key derives, and returns the account it derives with that account's keystore and, before the account's first change, the anchor its first KeystoreUpdate carries. Nothing about the account is stored by the node; the signing key never leaves the user's device."
     )]
-    async fn enroll_passkey(
+    async fn enroll_account_key(
         &self,
-        Parameters(params): Parameters<PasskeyEnrollParams>,
+        Parameters(params): Parameters<EnrollAccountKeyParams>,
     ) -> std::result::Result<Json<Typed<PasskeyEnrolledOutput>>, ErrorData> {
         let payload =
             serde_json::to_value(params).map_err(|e| err_internal(format!("serialize: {}", e)))?;
-        let result = rpc_dispatch(&self.node, "tenzro_enrollPasskey", payload)
+        let result = rpc_dispatch(&self.node, "tenzro_enrollAccountKey", payload)
             .await
-            .map_err(|e| err_internal(format!("enrollPasskey failed: {}", e)))?;
+            .map_err(|e| err_internal(format!("enrollAccountKey failed: {}", e)))?;
         typed_result(result)
     }
 
@@ -8448,7 +8473,7 @@ impl TenzroMcpServer {
     }
 
     #[tool(
-        description = "Issue the challenge an agent's root signs to delegate an agent, change its terms or revoke it: a human root's passkey signs webauthn_challenge, a machine root's TPM or Secure Enclave signs challenge_hex under the account-owner context. The account is the human's smart account or the account the machine's hardware key names. For delegate_agent and update_agent_terms the node collects each serving node's key and returns the completed terms as `delegation`; pass them back unchanged. For revoke_identity the target is revocation_target(agent_did, reason), and the account is the controller's."
+        description = "Issue the challenge an agent's root signs to delegate an agent, change its terms or revoke it: the root's ML-DSA-65 key (with its SLH-DSA key) signs challenge_hex under the account-owner context. The account is the human's smart account or the account the machine's hardware key names. For delegate_agent and update_agent_terms the node collects each serving node's key and returns the completed terms as `delegation`; pass them back unchanged. For revoke_identity the target is revocation_target(agent_did, reason), and the account is the controller's."
     )]
     async fn agent_delegation_challenge(
         &self,

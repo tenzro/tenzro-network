@@ -3,7 +3,7 @@
 A :class:`TypedTransaction` names its kind and carries the variant's fields as
 JSON. :meth:`TypedTxClient.send` fills in the envelope, asks the node for the
 signing payload, checks that the payload is the transaction it asked for,
-signs the digest with the caller's hybrid key and submits it. The node never
+signs the digest with the caller's ML-DSA-65 key and submits it. The node never
 signs: it only encodes, and an encoding that does not match what the caller
 built is refused before anything is signed.
 """
@@ -21,10 +21,10 @@ from typing import Any
 from .rpc import RpcClient
 from .wallet import (
     TRANSACTION_SIGNATURE_CONTEXT,
-    HybridSigner,
+    AccountSigner,
     account_address,
-    composite_message_representative,
-    composite_signature_json,
+    account_signature_json,
+    message_representative,
 )
 
 #: Every consensus transaction type, in the order the network declares them.
@@ -132,9 +132,9 @@ class TypedTransaction:
     fields: dict[str, Any] | None
     #: Hex recipient field of the envelope; the system address when unset.
     to: str | None = None
-    #: Hex sender account (20 or 32 bytes): a passkey account whose keystore on
-    #: chain links the signer's passkey, such as the account every device of a
-    #: wallet acts for. By default the account the signer's P-256 key names.
+    #: Hex sender account (20 or 32 bytes): an account whose keystore on
+    #: chain holds the signer's ML-DSA-65 key, such as the account every device of a
+    #: wallet acts for. By default the account the signer's ML-DSA-65 key names.
     from_account: str | None = None
     gas_limit: int | None = None
     gas_price: int | None = None
@@ -298,17 +298,17 @@ class TypedTxClient:
     def __init__(self, rpc: RpcClient):
         self._rpc = rpc
 
-    def send(self, signer: HybridSigner, tx: TypedTransaction) -> Any:
+    def send(self, signer: AccountSigner, tx: TypedTransaction) -> Any:
         """Sign ``tx`` with ``signer`` and submit it; returns ``tenzro_sendRawTransaction``'s answer."""
         return self.send_via("tenzro_sendRawTransaction", signer, tx)
 
-    def send_via(self, method: str, signer: HybridSigner, tx: TypedTransaction) -> Any:
+    def send_via(self, method: str, signer: AccountSigner, tx: TypedTransaction) -> Any:
         """Sign ``tx`` with ``signer`` and submit it through ``method``, which takes the params
         ``tenzro_sendRawTransaction`` takes (``tenzro_revokeIdentity`` for a ``RevokeIdentity``)."""
         _, _, request, public_key, signature = self._sign_parts(signer, tx)
         return self._rpc.call(method, {**request, "public_key": public_key.hex(), "signature": signature})
 
-    def sign(self, signer: HybridSigner, tx: TypedTransaction) -> dict[str, Any]:
+    def sign(self, signer: AccountSigner, tx: TypedTransaction) -> dict[str, Any]:
         """Sign ``tx`` without submitting it: the signed transaction in the network's JSON form."""
         env, type_, _, public_key, signature = self._sign_parts(signer, tx)
         return {
@@ -339,13 +339,12 @@ class TypedTxClient:
         _, _, request, digest = self._prepare_parts(from_, tx)
         return {"request": request, "digest": digest.hex()}
 
-    def _sign_parts(self, signer: HybridSigner, tx: TypedTransaction):
-        public_key = signer.p256_public_key()
+    def _sign_parts(self, signer: AccountSigner, tx: TypedTransaction):
+        public_key = signer.ml_dsa_public_key()
         from_ = account_address(public_key) if tx.from_account is None else _account_slot(tx.from_account)
         env, type_, request, digest = self._prepare_parts(from_, tx)
-        m_prime = composite_message_representative(TRANSACTION_SIGNATURE_CONTEXT, digest)
-        classical, pq = signer.sign_composite(m_prime)
-        return env, type_, request, public_key, composite_signature_json(classical, pq)
+        m_prime = message_representative(TRANSACTION_SIGNATURE_CONTEXT, digest)
+        return env, type_, request, public_key, account_signature_json(signer.sign(m_prime))
 
     def _prepare_parts(self, from_: bytes, tx: TypedTransaction):
         type_ = tx_type(tx)

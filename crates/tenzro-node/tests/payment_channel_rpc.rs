@@ -31,9 +31,10 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
-use tenzro_crypto::composite::testing::TestHybridSigner;
-use tenzro_crypto::composite::{HybridSigner, SignatureContext};
-use tenzro_crypto::signatures::Ed25519SignerImpl;
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
+use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
+mod genesis_validator;
+use tenzro_consensus::ValidatorSigner as _;
 use tenzro_node::{NodeConfig, RpcServer, TenzroNode};
 use tenzro_types::payment_authorization::{EscrowVoucher, escrow_voucher_preimage};
 use tenzro_types::primitives::{Address, ChainId, Nonce};
@@ -48,8 +49,8 @@ const AMOUNT: u128 = 5_000_000_000_000_000_000;
 const ONE_TNZO: u128 = 1_000_000_000_000_000_000;
 const ESCROW_GAS_LIMIT: u64 = 2_000_000;
 
-fn payer_signer() -> TestHybridSigner {
-    TestHybridSigner::hybrid(PAYER_SEED)
+fn payer_signer() -> TestAccountSigner {
+    TestAccountSigner::new(PAYER_SEED)
 }
 
 /// The iroh endpoint of a test node: loopback, on a port the operating
@@ -67,12 +68,12 @@ fn loopback_iroh() -> tenzro_iroh::TenzroIrohConfig {
 const NOT_THE_PAYERS_KEY: &str =
     "the key does not name the account, and no keystore on chain links it";
 
-fn account_of(signer: &dyn HybridSigner) -> Address {
+fn account_of(signer: &dyn AccountSigner) -> Address {
     Address::new(signer.public_key().account_slot())
 }
 
 /// A key that is not the payer's.
-fn stranger() -> TestHybridSigner {
+fn stranger() -> TestAccountSigner {
     hybrid_account::fresh_signer()
 }
 
@@ -172,7 +173,7 @@ impl Node {
             checkpoint.chain_id,
             checkpoint.genesis_hash,
             checkpoint.epoch,
-            session.public.clone(),
+            session.public_key().clone(),
         )
         .expect("session certificate");
         let vote =
@@ -234,8 +235,6 @@ impl Node {
         let addr = addr_rx.await.expect("bound address");
         // The ML-DSA-65 leg is required of every account: the two that
         // transact are enrolled before their first transaction.
-        hybrid_account::enroll(&node, &payer_signer());
-        hybrid_account::enroll(&node, &TestHybridSigner::hybrid(PROVIDER_SEED));
         Self {
             url: format!("http://{addr}"),
             http: reqwest::Client::new(),
@@ -349,7 +348,7 @@ impl Node {
     /// was sent at and its hash.
     async fn send(
         &self,
-        signer: &dyn HybridSigner,
+        signer: &dyn AccountSigner,
         to: Address,
         tx_type: TransactionType,
     ) -> (u64, String) {
@@ -390,7 +389,7 @@ impl Node {
                     "timestamp": tx.timestamp.as_millis(),
                     "valid_until": tx.valid_until.as_millis(),
                     "tx_type": serde_json::to_value(&tx_type).expect("tx_type json"),
-                    "public_key": hex::encode(&public.p256),
+                    "public_key": hex::encode(&public.ml_dsa),
                     "signature": sig,
                 }),
             )
@@ -437,75 +436,15 @@ fn genesis(validator: tenzro_node::config::GenesisValidator) -> tenzro_node::con
 
 /// The consensus key of a genesis validator that never runs: it signs only
 /// its own registration, so a follower has a committee to verify against.
-struct CommitteeKey {
-    ml_dsa: tenzro_crypto::pq::MlDsaSigningKey,
-    p256: p256::ecdsa::SigningKey,
-    public: tenzro_consensus::ValidatorPublicKey,
-}
+struct CommitteeKey(tenzro_consensus::validator_key::test_signer::SoftwareTestSigner);
 
 impl CommitteeKey {
-    fn new(scalar: u8) -> Self {
-        let ml_dsa = tenzro_crypto::pq::MlDsaSigningKey::generate();
-        let p256 = p256::ecdsa::SigningKey::from_slice(&[scalar; 32]).expect("P-256 scalar");
-        let public = tenzro_consensus::ValidatorPublicKey::new(
-            ml_dsa.verifying_key_bytes().to_vec(),
-            p256.verifying_key()
-                .to_sec1_point(false)
-                .as_bytes()
-                .to_vec(),
-        )
-        .expect("validator key");
-        Self {
-            ml_dsa,
-            p256,
-            public,
-        }
+    fn new(seed: u8) -> Self {
+        Self(tenzro_consensus::validator_key::test_signer::SoftwareTestSigner::from_seed(seed.into()))
     }
 
     fn entry(&self) -> tenzro_node::config::GenesisValidator {
-        use tenzro_crypto::signatures::Signer as _;
-        let address = [0x5a; 32];
-        let node = Ed25519SignerImpl::generate().expect("node key");
-        let node_key: [u8; 32] = node
-            .public_key()
-            .as_bytes()
-            .try_into()
-            .expect("Ed25519 key");
-        let proof = tenzro_consensus::validator_key::prove_registration(self, &address, &node_key)
-            .expect("registration proof");
-        let node_key_proof = node
-            .sign(
-                &tenzro_consensus::validator_key::node_key_registration_message(
-                    &address,
-                    &self.public,
-                    &node_key,
-                ),
-            )
-            .expect("node key proof");
-        let vrf = tenzro_crypto::vrf::VrfSecretKey([0x6b; 32]);
-        let vrf_key = tenzro_crypto::vrf::VrfProver::public_key(&vrf).0;
-        let vrf_key_proof = tenzro_crypto::vrf::VrfProver::prove(
-            &vrf,
-            &tenzro_consensus::validator_key::vrf_key_registration_alpha(
-                &address,
-                &self.public,
-                &node_key,
-                &vrf_key,
-            ),
-        )
-        .expect("VRF key proof");
-        tenzro_node::config::GenesisValidator {
-            address: hex::encode(address),
-            ml_dsa_public_key: hex::encode(&self.public.ml_dsa),
-            p256_public_key: hex::encode(&self.public.p256),
-            node_key: hex::encode(node_key),
-            proof_of_possession: hex::encode(proof),
-            node_key_proof: hex::encode(node_key_proof.as_bytes()),
-            vrf_key: hex::encode(vrf_key),
-            vrf_key_proof: hex::encode(vrf_key_proof.as_bytes()),
-            stake: 1_000_000,
-            relay: None,
-        }
+        genesis_validator::entry(&self.0, [0x5a; 32], 0x6b, 1_000_000)
     }
 }
 
@@ -526,27 +465,15 @@ impl tenzro_consensus::VoteHighWater for FirstVote {
 
 impl tenzro_consensus::ValidatorSigner for CommitteeKey {
     fn public_key(&self) -> &tenzro_consensus::ValidatorPublicKey {
-        &self.public
+        self.0.public_key()
     }
 
     fn sign(
         &self,
         domain: &[u8],
         message: &[u8],
-    ) -> tenzro_consensus::Result<tenzro_consensus::CompositeSignature> {
-        use p256::ecdsa::signature::hazmat::PrehashSigner;
-        use sha2::Digest;
-        let rep = tenzro_consensus::validator_key::message_representative(domain, message)
-            .expect("short domain");
-        let ml_dsa = self
-            .ml_dsa
-            .sign(tenzro_consensus::validator_key::ml_dsa_context(), &rep);
-        let digest: [u8; 32] = sha2::Sha256::digest(&rep).into();
-        let ec: p256::ecdsa::Signature = self.p256.sign_prehash(&digest).expect("P-256 signature");
-        Ok(tenzro_consensus::CompositeSignature {
-            ml_dsa,
-            p256: ec.to_bytes().to_vec(),
-        })
+    ) -> tenzro_consensus::Result<tenzro_consensus::ValidatorSignature> {
+        self.0.sign(domain, message)
     }
 }
 
@@ -578,7 +505,7 @@ fn escrow_id_for(payer: &Address, nonce: u64) -> [u8; 32] {
 
 /// A cumulative voucher on `escrow_id` signed by `signer`.
 fn voucher(
-    signer: &dyn HybridSigner,
+    signer: &dyn AccountSigner,
     chain_id: u64,
     escrow_id: &[u8; 32],
     cumulative: u128,
@@ -595,7 +522,7 @@ fn voucher(
         agent: None,
         escrow_id: *escrow_id,
         cumulative_amount: cumulative,
-        public_key: public.p256.clone(),
+        public_key: public.ml_dsa.clone(),
         signature: sig,
         attribution: None,
     }
@@ -607,7 +534,7 @@ fn update_params(v: &EscrowVoucher, charge: u128) -> Value {
 
 /// `tenzro_closePaymentChannel` params signed by `signer` as the account
 /// owner of the channel.
-fn close_params(signer: &dyn HybridSigner, escrow_id: &[u8; 32]) -> Value {
+fn close_params(signer: &dyn AccountSigner, escrow_id: &[u8; 32]) -> Value {
     let timestamp_ms = chrono::Utc::now().timestamp_millis();
     let mut message = b"tenzro/rpc-owner/v1\0tenzro_closePaymentChannel\0".to_vec();
     message.extend_from_slice(escrow_id);
@@ -619,7 +546,7 @@ fn close_params(signer: &dyn HybridSigner, escrow_id: &[u8; 32]) -> Value {
     json!({
         "channel_id": hex::encode(escrow_id),
         "timestamp_ms": timestamp_ms,
-        "public_key": hex::encode(&public.p256),
+        "public_key": hex::encode(&public.ml_dsa),
         "signature": sig,
     })
 }
@@ -975,7 +902,7 @@ async fn an_agent_streams_four_model_types_and_settles_at_the_published_cards() 
     use tenzro_types::registry::owned_id;
     use tenzro_types::transaction::RegistryOp;
     let payer = payer_signer();
-    let provider = TestHybridSigner::hybrid(PROVIDER_SEED);
+    let provider = TestAccountSigner::new(PROVIDER_SEED);
     let provider_addr = account_of(&provider);
     let payer_addr = account_of(&payer);
     let n = Node::validator().await;
@@ -1082,7 +1009,7 @@ async fn an_agent_streams_four_model_types_and_settles_at_the_published_cards() 
                 agent: None,
                 escrow_id,
                 cumulative_amount: owed,
-                public_key: payer.public_key().p256.clone(),
+                public_key: payer.public_key().ml_dsa.clone(),
                 signature: sig,
                 attribution: None,
             });
@@ -1126,10 +1053,9 @@ const AGENT_MACHINE: &str = "did:tenzro:machine:serving";
 impl Node {
     /// Write the approved terms an agent's controller leaves on chain:
     /// `AGENT` served by `AGENT_MACHINE` with `key` as its key for the agent.
-    fn seed_agent_terms(&self, key: &p256::ecdsa::SigningKey) {
+    fn seed_agent_terms(&self, key: &tenzro_crypto::pq::MlDsaSigningKey) {
         use tenzro_types::agent_terms::{AgentTerms, RootKind, ServingNode, TermsScope};
         use tenzro_vm::traits::VmState as _;
-        let point = key.verifying_key().to_sec1_point(false);
         let stored = tenzro_vm::native::StoredAgentTerms {
             terms: AgentTerms {
                 controller_did: "did:tenzro:human:controller".into(),
@@ -1139,7 +1065,7 @@ impl Node {
                 serving_nodes: vec![ServingNode {
                     machine_did: AGENT_MACHINE.into(),
                     operator_did: "did:tenzro:human:operator".into(),
-                    dpop_public_key: hex::encode(&point.as_bytes()[1..]),
+                    node_public_key: hex::encode(key.verifying_key_bytes()),
                     ..Default::default()
                 }],
                 min_distinct_operators: 1,
@@ -1148,7 +1074,7 @@ impl Node {
                 auto_approve: None,
                 credentials: Vec::new(),
             },
-            root: RootKind::Passkey,
+            root: RootKind::Human,
             version: 1,
             approval_digest: String::new(),
             updated_at_ms: 0,
@@ -1190,34 +1116,28 @@ impl Node {
 /// A cumulative voucher on the agent's `escrow_id`, signed by its serving
 /// node's `key` and dated `as_of_ms`.
 fn agent_voucher(
-    key: &p256::ecdsa::SigningKey,
+    key: &tenzro_crypto::pq::MlDsaSigningKey,
     chain_id: u64,
     escrow_id: &[u8; 32],
     cumulative: u128,
     as_of_ms: u64,
 ) -> EscrowVoucher {
-    use p256::ecdsa::signature::hazmat::PrehashSigner;
     use tenzro_types::payment_authorization::{AgentVoucherSigner, agent_voucher_digest};
     let signer = AgentVoucherSigner {
         agent_did: AGENT.into(),
         machine_did: AGENT_MACHINE.into(),
         as_of_ms,
     };
-    let sig: p256::ecdsa::Signature = key
-        .sign_prehash(&agent_voucher_digest(
-            chain_id, escrow_id, cumulative, &[0u8; 32], &signer,
-        ))
-        .expect("P-256 signature");
+    let sig = key.sign(
+        tenzro_types::account_signature::AGENT_NODE_PQ_CONTEXT,
+        &agent_voucher_digest(chain_id, escrow_id, cumulative, &[0u8; 32], &signer),
+    );
     EscrowVoucher {
         binding: [0u8; 32],
         escrow_id: *escrow_id,
         cumulative_amount: cumulative,
         public_key: Vec::new(),
-        signature: tenzro_crypto::composite::CompositeSignature::classical(
-            tenzro_crypto::composite::ClassicalProof::Raw {
-                signature: sig.to_bytes().to_vec(),
-            },
-        ),
+        signature: tenzro_crypto::account_signature::AccountSignature::new(sig),
         agent: Some(signer),
         attribution: None,
     }
@@ -1233,7 +1153,7 @@ async fn a_voucher_after_the_agents_revocation_is_refused_over_rpc() {
     let _payer = payer_signer();
     let n = Node::follower().await;
     let chain_id = n.chain_id().await;
-    let key = p256::ecdsa::SigningKey::from_slice(&[0x47; 32]).expect("P-256 scalar");
+    let key = tenzro_crypto::pq::MlDsaSigningKey::from_seed(&[0x47; 32]).expect("an ML-DSA-65 seed");
     n.seed_agent_terms(&key);
     let wallet = Address::new(tenzro_types::agent_terms::agent_wallet(AGENT));
     let escrow_id = n.seed_escrow(&wallet, 0, &n.payee().await, AMOUNT);
@@ -1409,23 +1329,26 @@ async fn a_quote_prices_each_accepted_asset_with_its_fee_or_names_why_it_cannot(
 const IMAGE_MODEL: &str = "janus-pro-1b";
 
 /// A catalog publisher, bonded at genesis, that publishes registry entries.
-struct Publisher(tenzro_crypto::p256::P256Signer);
+struct Publisher(tenzro_crypto::account_signature::testing::TestAccountSigner);
 
 impl Publisher {
     fn new() -> Self {
-        Publisher(tenzro_crypto::p256::P256Signer::from_keypair(
-            &tenzro_crypto::p256::P256KeyPair::from_secret_bytes(&[0x44; 32]).unwrap(),
-        ))
+        Publisher(tenzro_crypto::account_signature::testing::TestAccountSigner::new(0x44))
+    }
+    fn public(&self) -> Vec<u8> {
+        use tenzro_crypto::account_signature::AccountSigner as _;
+        self.0.public_key().ml_dsa.clone()
     }
     fn did(&self) -> String {
-        tenzro_trust::proof::machine_did(&self.0.public_key_sec1())
+        tenzro_trust::proof::machine_did(&self.public())
     }
     fn account(&self) -> [u8; 32] {
-        tenzro_crypto::composite::account_slot(&self.0.public_key_sec1()[1..])
+        tenzro_crypto::account_signature::account_slot(&self.public())
     }
     /// The signed catalog record publishing `entry`.
     fn publish(&self, entry: &tenzro_catalog::CatalogEntry) -> Value {
-        use tenzro_trust::proof::{ProofRequest, attach_hardware, options, signing_digest};
+        use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
+        use tenzro_trust::proof::{ProofRequest, attach_signature, options, signing_digest};
         let doc = tenzro_trust::catalog::CatalogRecord::unsigned(
             &self.did(),
             entry.id(),
@@ -1434,14 +1357,17 @@ impl Publisher {
         );
         let opts = options(&ProofRequest {
             signer_did: self.did(),
-            public_key_sec1: self.0.public_key_sec1(),
+            public_key: self.public(),
             purpose: "assertionMethod".into(),
             created: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            rp_id: None,
         });
         let digest = signing_digest(&doc, &opts);
-        let sig: [u8; 64] = self.0.sign_prehash(&digest).as_bytes().try_into().unwrap();
-        attach_hardware(doc, opts, &sig)
+        let sig = self
+            .0
+            .sign(SignatureContext::Credential, &digest)
+            .unwrap()
+            .ml_dsa;
+        attach_signature(doc, opts, &sig)
     }
 }
 
@@ -1499,7 +1425,7 @@ const VIDEO_MODEL: &str = "cosmos3-edge";
 /// loaded, with a payer holding an open channel to it.
 struct PaidMediaSession {
     n: Node,
-    payer: TestHybridSigner,
+    payer: TestAccountSigner,
     escrow_id: [u8; 32],
     chain_id: u64,
 }

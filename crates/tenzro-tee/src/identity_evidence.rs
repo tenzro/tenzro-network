@@ -48,9 +48,10 @@ pub fn endorsement_label(att: &MachineAttestation, roots_pem: &[String]) -> &'st
 ///    ([`registration_binding_holds`]);
 /// 2. the submitter holds `controller_pubkey`, shown by a signature over
 ///    [`registration_statement`];
-/// 3. the controller's hardware holds an ML-DSA-65 key, enrolled in state or
-///    named by the registration, and the proof's ML-DSA-65 leg verifies
-///    against it. An identity whose hardware holds none is not registered.
+/// 3. the registration names the identity's SLH-DSA-SHAKE-192s key and the
+///    proof carries both legs: the ML-DSA-65 signature of `controller_pubkey`
+///    and the SLH-DSA signature of that key. A registration without the
+///    second leg is refused, whatever the identity class.
 ///
 /// Without (2) a public key is enough to register: a passkey's public half is
 /// published to every relying party, so an attacker reads one and claims that
@@ -58,7 +59,7 @@ pub fn endorsement_label(att: &MachineAttestation, roots_pem: &[String]) -> &'st
 /// The record would name the victim's key and pay to the attacker's wallet.
 pub fn registration_is_authorized(
     payload: &tenzro_types::identity::RegisterIdentityPayload,
-    enrolled_pq: Option<&[u8]>,
+    enrolled_slh_dsa: Option<&[u8]>,
 ) -> bool {
     if !registration_binding_holds(&payload.did, &payload.controller_pubkey, &payload.metadata) {
         return false;
@@ -67,27 +68,20 @@ pub fn registration_is_authorized(
         return false;
     }
     let statement = tenzro_types::identity::registration_statement(payload);
-    possession_holds(payload, &statement, enrolled_pq)
+    possession_holds(payload, &statement, enrolled_slh_dsa)
 }
 
-/// The ML-DSA-65 key a registration enrols for its controller, for a
+/// The SLH-DSA key a registration enrols for its controller account, for a
 /// registration [`registration_is_authorized`] accepted: the key the
-/// registration names, when the controller has none enrolled in state and the
-/// proof carries the ML-DSA-65 leg, which was then verified against that key.
-/// A key already enrolled moves only by a signed rotation, so `None` then.
-pub fn registration_enrolled_pq_key<'a>(
+/// registration names, when the account has none enrolled in state. A key
+/// already enrolled is the key the registration names, so `None` then.
+pub fn registration_enrolled_slh_dsa_key<'a>(
     payload: &'a tenzro_types::identity::RegisterIdentityPayload,
-    enrolled_pq: Option<&[u8]>,
+    enrolled_slh_dsa: Option<&[u8]>,
 ) -> Option<&'a [u8]> {
-    use tenzro_types::identity::RegistrationProof as P;
-    if enrolled_pq.is_some() || payload.pq_verifying_key.is_empty() {
-        return None;
-    }
-    let (P::Hardware { signature } | P::TpmQuote { signature }) = &payload.proof;
-    signature
-        .pq
-        .is_some()
-        .then_some(payload.pq_verifying_key.as_slice())
+    enrolled_slh_dsa
+        .is_none()
+        .then_some(payload.slh_dsa_verifying_key.as_slice())
 }
 
 /// Whether `identity_type` is the class the DID's own prefix names. A machine
@@ -104,24 +98,21 @@ fn identity_type_matches_did(identity_type: &str, did: &str) -> bool {
         _ => false,
     }
 }
-/// Whether the proof shows possession of the controller key. The ML-DSA-65
-/// leg is checked against `enrolled_pq`, the key the controller has enrolled
-/// in state. With none enrolled, a leg the proof carries is checked against
-/// the key the registration names, which the statement commits to.
+/// Whether the proof shows possession of both keys the registration names.
 fn possession_holds(
     payload: &tenzro_types::identity::RegisterIdentityPayload,
     statement: &[u8; 32],
-    enrolled_pq: Option<&[u8]>,
+    enrolled_slh_dsa: Option<&[u8]>,
 ) -> bool {
     use tenzro_types::identity::RegistrationProof as P;
     match &payload.proof {
-        P::Hardware { signature } => signature_holds(payload, statement, signature, enrolled_pq),
+        P::Hardware { signature } => signature_holds(payload, statement, signature, enrolled_slh_dsa),
         // The quote answers a challenge over the DID and the controller key
-        // only, so it says nothing about the wallet, the post-quantum key or
+        // only, so it says nothing about the wallet, the SLH-DSA key or
         // the metadata. The controller key's signature over the statement
         // covers those; the quote shows the DID is this TPM's.
         P::TpmQuote { signature } => {
-            signature_holds(payload, statement, signature, enrolled_pq)
+            signature_holds(payload, statement, signature, enrolled_slh_dsa)
                 && payload
                     .metadata
                     .get(TPM_ATTESTATION_KEY)
@@ -133,72 +124,61 @@ fn possession_holds(
     }
 }
 
-/// Whether `signature` is the controller key's composite signature over
-/// `statement`, with the ML-DSA-65 leg checked against `enrolled_pq`, or
-/// with none enrolled against the key the registration names.
+/// Whether `signature` is the identity's signature over `statement` with
+/// both legs: ML-DSA-65 by `controller_pubkey` and SLH-DSA-SHAKE-192s by the
+/// key the registration names. An SLH-DSA key the controller account already
+/// has enrolled in state must be that same key.
 fn signature_holds(
     payload: &tenzro_types::identity::RegisterIdentityPayload,
     statement: &[u8; 32],
-    signature: &tenzro_types::account_signature::CompositeSignature,
-    enrolled_pq: Option<&[u8]>,
+    signature: &tenzro_types::account_signature::AccountSignature,
+    enrolled_slh_dsa: Option<&[u8]>,
 ) -> bool {
-    // A key enrolled in state always decides. Without one, a carried leg
-    // proves the submitter also holds the ML-DSA-65 key being registered.
-    let pq = match enrolled_pq {
-        Some(enrolled) => Some(enrolled),
-        None if signature.pq.is_some() && !payload.pq_verifying_key.is_empty() => {
-            Some(payload.pq_verifying_key.as_slice())
-        }
-        None => None,
-    };
-    // A registration is refused unless its hardware holds an ML-DSA-65 key
-    // and the proof's ML-DSA-65 leg verifies against it.
-    let Some(pq) = pq else {
+    let slh_dsa_key = payload.slh_dsa_verifying_key.as_slice();
+    if enrolled_slh_dsa.is_some_and(|enrolled| enrolled != slh_dsa_key) {
         return false;
-    };
-    composite_signature_holds(
+    }
+    account_signature_holds(
         &payload.controller_pubkey,
         statement,
         signature,
-        Some(pq),
-        tenzro_crypto::composite::PqPolicy::Required,
+        Some(slh_dsa_key),
+        tenzro_crypto::account_signature::SlhDsaPolicy::Required,
     )
 }
 
-/// Whether `signature` is the composite signature of the identity whose
-/// controller key is `controller_key` over `statement` (a statement the
-/// identity makes about itself, under its own domain), with the ML-DSA-65
-/// leg checked against `enrolled_pq`.
+/// Whether `signature` is the signature of the identity whose ML-DSA-65 key
+/// is `controller_key` over `statement` (a statement the identity makes about
+/// itself, under its own domain), with an SLH-DSA leg it carries checked
+/// against `enrolled_slh_dsa`.
 pub fn controller_signature_holds(
     controller_key: &[u8],
     statement: &[u8; 32],
-    signature: &tenzro_types::account_signature::CompositeSignature,
-    enrolled_pq: Option<&[u8]>,
+    signature: &tenzro_types::account_signature::AccountSignature,
+    enrolled_slh_dsa: Option<&[u8]>,
 ) -> bool {
-    composite_signature_holds(
+    account_signature_holds(
         controller_key,
         statement,
         signature,
-        enrolled_pq,
-        tenzro_crypto::composite::PqPolicy::WhenPresent,
+        enrolled_slh_dsa,
+        tenzro_crypto::account_signature::SlhDsaPolicy::WhenPresent,
     )
 }
 
-fn composite_signature_holds(
+fn account_signature_holds(
     controller_key: &[u8],
     statement: &[u8; 32],
-    signature: &tenzro_types::account_signature::CompositeSignature,
-    enrolled_pq: Option<&[u8]>,
-    policy: tenzro_crypto::composite::PqPolicy,
+    signature: &tenzro_types::account_signature::AccountSignature,
+    enrolled_slh_dsa: Option<&[u8]>,
+    policy: tenzro_crypto::account_signature::SlhDsaPolicy,
 ) -> bool {
-    use tenzro_crypto::composite::{CompositePublicKey, SignatureContext, verify_composite};
-    let Some(p256_xy) = p256_xy(controller_key) else {
+    use tenzro_crypto::account_signature::{AccountPublicKey, SignatureContext, verify_account_signature};
+    let Ok(key) = AccountPublicKey::new(controller_key.to_vec(), enrolled_slh_dsa.map(<[u8]>::to_vec))
+    else {
         return false;
     };
-    let Ok(key) = CompositePublicKey::new(p256_xy, enrolled_pq.map(<[u8]>::to_vec)) else {
-        return false;
-    };
-    verify_composite(
+    verify_account_signature(
         &key,
         SignatureContext::IdentityRegistration,
         statement,
@@ -206,16 +186,6 @@ fn composite_signature_holds(
         policy,
     )
     .is_ok()
-}
-
-/// The uncompressed P-256 point `x || y` of a controller key given as `x || y`
-/// or SEC1 uncompressed (`0x04 || x || y`).
-fn p256_xy(key: &[u8]) -> Option<Vec<u8>> {
-    match key.len() {
-        64 => Some(key.to_vec()),
-        65 if key[0] == 0x04 => Some(key[1..].to_vec()),
-        _ => None,
-    }
 }
 
 /// Whether `did` provably belongs to `controller_key`.
@@ -343,35 +313,120 @@ mod tests {
         assert!(!registration_binding_holds(&victim_did, &key, &md(&forged)));
     }
 
+    /// An identity root registers with both keys and both legs, whatever its
+    /// class: a person's registration without the SLH-DSA leg is refused.
+    #[test]
+    fn a_registration_without_the_slh_dsa_leg_is_refused() {
+        use tenzro_crypto::account_signature::testing::TestAccountSigner;
+        use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
+        use tenzro_types::identity::{
+            RegisterIdentityPayload, RegistrationProof, registration_statement,
+        };
+        let registration = |signer: &TestAccountSigner, slh_dsa_key: Vec<u8>| {
+            let key = signer.public_key().ml_dsa.clone();
+            let mut payload = RegisterIdentityPayload {
+                did: format!(
+                    "did:tenzro:human:{}",
+                    tenzro_types::did_derivation::human_id(&key)
+                ),
+                identity_type: "human".into(),
+                display_name: "Ada".into(),
+                controller_pubkey: key,
+                key_type: "ML-DSA-65".into(),
+                wallet_id: "wallet".into(),
+                wallet_address: tenzro_types::primitives::Address::new([1; 32]),
+                slh_dsa_verifying_key: slh_dsa_key,
+                metadata: BTreeMap::new(),
+                proof: RegistrationProof::Hardware {
+                    signature: tenzro_types::account_signature::AccountSignature::new(Vec::new()),
+                },
+            };
+            let signature = signer
+                .sign(
+                    SignatureContext::IdentityRegistration,
+                    &registration_statement(&payload),
+                )
+                .unwrap();
+            payload.proof = RegistrationProof::Hardware { signature };
+            payload
+        };
+        let root = TestAccountSigner::with_slh_dsa(11);
+        let slh_dsa = root.public_key().slh_dsa.clone().unwrap();
+
+        // Both keys named, both legs carried: accepted, and the SLH-DSA key
+        // is the one to enrol for an account that has none.
+        let both = registration(&root, slh_dsa.clone());
+        assert!(registration_is_authorized(&both, None));
+        assert!(registration_is_authorized(&both, Some(&slh_dsa)));
+        assert_eq!(
+            registration_enrolled_slh_dsa_key(&both, None),
+            Some(slh_dsa.as_slice())
+        );
+        assert_eq!(registration_enrolled_slh_dsa_key(&both, Some(&slh_dsa)), None);
+
+        // The account already enrolled another SLH-DSA key.
+        let other = TestAccountSigner::with_slh_dsa(12)
+            .public_key()
+            .slh_dsa
+            .clone()
+            .unwrap();
+        assert!(!registration_is_authorized(&both, Some(&other)));
+
+        // An ML-DSA-65 signature alone registers nothing, whether or not the
+        // registration names an SLH-DSA key.
+        let ml_dsa_only = TestAccountSigner::new(13);
+        assert!(!registration_is_authorized(
+            &registration(&ml_dsa_only, Vec::new()),
+            None
+        ));
+        assert!(!registration_is_authorized(
+            &registration(&ml_dsa_only, slh_dsa.clone()),
+            None
+        ));
+        assert!(
+            !registration_is_authorized(&registration(&ml_dsa_only, Vec::new()), Some(&slh_dsa)),
+            "a key enrolled in state does not stand in for the leg"
+        );
+
+        // The second leg removed from an accepted proof.
+        let mut stripped = both.clone();
+        let RegistrationProof::Hardware { signature } = &mut stripped.proof else {
+            unreachable!()
+        };
+        signature.slh_dsa = None;
+        assert!(!registration_is_authorized(&stripped, None));
+
+        // The SLH-DSA leg of another key.
+        let mut swapped = both;
+        swapped.slh_dsa_verifying_key = other;
+        assert!(!registration_is_authorized(&swapped, None));
+    }
+
     /// A machine registration whose quote someone captured: the same DID,
     /// key and quote, but the attacker's wallet. Only the registration the
     /// machine's controller key signed is authorized.
     #[test]
     fn a_captured_quote_does_not_authorize_another_wallet() {
-        use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+        use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
         use tenzro_types::identity::{
             RegisterIdentityPayload, RegistrationProof, registration_statement,
         };
-        let machine = tenzro_crypto::composite::testing::TestHybridSigner::hybrid(6);
-        let key = machine.public_key().p256.clone();
+        let machine = tenzro_crypto::account_signature::testing::TestAccountSigner::with_slh_dsa(6);
+        let key = machine.public_key().ml_dsa.clone();
         let (did, att) = attested(&SoftTpm::new(3), &key);
-        let signed = |wallet: u8, by: &tenzro_crypto::composite::testing::TestHybridSigner| {
+        let signed = |wallet: u8, by: &tenzro_crypto::account_signature::testing::TestAccountSigner| {
             let mut payload = RegisterIdentityPayload {
                 did: did.clone(),
                 identity_type: "machine".into(),
                 display_name: String::new(),
                 controller_pubkey: key.clone(),
-                key_type: "P-256".into(),
+                key_type: "ML-DSA-65".into(),
                 wallet_id: format!("wallet-{wallet}"),
                 wallet_address: tenzro_types::primitives::Address::new([wallet; 32]),
-                pq_verifying_key: machine.public_key().pq.clone().unwrap(),
+                slh_dsa_verifying_key: machine.public_key().slh_dsa.clone().unwrap(),
                 metadata: md(&att),
                 proof: RegistrationProof::Hardware {
-                    signature: tenzro_types::account_signature::CompositeSignature::classical(
-                        tenzro_types::account_signature::ClassicalProof::Raw {
-                            signature: Vec::new(),
-                        },
-                    ),
+                    signature: tenzro_types::account_signature::AccountSignature::new(Vec::new()),
                 },
             };
             let signature = by
@@ -386,19 +441,19 @@ mod tests {
         let theirs = signed(1, &machine);
         assert!(registration_is_authorized(&theirs, None));
 
-        // Hardware with no ML-DSA-65 key registers nothing.
+        // A registration that names no SLH-DSA key registers nothing.
         let mut no_pq = signed(1, &machine);
-        no_pq.pq_verifying_key = Vec::new();
+        no_pq.slh_dsa_verifying_key = Vec::new();
         assert!(!registration_is_authorized(&no_pq, None));
         let mut stripped = signed(1, &machine);
         if let tenzro_types::identity::RegistrationProof::TpmQuote { signature } =
             &mut stripped.proof
         {
-            signature.pq = None;
+            signature.slh_dsa = None;
         }
         assert!(
             !registration_is_authorized(&stripped, None),
-            "a proof without its ML-DSA-65 leg"
+            "a proof without its SLH-DSA leg"
         );
 
         let mut forged = signed(2, &machine);
@@ -407,7 +462,7 @@ mod tests {
             !registration_is_authorized(&forged, None),
             "the machine's signature covers only its own wallet"
         );
-        let attacker = tenzro_crypto::composite::testing::TestHybridSigner::hybrid(7);
+        let attacker = tenzro_crypto::account_signature::testing::TestAccountSigner::with_slh_dsa(7);
         assert!(
             !registration_is_authorized(&signed(2, &attacker), None),
             "signed by a key other than the quoted one"

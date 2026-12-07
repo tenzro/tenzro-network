@@ -11,16 +11,16 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
-use tenzro_crypto::composite::HybridSigner;
-use tenzro_crypto::composite::testing::TestHybridSigner;
-use tenzro_crypto::p256::{P256KeyPair, P256Signer};
+use tenzro_crypto::account_signature::AccountSigner;
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
+use tenzro_crypto::account_signature::{SignatureContext};
 use tenzro_node::{NodeConfig, RpcServer, TenzroNode};
 use tenzro_trust::credential::{Claim, ClaimKind, Subject, unsigned as unsigned_credential};
 use tenzro_trust::origin::{ObservedFile, OriginAttestation, OriginKind};
 use tenzro_trust::policy::{
     Clause, OperatorPolicy, PolicyTerms, ReceiptKey, Serves, violation_evidence,
 };
-use tenzro_trust::proof::{ProofRequest, attach_hardware, machine_did, options, signing_digest};
+use tenzro_trust::proof::{ProofRequest, attach_signature, machine_did, options, signing_digest};
 use tenzro_trust::status_list::{IssuerRevocation, Revocation};
 use tenzro_types::model::{JurisdictionClaim, JurisdictionReceipt};
 use tenzro_types::primitives::{Address, Hash, Timestamp};
@@ -31,32 +31,35 @@ fn operator() -> &'static dpop_bearer::OperatorKey {
     KEY.get_or_init(dpop_bearer::OperatorKey::new)
 }
 
-struct Key(P256Signer);
+struct Key(TestAccountSigner);
 
 impl Key {
     fn new(seed: u8) -> Self {
-        Key(P256Signer::from_keypair(
-            &P256KeyPair::from_secret_bytes(&[seed; 32]).unwrap(),
-        ))
+        Key(TestAccountSigner::new(seed))
     }
-    fn sec1(&self) -> [u8; 65] {
-        self.0.public_key_sec1()
+    fn public(&self) -> Vec<u8> {
+        self.0.public_key().ml_dsa.clone()
     }
     fn did(&self) -> String {
-        machine_did(&self.sec1())
+        machine_did(&self.public())
+    }
+    /// The signature the key makes over a proof's signing digest.
+    fn sign_digest(&self, digest: &[u8; 32]) -> Vec<u8> {
+        self.0
+            .sign(SignatureContext::Credential, digest)
+            .unwrap()
+            .ml_dsa
     }
     fn sign(&self, doc: Value) -> Value {
         let created = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let opts = options(&ProofRequest {
             signer_did: self.did(),
-            public_key_sec1: self.sec1(),
+            public_key: self.public(),
             purpose: "assertionMethod".into(),
             created,
-            rp_id: None,
         });
         let digest = signing_digest(&doc, &opts);
-        let sig: [u8; 64] = self.0.sign_prehash(&digest).as_bytes().try_into().unwrap();
-        attach_hardware(doc, opts, &sig)
+        attach_signature(doc, opts, &self.sign_digest(&digest))
     }
 }
 
@@ -264,7 +267,7 @@ async fn revocation_by_the_issuer_and_a_revoked_issuer_invalidate_credentials() 
 
 /// A receipt stamped the way a serving node stamps one: `signer`, the node's
 /// hardware identity stand-in, signs a batch holding the receipt.
-fn receipt(signer: &Arc<TestHybridSigner>, model_id: &str, country: &str) -> JurisdictionReceipt {
+fn receipt(signer: &Arc<TestAccountSigner>, model_id: &str, country: &str) -> JurisdictionReceipt {
     let mut r = JurisdictionReceipt {
         request_hash: Hash([1u8; 32]),
         response_hash: Hash([2u8; 32]),
@@ -277,8 +280,7 @@ fn receipt(signer: &Arc<TestHybridSigner>, model_id: &str, country: &str) -> Jur
             declared_at: Timestamp::new(0),
         },
         signed_at: Timestamp::new((now() + chrono::Duration::seconds(5)).timestamp_millis()),
-        signer_public_key: signer.public_key().p256.clone(),
-        signer_pq_key: signer.public_key().pq.clone(),
+        signer_public_key: signer.public_key().ml_dsa.clone(),
         batched: None,
     };
     let session = tenzro_crypto::batch::ImmediateRecordSigner::new(signer.clone());
@@ -294,7 +296,7 @@ async fn an_operator_serving_outside_its_own_policy_is_recorded_once_and_the_nod
     let _serial = SERIAL.lock().await;
     let (url, _shutdown, _tmp, _node) = setup().await;
     let op = Key::new(4);
-    let rs = Arc::new(TestHybridSigner::random());
+    let rs = Arc::new(TestAccountSigner::random());
     let terms = PolicyTerms {
         receipt_keys: vec![ReceiptKey::bind(rs.as_ref(), &op.did()).unwrap()],
         serves: Serves {
@@ -326,7 +328,7 @@ async fn an_operator_serving_outside_its_own_policy_is_recorded_once_and_the_nod
     );
     err(&call(&url, "tenzro_submitTrustRecord", json!({"record": fine})).await);
     // A receipt signed by a key the operator never bound proves nothing.
-    let framer = Arc::new(TestHybridSigner::random());
+    let framer = Arc::new(TestAccountSigner::random());
     let framed = violation_evidence(
         &policy,
         &receipt(&framer, "other-model", "DE"),
@@ -379,14 +381,12 @@ async fn a_back_dated_policy_is_refused() {
     );
     let opts = options(&ProofRequest {
         signer_did: op.did(),
-        public_key_sec1: op.sec1(),
+        public_key: op.public(),
         purpose: "assertionMethod".into(),
         created,
-        rp_id: None,
     });
     let digest = signing_digest(&doc, &opts);
-    let sig: [u8; 64] = op.0.sign_prehash(&digest).as_bytes().try_into().unwrap();
-    let signed = attach_hardware(doc, opts, &sig);
+    let signed = attach_signature(doc, opts, &op.sign_digest(&digest));
     assert!(
         err(&call(&url, "tenzro_submitTrustRecord", json!({"record": signed})).await)
             .contains("clock")

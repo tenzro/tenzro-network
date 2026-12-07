@@ -1,42 +1,42 @@
 /**
- * Passkey-first wallet RPC client.
+ * Wallet RPC client for accounts whose keys a passkey unlocks.
  *
  * Mirrors `crates/tenzro-node/src/passkey_rpc.rs` 1:1. Use this when you
  * need to talk to a Tenzro node from a browser, Tauri desktop, or Node.js
- * environment. The local-signing side (acquiring a WebAuthn assertion,
- * holding the platform authenticator handle) is covered by
- * [`PasskeyWallet`](./passkey.ts).
+ * environment. The passkey that unlocks a person's keys is a login and
+ * unlock device (see [`passkey.ts`](./passkey.ts)); it signs nothing here.
  */
 
 import type { KeystoreAnchor, KeystoreRecord } from "./keystore";
 import type { RpcClient } from "./rpc";
 
 /**
- * A hardware signature: the P-256 leg (a TPM / Secure Enclave `r || s`, or a
- * passkey assertion) and, when the hardware has one, the ML-DSA-65 leg. All
- * bytes hex.
+ * An account signature in the network's JSON form: the ML-DSA-65 signature
+ * and, for a key with an SLH-DSA key, the SLH-DSA leg. All bytes hex.
  */
-export interface CompositeSignature {
-	classical:
-		| { form: "raw"; signature: string }
-		| { form: "web_authn"; authenticator_data: string; client_data_json: string; signature: string };
-	pq?: string;
+export interface AccountSignature {
+	ml_dsa: string;
+	slh_dsa?: string;
 }
 
+/**
+ * `tenzro_enrollAccountKey`: enrol the ML-DSA-65 and SLH-DSA keys a person's
+ * device made, their seeds unwrapped with the PRF output of the passkey
+ * `credential_id_hex` names. The passkey unlocks the keys and carries no
+ * authority.
+ */
 export interface EnrollPasskeyParams {
 	display_name?: string;
-	passkey_public_key_hex: string;
+	/** The ML-DSA-65 verifying key (1952 bytes), hex. It names the account. */
+	account_public_key_hex: string;
+	/** The SLH-DSA-SHAKE-192s verifying key (48 bytes), hex. */
+	slh_dsa_public_key_hex: string;
+	/** The credential id of the passkey that unlocks the keys. */
 	credential_id_hex: string;
 	/**
-	 * The ML-DSA-65 verifying key of the hardware that holds the passkey, hex.
-	 * The authorization's `ml_dsa_signature_hex` signs the same challenge with
-	 * it, and passkey sign-in checks it.
-	 */
-	ml_dsa_public_key_hex: string;
-	/**
-	 * Proof the caller holds this passkey: its assertion over the
-	 * `webauthn_challenge` of an `enroll_passkey` custody challenge issued for
-	 * the passkey's P-256 key with the credential id as target.
+	 * Proof the caller holds these keys: its ML-DSA-65 and SLH-DSA signature
+	 * over an `enroll_key` custody challenge issued for the ML-DSA-65 key with
+	 * the credential id as target.
 	 */
 	authorization: CustodyAuthorization;
 	salt?: number;
@@ -45,8 +45,8 @@ export interface EnrollPasskeyParams {
 	 * `navigator.credentials.create()` returned as
 	 * `response.getAuthenticatorData()`. The node reads the credential's
 	 * backup flags from it after checking it names the passkey's relying
-	 * party, this credential and this key. Required, except for a further
-	 * wallet (salt > 0) under an existing identity.
+	 * party and this credential; it is evidence, not authority. Required,
+	 * except for a further wallet (salt > 0) under an existing identity.
 	 */
 	registration_authenticator_data_hex?: string;
 	/**
@@ -54,6 +54,11 @@ export interface EnrollPasskeyParams {
 	 * domain. Defaults to the node's own.
 	 */
 	rp_id?: string;
+	/**
+	 * The enrolled keys' signature over the identity's registration
+	 * statement, which registers the identity on chain.
+	 */
+	registration_proof?: AccountSignature;
 }
 
 export interface EnrollPasskeyResponse {
@@ -68,13 +73,6 @@ export interface EnrollPasskeyResponse {
 	anchor: KeystoreAnchor | null;
 }
 
-export interface WebAuthnAssertionJson {
-	authenticator_data: number[] | Uint8Array;
-	client_data_json: number[] | Uint8Array;
-	signature: number[] | Uint8Array;
-	user_handle?: number[] | Uint8Array | null;
-}
-
 /**
  * Which custody change a challenge authorizes.
  *
@@ -86,11 +84,10 @@ export interface WebAuthnAssertionJson {
 export type CustodyOperation =
 	| "set_cluster_membership"
 	/**
-	 * Prove possession of a passkey before it is enrolled. The account is the
-	 * passkey's 64-byte P-256 public key (`x || y`) and the target its
-	 * credential id.
+	 * Prove possession of the keys before they are enrolled. The account is
+	 * the ML-DSA-65 public key (1952 bytes) and the target its credential id.
 	 */
-	| "enroll_passkey"
+	| "enroll_key"
 	/**
 	 * Delegate an agent. The account is the controller's smart account; the
 	 * node computes the target from the terms sent as `delegation`.
@@ -136,11 +133,6 @@ export interface CustodyChallengeResponse {
 	challenge_id: string;
 	/** The 32-byte challenge digest, `0x`-prefixed. */
 	challenge_hex: string;
-	/**
-	 * The WebAuthn challenge the passkey signs: the composite digest of
-	 * `challenge_hex` under the account-owner context, base64url.
-	 */
-	webauthn_challenge: string;
 	/** The account it was issued for. */
 	account_address: string;
 	/** The target the challenge is bound to, `0x`-prefixed. */
@@ -167,17 +159,15 @@ export interface CustodyChallengeResponse {
 export interface CustodyAuthorization {
 	/** From {@link CustodyChallengeResponse.challenge_id}. */
 	challenge_id: string;
-	/** A credential **already enrolled** on this account. */
+	/** The keystore name (credential id) of a key **already enrolled** on this account. */
 	credential_id_hex: string;
-	/** That credential's assertion over {@link CustodyChallengeResponse.webauthn_challenge}. */
-	assertion: Record<string, unknown>;
 	/**
-	 * The hardware ML-DSA-65 leg, required when the account has one enrolled:
-	 * a signature over the composite representative of the challenge digest
-	 * under the account-owner context.
+	 * That key's account signature over {@link CustodyChallengeResponse.challenge_hex}
+	 * under the account-owner context: ML-DSA-65, with the SLH-DSA leg when
+	 * the key has one enrolled.
 	 */
-	ml_dsa_signature_hex?: string;
-	/** For an account with no keystore on chain yet: its first passkey, which must derive the account. */
+	signature: AccountSignature;
+	/** For an account with no keystore on chain yet: its first key, which must derive the account. */
 	anchor?: KeystoreAnchor;
 }
 
@@ -251,7 +241,7 @@ export class PasskeyRpcClient {
 
 	enroll(params: EnrollPasskeyParams): Promise<EnrollPasskeyResponse> {
 		return this.rpc.call(
-			"tenzro_enrollPasskey",
+			"tenzro_enrollAccountKey",
 			params as unknown as Record<string, unknown>,
 		);
 	}

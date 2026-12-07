@@ -187,34 +187,17 @@ verifyAuditLog(): Promise<{ ok: boolean; records: number; segments: string[]; fi
 
 Operations on the keys of the signer's own account.
 
-#### `enrollPqKey`
+#### `enrollSlhDsaKey`
 
-Enroll the hardware's ML-DSA-65 key as the account's post-quantum key, or replace the enrolled one. The hardware signs the proof of possession and the transaction; no key leaves it.
+Enroll the signer's SLH-DSA key as the account's second signature key, or replace the enrolled one. The signer signs the proof of possession (its SLH-DSA leg) and the transaction; no key leaves the hardware.
 
 ```ts
-enrollPqKey(signer: HybridSigner): Promise<unknown>
+enrollSlhDsaKey(signer: AccountSigner): Promise<unknown>
 ```
 
 | Param | Type | Description |
 |---|---|---|
-| `signer` | `HybridSigner` |  |
-
-**Returns** `Promise<unknown>`
-
-**Errors** Throws on invalid input.
-
-#### `sendEnrolling`
-
-Send `tx`; if the node answers that the account has no ML-DSA-65 key enrolled, enroll the hardware's key and send it again. An account signs nothing until it has enrolled one, so this is how a new account sends its first transaction.
-
-```ts
-sendEnrolling(signer: HybridSigner, tx: TypedTransaction): Promise<unknown>
-```
-
-| Param | Type | Description |
-|---|---|---|
-| `signer` | `HybridSigner` |  |
-| `tx` | `TypedTransaction` |  |
+| `signer` | `AccountSigner` |  |
 
 **Returns** `Promise<unknown>`
 
@@ -1059,23 +1042,24 @@ static connect(url: string, credential: AccessCredential, options?: ConnectOptio
 
 ### AuthClient
 
-Client for OAuth 2.1 + DPoP onboarding RPCs. Onboarding uses OAuth 2.1 (RFC 6749 successor) + DPoP-bound JWTs (RFC 9449) + Rich Authorization Requests (RFC 9396). Participants — humans, delegated agents under a human controller, and fully autonomous agents — onboard via the three RPCs exposed here. Each call provisions a TDIP identity (+ permissionless wallet) and returns a JWT bound to a holder-supplied DPoP `jkt` (RFC 7638 thumbprint of the holder's Ed25519 public key). Subsequent privileged calls (sign + send transaction, escrow create, release/refund, etc.) authenticate by sending the JWT in the `Authorization: DPoP <jwt>` header alongside a per-request DPoP proof in the `DPoP` header. The SDK forwards both headers automatically when the `TENZRO_BEARER_JWT` and `TENZRO_DPOP_PROOF` environment variables are set in Node — see {@link RpcClient} for the transport-level wiring.
+Client for OAuth 2.1 + DPoP onboarding RPCs. Onboarding uses OAuth 2.1 (RFC 6749 successor) + DPoP-bound JWTs (RFC 9449) + Rich Authorization Requests (RFC 9396). Participants — humans, delegated agents under a human controller, and fully autonomous agents — onboard via the three RPCs exposed here. Each call provisions a TDIP identity (+ permissionless wallet) and returns a JWT bound to a holder-supplied DPoP `jkt` (RFC 7638 thumbprint of the holder's DPoP public key). Subsequent privileged calls (sign + send transaction, escrow create, release/refund, etc.) authenticate by sending the JWT in the `Authorization: DPoP <jwt>` header alongside a per-request DPoP proof in the `DPoP` header. The SDK forwards both headers automatically when the `TENZRO_BEARER_JWT` and `TENZRO_DPOP_PROOF` environment variables are set in Node — see {@link RpcClient} for the transport-level wiring.
 
 #### `onboardHuman`
 
-Onboard a new **human** participant — provisions a TDIP `did:tenzro:human:*` identity rooted in the caller's passkey, a permissionless wallet, and returns an OAuth 2.1 access token. The node only onboards a caller that proves it holds the passkey. This method requests the `enroll_passkey` custody challenge for exactly that passkey and hands it to `authorize`, which has the authenticator sign its `webauthn_challenge`. The SDK never sees the private key.
+Onboard a new **human** participant — provisions a TDIP `did:tenzro:human:*` identity rooted in the caller's ML-DSA-65 and SLH-DSA keys (seeds unwrapped on the person's device with a passkey's PRF output), a permissionless wallet, and returns an OAuth 2.1 access token. The node only onboards a caller that proves it holds the keys. This method requests the `enroll_key` custody challenge for exactly that ML-DSA-65 key and hands it to `authorize`, which signs it with both keys. The SDK never sees a private key.
 
 ```ts
-onboardHuman(displayName: string, credentialIdHex: string, publicKeyHex: string, authorize: (challenge: CustodyChallengeResponse) => Promise<CustodyAuthorization>, dpopJkt?: string): Promise<OnboardSession>
+onboardHuman(displayName: string, credentialIdHex: string, publicKeyHex: string, slhDsaPublicKeyHex: string, authorize: (challenge: CustodyChallengeResponse) => Promise<CustodyAuthorization>, dpopJkt?: string): Promise<OnboardSession>
 ```
 
 | Param | Type | Description |
 |---|---|---|
 | `displayName` | `string` | human-readable label surfaced in approver UIs |
-| `credentialIdHex` | `string` | the passkey's credential id |
-| `publicKeyHex` | `string` | the passkey's P-256 public key, raw `x \|\| y` or SEC1 uncompressed (`04 \|\| x \|\| y`) |
-| `authorize` | `(challenge: CustodyChallengeResponse) => Promise<CustodyAuthorization>` | signs the issued challenge on the caller's authenticator; its `credential_id_hex` must be `credentialIdHex` |
-| `dpopJkt` | `string \| undefined` | optional RFC 7638 JWK thumbprint of the holder's Ed25519 public key. If supplied, the issued JWT is DPoP-bound to that key and every subsequent privileged call must accompany the bearer with a fresh DPoP proof signed by the same key. Strongly recommended. |
+| `credentialIdHex` | `string` | the credential id of the passkey that unlocks the keys |
+| `publicKeyHex` | `string` | the ML-DSA-65 public key (1952 bytes) |
+| `slhDsaPublicKeyHex` | `string` | the SLH-DSA-SHAKE-192s public key (48 bytes) |
+| `authorize` | `(challenge: CustodyChallengeResponse) => Promise<CustodyAuthorization>` | signs the issued challenge with the enrolled keys; its `credential_id_hex` must be `credentialIdHex` |
+| `dpopJkt` | `string \| undefined` | optional RFC 7638 JWK thumbprint of the holder's DPoP public key. If supplied, the issued JWT is DPoP-bound to that key and every subsequent privileged call must accompany the bearer with a fresh DPoP proof signed by the same key. Strongly recommended. |
 
 **Returns** `Promise<OnboardSession>`
 
@@ -1085,7 +1069,7 @@ onboardHuman(displayName: string, credentialIdHex: string, publicKeyHex: string,
 
 #### `onboardDelegatedAgent`
 
-Onboard a **machine** as a delegated agent of an existing `controllerDid` (a human). The machine's key lives in its TPM or Secure Enclave; `devicePublicKeyHex` is its public half. The controller approves the machine's terms, with its hardware key as the single serving node, through a `delegate_agent` custody challenge on their smart account; `authorize` signs it with a passkey enrolled there.
+Onboard a **machine** as a delegated agent of an existing `controllerDid` (a human). The machine's key lives in its TPM or Secure Enclave; `devicePublicKeyHex` is its public half. The controller approves the machine's terms, with its hardware key as the single serving node, through a `delegate_agent` custody challenge on their smart account; `authorize` signs it with a key enrolled there.
 
 ```ts
 onboardDelegatedAgent(accountAddress: string, controllerDid: string, devicePublicKeyHex: string, machineId: string, capabilities: string[], delegationScope: unknown, authorize: (challenge: CustodyChallengeResponse) => Promise<RootAuthorization>, dpopJkt?: string): Promise<OnboardSession>
@@ -1147,7 +1131,7 @@ agentVoucher(channelId: string, cumulativeAmount: string): Promise<AgentVoucherR
 
 #### `delegateAgent`
 
-Delegate an agent with its root's approval: a human's passkey, or a machine's hardware key (machineRootAuthorization). `terms` names the controller, the agent, its scope and limits, its capabilities, its serving nodes as `[{machine_did, operator_did}]`, `min_distinct_operators` and `expires_at_ms`. The node completes each serving node's key and returns a challenge over the completed terms; `authorize` signs it with a passkey enrolled on the controller's smart account. The serving nodes deliver the agent's access tokens; the result says how each delivery went.
+Delegate an agent with its root's approval: a human root's key ({@link rootCustodyAuthorization}), or a machine root's key (machineRootAuthorization). `terms` names the controller, the agent, its scope and limits, its capabilities, its serving nodes as `[{machine_did, operator_did}]`, `min_distinct_operators` and `expires_at_ms`. The node completes each serving node's key and returns a challenge over the completed terms; `authorize` signs it with a key enrolled on the controller's smart account. The serving nodes deliver the agent's access tokens; the result says how each delivery went.
 
 ```ts
 delegateAgent(accountAddress: string, terms: AgentTerms, authorize: (challenge: CustodyChallengeResponse) => Promise<RootAuthorization>): Promise<DelegatedAgent>
@@ -1167,7 +1151,7 @@ delegateAgent(accountAddress: string, terms: AgentTerms, authorize: (challenge: 
 
 #### `updateAgentTerms`
 
-Replace a delegated agent's terms with the controller's passkey. The agent's DID stays the same; with `rotateTokens` set, its live access tokens are withdrawn and the result counts them.
+Replace a delegated agent's terms with the controller's key. The agent's DID stays the same; with `rotateTokens` set, its live access tokens are withdrawn and the result counts them.
 
 ```ts
 updateAgentTerms(accountAddress: string, agentDid: string, terms: AgentTerms, rotateTokens: boolean, authorize: (challenge: CustodyChallengeResponse) => Promise<RootAuthorization>): Promise<AgentTermsUpdate>
@@ -1189,15 +1173,15 @@ updateAgentTerms(accountAddress: string, agentDid: string, terms: AgentTerms, ro
 
 #### `revokeIdentity`
 
-Revoke an identity with its root's approval (a passkey, or a machine's hardware key): a root revokes itself, a delegated agent is revoked by the controller its terms name, and a machine a root registered by that root. `accountAddress` is the approving root's account and `approverDid` the root (`did` itself by default). `approve` signs the `revoke_identity` challenge, which covers `did` and `reason`, and returns the root's key and signature ({@link passkeyRootApproval}, {@link machineRootApproval}). The SDK puts the approval into a `RevokeIdentity` transaction, signs it with `signer` (any account may send it; the approval authorises it) and submits it with `tenzro_revokeIdentity`. Every validator re-verifies the approval; once the transaction is in a block every node treats the identity as revoked and revokes its tokens, and revoking a root also revokes every agent it delegated.
+Revoke an identity with its root's approval (its ML-DSA-65 key): a root revokes itself, a delegated agent is revoked by the controller its terms name, and a machine a root registered by that root. `accountAddress` is the approving root's account and `approverDid` the root (`did` itself by default). `approve` signs the `revoke_identity` challenge, which covers `did` and `reason`, and returns the root's key and signature ({@link rootApproval}). The SDK puts the approval into a `RevokeIdentity` transaction, signs it with `signer` (any account may send it; the approval authorises it) and submits it with `tenzro_revokeIdentity`. Every validator re-verifies the approval; once the transaction is in a block every node treats the identity as revoked and revokes its tokens, and revoking a root also revokes every agent it delegated.
 
 ```ts
-revokeIdentity(signer: HybridSigner, accountAddress: string, did: string, approve: (challenge: CustodyChallengeResponse) => Promise<RootApproval>, options?: { approverDid?: string; reason?: string; }): Promise<RevokeResponse>
+revokeIdentity(signer: AccountSigner, accountAddress: string, did: string, approve: (challenge: CustodyChallengeResponse) => Promise<RootApproval>, options?: { approverDid?: string; reason?: string; }): Promise<RevokeResponse>
 ```
 
 | Param | Type | Description |
 |---|---|---|
-| `signer` | `HybridSigner` |  |
+| `signer` | `AccountSigner` |  |
 | `accountAddress` | `string` |  |
 | `did` | `string` |  |
 | `approve` | `(challenge: CustodyChallengeResponse) => Promise<RootApproval>` |  |
@@ -1298,7 +1282,7 @@ exchangeToken(subjectToken: string, childBearerDid: string, childDpopJkt: string
 |---|---|---|
 | `subjectToken` | `string` | the parent JWT (validated for signature, exp, and revocation by the AS) |
 | `childBearerDid` | `string` | DID that will be the `sub` of the child JWT |
-| `childDpopJkt` | `string` | RFC 7638 JWK thumbprint of the child holder's Ed25519 public key. The child token will be DPoP-bound to it. |
+| `childDpopJkt` | `string` | RFC 7638 JWK thumbprint of the child holder's DPoP public key. The child token will be DPoP-bound to it. |
 | `requestedRar` | `unknown` | typed scope envelope (RFC 9396) the child should carry. Must be a subset of the parent's `authorization_details`. |
 | `requestedAapCapabilities` | `unknown[]` | AAP `aap_capabilities` claim list. Must be a subset of the parent's capabilities. |
 | `requestedTtlSecs` | `number \| undefined` | optional override; clamped to the engine's `max_ttl_secs` and parent's remaining lifetime. |
@@ -1412,12 +1396,12 @@ Client for the governed bridge routes.
 Send `amount` base units out over the route to `targetChain`, to `recipient` (hex), as a `Bridge` transaction `signer` signs locally. `asset` names a carried asset (`USDC`); omit it to move TNZO.
 
 ```ts
-send(signer: HybridSigner, targetChain: string, recipient: string, amount: bigint, asset?: string): Promise<unknown>
+send(signer: AccountSigner, targetChain: string, recipient: string, amount: bigint, asset?: string): Promise<unknown>
 ```
 
 | Param | Type | Description |
 |---|---|---|
-| `signer` | `HybridSigner` |  |
+| `signer` | `AccountSigner` |  |
 | `targetChain` | `string` |  |
 | `recipient` | `string` |  |
 | `amount` | `bigint` |  |
@@ -1791,12 +1775,12 @@ priceFeed(query?: PriceFeedQuery): Promise<PriceFeed>
 Rent capacity from a bonded provider: sign and submit the stream escrow {@link rentTransaction} builds, returning `tenzro_sendRawTransaction`'s answer. The provider draws each accrued epoch with `ClaimEscrowStream`; the renter stops the rental with `RefundEscrow`.
 
 ```ts
-rent(signer: HybridSigner, request: RentRequest): Promise<unknown>
+rent(signer: AccountSigner, request: RentRequest): Promise<unknown>
 ```
 
 | Param | Type | Description |
 |---|---|---|
-| `signer` | `HybridSigner` |  |
+| `signer` | `AccountSigner` |  |
 | `request` | `RentRequest` |  |
 
 **Returns** `Promise<unknown>`
@@ -1812,12 +1796,12 @@ Client for deploying EVM contracts and reading them.
 Sign a ContractDeploy transaction with `signer` and submit it. The signature covers the code, the arguments, the nonce, the chain and the sender; the contract is created when a block executes it.
 
 ```ts
-deploy(signer: HybridSigner, params: DeployContractParams): Promise<DeployResult>
+deploy(signer: AccountSigner, params: DeployContractParams): Promise<DeployResult>
 ```
 
 | Param | Type | Description |
 |---|---|---|
-| `signer` | `HybridSigner` |  |
+| `signer` | `AccountSigner` |  |
 | `params` | `DeployContractParams` |  |
 
 **Returns** `Promise<DeployResult>`
@@ -1852,7 +1836,7 @@ Client for cryptographic operations. Provides signing with the caller's bound wa
 
 #### `verifySignature`
 
-Verify a composite signature over a message against an account's P-256 key, in the signed-message context. The node also checks the ML-DSA leg when the account has enrolled one.
+Verify an account signature over a message against an account's ML-DSA-65 key, in the signed-message context. The node also checks the SLH-DSA leg when the account has enrolled one.
 
 ```ts
 verifySignature(publicKey: string, messageHex: string, signature: Record<string, unknown>): Promise<VerifyResult>
@@ -1860,9 +1844,9 @@ verifySignature(publicKey: string, messageHex: string, signature: Record<string,
 
 | Param | Type | Description |
 |---|---|---|
-| `publicKey` | `string` | Hex-encoded P-256 public key |
+| `publicKey` | `string` | Hex-encoded ML-DSA-65 public key (1952 bytes) |
 | `messageHex` | `string` | The message bytes, hex |
-| `signature` | `Record<string, unknown>` | The composite signature in the network's JSON form (as `compositeSignatureJson` builds it) |
+| `signature` | `Record<string, unknown>` | The account signature in the network's JSON form (as `accountSignatureJson` builds it) |
 
 **Returns** `Promise<VerifyResult>`
 
@@ -2029,11 +2013,11 @@ retention(): Promise<unknown>
 
 ### DeviceClient
 
-Devices bound to a Tenzro identity, and machine ownership. A Tenzro identity links devices the way a platform account does, except the link is not a platform account. No Apple, Google or Microsoft sign-in is an identity authority here: what the node trusts is a WebAuthn attestation it verifies to a vendor root it pins, so "hardware-bound" is a fact the device proved rather than a claim its cloud account made. A wallet cannot sit behind one device. `walletReadiness` reports whether a second bound device exists yet, and names the remedy when it does not.
+Devices bound to a Tenzro identity, and machine ownership. A Tenzro identity links devices the way a platform account does, except the link is not a platform account. No Apple, Google or Microsoft sign-in is an identity authority here: what the node trusts is a WebAuthn attestation it verifies to a vendor root it pins, so "hardware-bound" is a fact the device proved rather than a claim its cloud account made. Devices are login and unlock factors and attestation evidence; account authority is the ML-DSA-65 key. A wallet cannot sit behind one device. `walletReadiness` reports whether a second bound device exists yet, and names the remedy when it does not.
 
 #### `challenge`
 
-The single-use custody challenge a device change answers: `bind_device` for `(identityDid, label)`, `revoke_device` for `(identityDid, credentialId)`, `transfer_machine_ownership` for `(machineDid, newOwnerDid)`. A registration signs `challenge_hex` as its WebAuthn challenge; an assertion from a bound device signs `webauthn_challenge`.
+The single-use custody challenge a device change answers: `bind_device` for `(identityDid, label)`, `revoke_device` for `(identityDid, credentialId)`, `transfer_machine_ownership` for `(machineDid, newOwnerDid)`. A registration and an assertion from a bound device both take `challenge_hex` as their WebAuthn challenge.
 
 ```ts
 challenge(operation: "bind_device" | "revoke_device" | "transfer_machine_ownership", accountDid: string, target: string): Promise<CustodyChallengeResponse>
@@ -3128,7 +3112,7 @@ proof(htm: string, htu: string, accessToken: string): Promise<string>
 
 ### HardwareKeySigner
 
-A {@link Signer} whose key lives in this machine's TPM or Secure Enclave.
+The account signer of this machine's TPM or Secure Enclave: the ML-DSA-65 `AccountKey` signs as authority; the P-256 `DeviceKey` supplies attestation and external-protocol signatures only.
 
 #### `describe`
 
@@ -3146,61 +3130,77 @@ describe(): SignerKind
 
 Read-only `string`.
 
-#### `publicKey`
+#### `mlDsaPublicKey`
 
-Uncompressed SEC1 P-256 public key (65 bytes).
+The ML-DSA-65 verifying key (1952 bytes) that names the account.
 
 ```ts
-publicKey(): Uint8Array
+mlDsaPublicKey(): Uint8Array
 ```
 
 **Returns** `Uint8Array<ArrayBufferLike>`
 
 **Errors** Throws on invalid input.
 
-#### `publicKeyJwk`
+#### `signAccount`
 
-P-256 public key as a JWK, for DPoP and DID documents.
-
-```ts
-publicKeyJwk(): { kty: "EC"; crv: "P-256"; x: string; y: string; }
-```
-
-**Returns** `{ kty: "EC"; crv: "P-256"; x: string; y: string; }`
-
-**Errors** Throws on invalid input.
-
-#### `p256PublicKey`
-
-The P-256 public key as `x || y` (64 bytes); it names the account.
+The ML-DSA-65 signature over `mPrime`; the hardware key has no SLH-DSA leg.
 
 ```ts
-p256PublicKey(): Uint8Array
-```
-
-**Returns** `Uint8Array<ArrayBufferLike>`
-
-**Errors** Throws on invalid input.
-
-#### `signComposite`
-
-The composite signature over `mPrime`: the P-256 leg over `SHA-256(mPrime)`. The native binding exposes no ML-DSA-65 key, so the post-quantum leg is absent; the node refuses the signature for an account that enrolled one.
-
-```ts
-signComposite(mPrime: Uint8Array): Promise<[Uint8Array, Uint8Array | null]>
+signAccount(mPrime: Uint8Array): Promise<AccountSignatureLegs>
 ```
 
 | Param | Type | Description |
 |---|---|---|
 | `mPrime` | `Uint8Array<ArrayBufferLike>` |  |
 
-**Returns** `Promise<[Uint8Array<ArrayBufferLike>, Uint8Array<ArrayBufferLike> \| null]>`
+**Returns** `Promise<AccountSignatureLegs>`
+
+**Errors** Throws on invalid input.
+
+#### `externalPublicKey`
+
+The hardware P-256 public key, `x || y` (64 bytes), for external protocols (DPoP, HTTP message signatures). Not a Tenzro account key.
+
+```ts
+externalPublicKey(): Uint8Array
+```
+
+**Returns** `Uint8Array<ArrayBufferLike>`
+
+**Errors** Throws on invalid input.
+
+#### `externalPublicKeyJwk`
+
+{@link externalPublicKey} as a JWK, for DPoP proofs and DID documents.
+
+```ts
+externalPublicKeyJwk(): { kty: "EC"; crv: "P-256"; x: string; y: string; }
+```
+
+**Returns** `{ kty: "EC"; crv: "P-256"; x: string; y: string; }`
+
+**Errors** Throws on invalid input.
+
+#### `signExternal`
+
+ES256 over `data` for an external protocol that fixes that format: raw low-S `r || s` (64 bytes) over `SHA-256(data)`. It is never Tenzro authority: `data` that begins with the Tenzro signature prefix is refused.
+
+```ts
+signExternal(data: Uint8Array): Promise<Uint8Array>
+```
+
+| Param | Type | Description |
+|---|---|---|
+| `data` | `Uint8Array<ArrayBufferLike>` |  |
+
+**Returns** `Promise<Uint8Array<ArrayBufferLike>>`
 
 **Errors** Throws on invalid input.
 
 #### `sign`
 
-ECDSA-P256 over a 32-byte digest; `bytes` is raw low-S `r || s`.
+ES256 over a 32-byte digest for external protocols (see {@link signExternal}); `bytes` is raw low-S `r || s`.
 
 ```ts
 sign(hash: Uint8Array, _context?: SignContext): Promise<SignerSignature>
@@ -3217,6 +3217,8 @@ sign(hash: Uint8Array, _context?: SignContext): Promise<SignerSignature>
 
 #### `attest`
 
+The hardware's attestation evidence for the P-256 key: evidence, not authority.
+
 ```ts
 attest(): Promise<HardwareAttestation>
 ```
@@ -3228,12 +3230,13 @@ attest(): Promise<HardwareAttestation>
 #### `static fromNative`
 
 ```ts
-static fromNative(key: NativeDeviceKey): HardwareKeySigner
+static fromNative(account: NativeAccountKey, device: NativeDeviceKey): HardwareKeySigner
 ```
 
 | Param | Type | Description |
 |---|---|---|
-| `key` | `NativeDeviceKey` |  |
+| `account` | `NativeAccountKey` |  |
+| `device` | `NativeDeviceKey` |  |
 
 **Returns** `HardwareKeySigner`
 
@@ -3245,15 +3248,15 @@ Client for Tenzro Decentralized Identity Protocol (TDIP) operations. Supports bo
 
 #### `registerHuman`
 
-Register a human identity bound to a passkey (`tenzro_registerIdentity` with `identity_type` `human`). `publicKey` is the passkey's P-256 key and `credentialId` its credential id (both hex); `proof` is the passkey's composite signature over the registration statement under the `IdentityRegistration` context, which the node requires. Applications enrolling a passkey from a browser use `PasskeyRpcClient.enroll` instead, which takes the WebAuthn registration as it comes.
+Register a human identity (`tenzro_registerIdentity` with `identity_type` `human`). `publicKey` is the person's ML-DSA-65 key (1952 bytes) and `slhDsaPublicKey` its SLH-DSA key (48 bytes); `credentialId` is the id of the passkey that unlocks them (all hex). `proof` is the keys' account signature (`{ml_dsa, slh_dsa}`) over the registration statement under the `IdentityRegistration` context, which the node requires. Applications enrolling from a browser use `PasskeyRpcClient.enroll` instead, which takes the passkey registration as it comes.
 
 ```ts
-registerHuman(params: { displayName: string; publicKey: string; credentialId: string; proof: Record<string, unknown>; }): Promise<RegisterIdentityResult>
+registerHuman(params: { displayName: string; publicKey: string; slhDsaPublicKey: string; credentialId: string; proof: Record<string, unknown>; }): Promise<RegisterIdentityResult>
 ```
 
 | Param | Type | Description |
 |---|---|---|
-| `params` | `{ displayName: string; publicKey: string; credentialId: string; proof: Record<string, unknown>; }` |  |
+| `params` | `{ displayName: string; publicKey: string; slhDsaPublicKey: string; credentialId: string; proof: Record<string, unknown>; }` |  |
 
 **Returns** `Promise<RegisterIdentityResult>` The DID and the hash of the `RegisterIdentity` transaction that replicates it. The node records nothing when it cannot submit that transaction, and the call fails instead.
 
@@ -3263,16 +3266,16 @@ registerHuman(params: { displayName: string; publicKey: string; credentialId: st
 
 #### `registerMachine`
 
-Register a machine identity under a controller (`tenzro_registerMachineIdentity`). The machine acts for its controller, carries its delegation scope and draws on its admission quota, so the controller signs the request: `controller` is the controller's own passkey, TPM or Secure Enclave signer, and the request carries its DID envelope over every field. The node refuses a request without one, or with one from any other DID.
+Register a machine identity under a controller (`tenzro_registerMachineIdentity`). The machine acts for its controller, carries its delegation scope and draws on its admission quota, so the controller signs the request: `controller` is the controller's own ML-DSA-65 signer, and the request carries its DID envelope over every field. The node refuses a request without one, or with one from any other DID.
 
 ```ts
-registerMachine(params: { controllerDid: string; publicKey: string; capabilities: string[]; }, controller: HybridSigner): Promise<IdentityInfo>
+registerMachine(params: { controllerDid: string; publicKey: string; slhDsaPublicKey?: string; capabilities: string[]; }, controller: AccountSigner): Promise<IdentityInfo>
 ```
 
 | Param | Type | Description |
 |---|---|---|
-| `params` | `{ controllerDid: string; publicKey: string; capabilities: string[]; }` |  |
-| `controller` | `HybridSigner` | Signer holding the key `controllerDid` resolves to |
+| `params` | `{ controllerDid: string; publicKey: string; slhDsaPublicKey?: string; capabilities: string[]; }` |  |
+| `controller` | `AccountSigner` | Signer holding the key `controllerDid` resolves to |
 
 **Returns** `Promise<IdentityInfo>` The machine's DID, its controller, status and capabilities
 
@@ -3354,7 +3357,7 @@ listIdentities(identityType?: IdentityType): Promise<IdentityList>
 
 #### `joinAsMicroNode`
 
-Join the Tenzro Network as a MicroNode participant. Zero-install — no P2P binary required. Provisions a TDIP DID and a wallet bound to the caller's identity key: the P-256 public key (x || y, hex) with the passkey `credential_id` of a human, or the `machine_id` of a secure-element key. The node never mints a key.
+Join the Tenzro Network as a MicroNode participant. Zero-install — no P2P binary required. Provisions a TDIP DID and a wallet bound to the caller's identity key: the ML-DSA-65 public key (hex) with the passkey `credential_id` of a human, or the `machine_id` of a secure-element key. The node never mints a key.
 
 ```ts
 joinAsMicroNode(params: { public_key: string; credential_id?: string; machine_id?: string; display_name?: string; origin?: string; participant_type?: string; }): Promise<JoinAsMicroNodeResponse>
@@ -3456,21 +3459,21 @@ nodeDidDocument<T = unknown>(): Promise<T>
 
 **Errors** Rejects with `RpcCallError` carrying the node's JSON-RPC error code and message.
 
-#### `rotateIdentityToPq`
+#### `rotateIdentityKey`
 
-`tenzro_rotateIdentityToPq`: hand the authority of `did` to the hardware ML-DSA-65 key `new_pq_key` (hex). The key the DID derives from signs the rotation (`authority_signature`) and the new key signs it (`new_key_signature`); `sequence` is the next rotation number.
+`tenzro_rotateIdentityKey`: replace the key of an identity root while its DID stays the one its first key derived. A rotation is a root object: the key in force signs it (`replaced_key_signature`) and the new key proves possession (`new_key_signature`), each with ML-DSA-65 and SLH-DSA as an account signature `{ml_dsa, slh_dsa}`; `new_key` is `{ml_dsa, slh_dsa}` (hex), `backend` is `secure_enclave`, `tpm` or `software`, and `sequence` is the next rotation number.
 
 ```ts
-rotateIdentityToPq<T = unknown>(params: { did: string; new_pq_key: string; backend: string; sequence: number; authority_signature: string; new_key_signature: string; }): Promise<T>
+rotateIdentityKey<T = unknown>(params: { did: string; new_key: { ml_dsa: string; slh_dsa: string; }; backend: "secure_enclave" | "tpm" | "software"; sequence: number; replaced_key_signature: { ml_dsa: string; slh_dsa: string; }; new_key_signature: { ml_dsa: string; slh_dsa: string; }; }): Promise<T>
 ```
 
 | Param | Type | Description |
 |---|---|---|
-| `params` | `{ did: string; new_pq_key: string; backend: string; sequence: number; authority_signature: string; new_key_signature: string; }` |  |
+| `params` | `{ did: string; new_key: { ml_dsa: string; slh_dsa: string; }; backend: "secure_enclave" \| "tpm" \| "software"; sequence: number; replaced_key_signature: { ml_dsa: string; slh_dsa: string; }; new_key_signature: { ml_dsa: string; slh_dsa: string; }; }` |  |
 
 **Returns** `Promise<T>`
 
-**Calls** [`tenzro_rotateIdentityToPq`](https://github.com/tenzro/tenzro-network/blob/main/docs/RPC.md#tenzro_rotateidentitytopq)
+**Calls** [`tenzro_rotateIdentityKey`](https://github.com/tenzro/tenzro-network/blob/main/docs/RPC.md#tenzro_rotateidentitykey)
 
 **Errors** Rejects with `RpcCallError` carrying the node's JSON-RPC error code and message.
 
@@ -3985,7 +3988,7 @@ getKeystore(account: string, anchor?: KeystoreAnchor): Promise<KeystoreView>
 
 #### `accountSigningKey`
 
-The public keys the P-256 key `publicKey` (hex `x || y`) signs with for `account` now, as a signature by it is judged in a block. Rejects when the key does not act for the account.
+The public keys the ML-DSA-65 key `publicKey` (hex) signs with for `account` now, as a signature by it is judged in a block. Rejects when the key does not act for the account.
 
 ```ts
 accountSigningKey(publicKey: string, account: string): Promise<AccountSigningKey>
@@ -4043,16 +4046,16 @@ prepare(account: string, op: KeystoreOp, anchor?: KeystoreAnchor): Promise<Keyst
 
 #### `approve`
 
-Add `signer`'s approval, as a passkey of the account.
+Add `signer`'s approval, as a key of the account.
 
 ```ts
-approve(update: KeystoreUpdate, signer: HybridSigner): Promise<KeystoreUpdate>
+approve(update: KeystoreUpdate, signer: AccountSigner): Promise<KeystoreUpdate>
 ```
 
 | Param | Type | Description |
 |---|---|---|
 | `update` | `KeystoreUpdate` |  |
-| `signer` | `HybridSigner` |  |
+| `signer` | `AccountSigner` |  |
 
 **Returns** `Promise<KeystoreUpdate>`
 
@@ -4063,13 +4066,13 @@ approve(update: KeystoreUpdate, signer: HybridSigner): Promise<KeystoreUpdate>
 Add `signer`'s approval, as a recovery signer of the account.
 
 ```ts
-approveRecovery(update: KeystoreUpdate, signer: HybridSigner): Promise<KeystoreUpdate>
+approveRecovery(update: KeystoreUpdate, signer: AccountSigner): Promise<KeystoreUpdate>
 ```
 
 | Param | Type | Description |
 |---|---|---|
 | `update` | `KeystoreUpdate` |  |
-| `signer` | `HybridSigner` |  |
+| `signer` | `AccountSigner` |  |
 
 **Returns** `Promise<KeystoreUpdate>`
 
@@ -4077,16 +4080,16 @@ approveRecovery(update: KeystoreUpdate, signer: HybridSigner): Promise<KeystoreU
 
 #### `prove`
 
-Add the proof of possession of the passkey the change adds, signed by that passkey.
+Add the proof of possession of the key the change adds, signed by that key.
 
 ```ts
-prove(update: KeystoreUpdate, newPasskey: HybridSigner): Promise<KeystoreUpdate>
+prove(update: KeystoreUpdate, newKey: AccountSigner): Promise<KeystoreUpdate>
 ```
 
 | Param | Type | Description |
 |---|---|---|
 | `update` | `KeystoreUpdate` |  |
-| `newPasskey` | `HybridSigner` |  |
+| `newKey` | `AccountSigner` |  |
 
 **Returns** `Promise<KeystoreUpdate>`
 
@@ -4097,12 +4100,12 @@ prove(update: KeystoreUpdate, newPasskey: HybridSigner): Promise<KeystoreUpdate>
 Send `update`, signed and paid for by `sender`. With `fromAccount`, the transaction is sent from that account (the passkey account itself, so the sender's passkey also approves); otherwise from the account the sender's key names: a sponsor (a wallet provider, or a friend) that pays the fee of an account with no balance and authorizes nothing, the change carrying the passkeys' approvals. The fee is paid at `gasPrice`, or at the node's current price (`eth_gasPrice`).
 
 ```ts
-send(sender: HybridSigner, update: KeystoreUpdate, fromAccount?: string, gasPrice?: number): Promise<unknown>
+send(sender: AccountSigner, update: KeystoreUpdate, fromAccount?: string, gasPrice?: number): Promise<unknown>
 ```
 
 | Param | Type | Description |
 |---|---|---|
-| `sender` | `HybridSigner` |  |
+| `sender` | `AccountSigner` |  |
 | `update` | `KeystoreUpdate` |  |
 | `fromAccount` | `string \| undefined` |  |
 | `gasPrice` | `number \| undefined` |  |
@@ -4268,7 +4271,7 @@ Machine access: what a machine's owner lets agents, tools and models on a node r
 
 #### `challenge`
 
-Issue the custody challenge for `change`. Returns `challenge_id`, `webauthn_challenge` (what the owner's passkey signs) and the owner's `account_address`. Terms the node would refuse are refused here, before anyone signs them.
+Issue the custody challenge for `change`. Returns `challenge_id`, `webauthn_challenge` (what the owner's account key signs) and the owner's `account_address`. Terms the node would refuse are refused here, before anyone signs them.
 
 ```ts
 challenge(change: MachineAccessChange): Promise<any>
@@ -5813,7 +5816,7 @@ enroll(params: EnrollPasskeyParams): Promise<EnrollPasskeyResponse>
 
 **Returns** `Promise<EnrollPasskeyResponse>`
 
-**Calls** [`tenzro_enrollPasskey`](https://github.com/tenzro/tenzro-network/blob/main/docs/RPC.md#tenzro_enrollpasskey)
+**Calls** [`tenzro_enrollAccountKey`](https://github.com/tenzro/tenzro-network/blob/main/docs/RPC.md#tenzro_enrollaccountkey)
 
 **Errors** Rejects with `RpcCallError` carrying the node's JSON-RPC error code and message.
 
@@ -6004,12 +6007,12 @@ verifyPayment<T = unknown>(credential: Record<string, unknown>): Promise<T>
 Set the asset `payeeDid` is paid in: `keep_inbound` (whatever arrives) or `tnzo`. `signer` holds a key the DID declares for authentication; it signs the preference change under the account-owner context.
 
 ```ts
-setSettlementPreference<T = unknown>(signer: HybridSigner, payeeDid: string, asset: "tnzo" | "keep_inbound"): Promise<T>
+setSettlementPreference<T = unknown>(signer: AccountSigner, payeeDid: string, asset: "tnzo" | "keep_inbound"): Promise<T>
 ```
 
 | Param | Type | Description |
 |---|---|---|
-| `signer` | `HybridSigner` |  |
+| `signer` | `AccountSigner` |  |
 | `payeeDid` | `string` |  |
 | `asset` | `"tnzo" \| "keep_inbound"` |  |
 
@@ -6468,7 +6471,7 @@ joinAsMicroNode(identity: MicroNodeIdentity, displayName?: string, participantTy
 
 | Param | Type | Description |
 |---|---|---|
-| `identity` | `MicroNodeIdentity` | The P-256 public key (x \|\| y, hex) with the passkey credential id of a human, or the machine id of a secure-element key |
+| `identity` | `MicroNodeIdentity` | The ML-DSA-65 public key (hex) of the identity, or the machine id of a secure-element key |
 | `displayName` | `string \| undefined` | Optional display name for the node |
 | `participantType` | `string \| undefined` | Optional participant type |
 
@@ -7233,12 +7236,12 @@ previewSplit(gross: bigint, split: SplitRule, networkFees?: bigint): Promise<unk
 Pay an x402 `plan` requirement: sign the transaction opening `plan` with the payer's key, locally, and wrap it as the payment payload. Returns the payload and its `PAYMENT-SIGNATURE` header value; nothing is submitted here, the facilitator opens the plan when it settles the payment.
 
 ```ts
-signPlanPayment(signer: HybridSigner, plan: Record<string, unknown>, accepted: X402PaymentRequirement, resource?: { url: string; description?: string; mimeType?: string; }): Promise<{ payload: { accepted: X402PaymentRequirement; payload: { signed_tx: SignedTransactionJson; }; resource?: { url: string; description?: string; mimeType?: string; } | undefined; x402Version: number; }; header: string; }>
+signPlanPayment(signer: AccountSigner, plan: Record<string, unknown>, accepted: X402PaymentRequirement, resource?: { url: string; description?: string; mimeType?: string; }): Promise<{ payload: { accepted: X402PaymentRequirement; payload: { signed_tx: SignedTransactionJson; }; resource?: { url: string; description?: string; mimeType?: string; } | undefined; x402Version: number; }; header: string; }>
 ```
 
 | Param | Type | Description |
 |---|---|---|
-| `signer` | `HybridSigner` |  |
+| `signer` | `AccountSigner` |  |
 | `plan` | `Record<string, unknown>` |  |
 | `accepted` | `X402PaymentRequirement` |  |
 | `resource` | `{ url: string; description?: string; mimeType?: string; } \| undefined` |  |
@@ -7545,12 +7548,12 @@ getPayeeSplit(payee: string): Promise<{ rule: Record<string, unknown> | null; }>
 As the payee, return `amount` (smallest unit, in the asset it was paid in) of the native payment `payRef` (32-byte hex) to its payer, as a `Payment` transaction `signer` signs locally. Refunds on one record never exceed what it paid.
 
 ```ts
-refundPayment(signer: HybridSigner, payRef: string, amount: bigint): Promise<unknown>
+refundPayment(signer: AccountSigner, payRef: string, amount: bigint): Promise<unknown>
 ```
 
 | Param | Type | Description |
 |---|---|---|
-| `signer` | `HybridSigner` |  |
+| `signer` | `AccountSigner` |  |
 | `payRef` | `string` |  |
 | `amount` | `bigint` |  |
 
@@ -7563,12 +7566,12 @@ refundPayment(signer: HybridSigner, payRef: string, amount: bigint): Promise<unk
 As the payee, set the standing split rule every payment it receives is divided by after the fee; `null` clears it. A `Payment` transaction `signer` signs locally.
 
 ```ts
-setPayeeSplit(signer: HybridSigner, rule: SplitRule | null): Promise<unknown>
+setPayeeSplit(signer: AccountSigner, rule: SplitRule | null): Promise<unknown>
 ```
 
 | Param | Type | Description |
 |---|---|---|
-| `signer` | `HybridSigner` |  |
+| `signer` | `AccountSigner` |  |
 | `rule` | `SplitRule \| null` |  |
 
 **Returns** `Promise<unknown>`
@@ -7654,12 +7657,12 @@ openPaymentChannel(channelId: string): Promise<Record<string, unknown>>
 Close a payment channel as its payer. `signer` holds the payer account's key and signs the close request once, for now; the node claims the highest voucher on chain and reports what is due.
 
 ```ts
-closePaymentChannel(signer: HybridSigner, channelId: string): Promise<ChannelClose>
+closePaymentChannel(signer: AccountSigner, channelId: string): Promise<ChannelClose>
 ```
 
 | Param | Type | Description |
 |---|---|---|
-| `signer` | `HybridSigner` |  |
+| `signer` | `AccountSigner` |  |
 | `channelId` | `string` |  |
 
 **Returns** `Promise<ChannelClose>`
@@ -7916,7 +7919,7 @@ Decentralized storage client. A node started with the `storage` role spawns a st
 Stores an object owned by `ownerDid`: erasure-codes `data` and publishes its shards over the transport. Only `ownerDid` may retrieve it. `signer` holds the key `ownerDid` resolves to and signs the request's envelope. `placement` limits which holders may take its shards; the storing node must itself be inside it. `options.class` (`hot`, `warm` or `cold`) is the storage class the object is bought under, which prices its reads.
 
 ```ts
-storeObject(objectId: string, owner: string, data: Uint8Array, dataShards: number, parityShards: number, ownerDid: string, signer: HybridSigner, placement?: Placement, options?: { class?: "hot" | "warm" | "cold"; }): Promise<StoredObject>
+storeObject(objectId: string, owner: string, data: Uint8Array, dataShards: number, parityShards: number, ownerDid: string, signer: AccountSigner, placement?: Placement, options?: { class?: "hot" | "warm" | "cold"; }): Promise<StoredObject>
 ```
 
 | Param | Type | Description |
@@ -7927,7 +7930,7 @@ storeObject(objectId: string, owner: string, data: Uint8Array, dataShards: numbe
 | `dataShards` | `number` |  |
 | `parityShards` | `number` |  |
 | `ownerDid` | `string` |  |
-| `signer` | `HybridSigner` |  |
+| `signer` | `AccountSigner` |  |
 | `placement` | `Placement \| undefined` |  |
 | `options` | `{ class?: "hot" \| "warm" \| "cold"; }` |  |
 
@@ -7955,14 +7958,14 @@ console.log(`stored ${stored.size_bytes} bytes`);
 Rebuilds an object from its shards for `readerDid` and returns its bytes. The object's access policy must admit `readerDid`; `signer` holds the key it resolves to and signs the request's envelope. An object stored under a priced class is paid with `voucher`, a channel voucher to the node covering the read.
 
 ```ts
-retrieveObject(objectId: string, readerDid: string, signer: HybridSigner, voucher?: Record<string, unknown>): Promise<Uint8Array>
+retrieveObject(objectId: string, readerDid: string, signer: AccountSigner, voucher?: Record<string, unknown>): Promise<Uint8Array>
 ```
 
 | Param | Type | Description |
 |---|---|---|
 | `objectId` | `string` |  |
 | `readerDid` | `string` |  |
-| `signer` | `HybridSigner` |  |
+| `signer` | `AccountSigner` |  |
 | `voucher` | `Record<string, unknown> \| undefined` |  |
 
 **Returns** `Promise<Uint8Array<ArrayBufferLike>>`
@@ -8237,7 +8240,7 @@ listBondsFor(controllerDid: string): Promise<ControllerBonds>
 
 #### `getRisk`
 
-Composite risk snapshot for a given agent DID. Pulls bond state via `tenzro_listAgentBondsByController`: active bond total, last slashing and last insurance claim. The shape is stable across composition — clients can render an explorer card without knowing which RPCs were called.
+Risk snapshot for a given agent DID. Pulls bond state via `tenzro_listAgentBondsByController`: active bond total, last slashing and last insurance claim. The shape is stable across composition — clients can render an explorer card without knowing which RPCs were called.
 
 ```ts
 getRisk(args: { agentDid: string; controllerDid: string; }): Promise<AgentRiskSnapshot>
@@ -9078,7 +9081,7 @@ getTokenBalance(address: string): Promise<TokenBalance>
 
 ### TrustClient
 
-Certifications, ratings, operator policies and model provenance. Every record is signed by its author on their own TPM, Secure Enclave or passkey before it reaches this client, and the node re-verifies each one, so submitting a record grants it nothing it cannot prove. Records are JSON documents (W3C Verifiable Credential 2.0 shapes with an `ecdsa-jcs-2019` proof) and are passed through unchanged.
+Certifications, ratings, operator policies and model provenance. Every record is signed by its author with their ML-DSA-65 key before it reaches this client, and the node re-verifies each one, so submitting a record grants it nothing it cannot prove. Records are JSON documents (W3C Verifiable Credential 2.0 shapes with an `mldsa65-jcs-2024` proof) and are passed through unchanged.
 
 #### `submit`
 
@@ -9730,12 +9733,12 @@ Signs and submits typed transactions.
 Sign `tx` with `signer` and submit it; returns `tenzro_sendRawTransaction`'s answer.
 
 ```ts
-send(signer: HybridSigner, tx: TypedTransaction): Promise<unknown>
+send(signer: AccountSigner, tx: TypedTransaction): Promise<unknown>
 ```
 
 | Param | Type | Description |
 |---|---|---|
-| `signer` | `HybridSigner` |  |
+| `signer` | `AccountSigner` |  |
 | `tx` | `TypedTransaction` |  |
 
 **Returns** `Promise<unknown>`
@@ -9749,13 +9752,13 @@ send(signer: HybridSigner, tx: TypedTransaction): Promise<unknown>
 Sign `tx` with `signer` and submit it through `method`, which takes the params `tenzro_sendRawTransaction` takes (`tenzro_revokeIdentity` for a `RevokeIdentity` transaction).
 
 ```ts
-sendVia(method: string, signer: HybridSigner, tx: TypedTransaction): Promise<unknown>
+sendVia(method: string, signer: AccountSigner, tx: TypedTransaction): Promise<unknown>
 ```
 
 | Param | Type | Description |
 |---|---|---|
 | `method` | `string` |  |
-| `signer` | `HybridSigner` |  |
+| `signer` | `AccountSigner` |  |
 | `tx` | `TypedTransaction` |  |
 
 **Returns** `Promise<unknown>`
@@ -9767,12 +9770,12 @@ sendVia(method: string, signer: HybridSigner, tx: TypedTransaction): Promise<unk
 Sign `tx` with `signer` without submitting it. Returns the signed transaction in the network's JSON form, for a party that submits it later (an x402 `plan` payment carries one; see `planPaymentPayload`).
 
 ```ts
-sign(signer: HybridSigner, tx: TypedTransaction): Promise<SignedTransactionJson>
+sign(signer: AccountSigner, tx: TypedTransaction): Promise<SignedTransactionJson>
 ```
 
 | Param | Type | Description |
 |---|---|---|
-| `signer` | `HybridSigner` |  |
+| `signer` | `AccountSigner` |  |
 | `tx` | `TypedTransaction` |  |
 
 **Returns** `Promise<SignedTransactionJson>`
@@ -10283,15 +10286,15 @@ getNonce(address: Address): Promise<number>
 
 #### `sendSelfCustody`
 
-Sign a TNZO transfer with a hardware {@link HybridSigner} and submit it via `tenzro_sendRawTransaction`; the node never holds the key. The account of the signer's P-256 key is the `from` account. This method fetches the nonce and chain id, builds the canonical `Transaction::hash()` preimage, has the hardware sign its composite representative, and submits the pre-signed transaction. The node requires the ML-DSA-65 leg when the account enrolled an ML-DSA-65 key.
+Sign a TNZO transfer with a hardware {@link AccountSigner} and submit it via `tenzro_sendRawTransaction`; the node never holds the key. The account of the signer's ML-DSA-65 key is the `from` account. This method fetches the nonce and chain id, builds the canonical `Transaction::hash()` preimage, has the hardware sign its message representative, and submits the pre-signed transaction.
 
 ```ts
-sendSelfCustody(args: { signer: HybridSigner; to: Address; value: bigint; from?: Address; gasLimit?: number; gasPrice?: number; nonce?: number; chainId?: number; acknowledgeRecipient?: string; }): Promise<string>
+sendSelfCustody(args: { signer: AccountSigner; to: Address; value: bigint; from?: Address; gasLimit?: number; gasPrice?: number; nonce?: number; chainId?: number; acknowledgeRecipient?: string; }): Promise<string>
 ```
 
 | Param | Type | Description |
 |---|---|---|
-| `args` | `{ signer: HybridSigner; to: Address; value: bigint; from?: Address; gasLimit?: number; gasPrice?: number; nonce?: number; chainId?: number; acknowledgeRecipient?: string; }` |  |
+| `args` | `{ signer: AccountSigner; to: Address; value: bigint; from?: Address; gasLimit?: number; gasPrice?: number; nonce?: number; chainId?: number; acknowledgeRecipient?: string; }` |  |
 
 **Returns** `Promise<string>` The submitted transaction hash (64-char lowercase hex).
 
@@ -10301,7 +10304,7 @@ sendSelfCustody(args: { signer: HybridSigner; to: Address; value: bigint; from?:
 
 ### WebAuthnSigner
 
-{@link Signer} impl that delegates to a {@link PlatformAuthenticator}.
+{@link Signer} impl that delegates a login or unlock assertion to a {@link PlatformAuthenticator}.
 
 #### `describe`
 
@@ -10576,17 +10579,33 @@ abiEncode(types: string[], values: AbiValue[]): Uint8Array
 
 #### `accountAddress`
 
-The 32-byte ledger account slot of a hardware P-256 key, identical to `tenzro_crypto::account_slot`: `SHA-256("tenzro/account" ‖ 0x02 ‖ 0x40 ‖ x ‖ y)[..20]` followed by 12 zero bytes. The address commits to the P-256 key only, so enrolling or rotating the ML-DSA-65 key never moves an account.
+The 32-byte ledger account slot of an ML-DSA-65 key, identical to `tenzro_crypto::account_slot`: `SHA-256("tenzro/account" ‖ 0x03 ‖ vk)[..20]` followed by 12 zero bytes. The address commits to the ML-DSA-65 key only, so enrolling or replacing an SLH-DSA key never moves an account.
 
 ```ts
-accountAddress(p256PublicKey: Uint8Array): Promise<Uint8Array>
+accountAddress(mlDsaPublicKey: Uint8Array): Promise<Uint8Array>
 ```
 
 | Param | Type | Description |
 |---|---|---|
-| `p256PublicKey` | `Uint8Array<ArrayBufferLike>` |  |
+| `mlDsaPublicKey` | `Uint8Array<ArrayBufferLike>` |  |
 
 **Returns** `Promise<Uint8Array<ArrayBufferLike>>`
+
+**Errors** Throws on invalid input.
+
+#### `accountSignatureJson`
+
+The JSON form of an account signature, as `tenzro_sendRawTransaction` takes it: the ML-DSA-65 signature and, when present, the SLH-DSA leg.
+
+```ts
+accountSignatureJson(legs: AccountSignatureLegs): { ml_dsa: string; slh_dsa?: string; }
+```
+
+| Param | Type | Description |
+|---|---|---|
+| `legs` | `AccountSignatureLegs` |  |
+
+**Returns** `{ ml_dsa: string; slh_dsa?: string; }`
 
 **Errors** Throws on invalid input.
 
@@ -10963,40 +10982,6 @@ chooseAsset(assets: (AssetQuote | AssetRefusal)[], accept: string[]): AssetQuote
 
 **Errors** Throws on invalid input.
 
-#### `compositeMessageRepresentative`
-
-The composite message representative both components sign, identical to `tenzro_crypto::composite::message_representative`: `Prefix ‖ Label ‖ len(ctx) ‖ ctx ‖ SHA-512(message)`.
-
-```ts
-compositeMessageRepresentative(context: Uint8Array, message: Uint8Array): Promise<Uint8Array>
-```
-
-| Param | Type | Description |
-|---|---|---|
-| `context` | `Uint8Array<ArrayBufferLike>` |  |
-| `message` | `Uint8Array<ArrayBufferLike>` |  |
-
-**Returns** `Promise<Uint8Array<ArrayBufferLike>>`
-
-**Errors** Throws on invalid input.
-
-#### `compositeSignatureJson`
-
-The JSON form of a composite signature, as `tenzro_sendRawTransaction` takes it: the P-256 leg in raw or WebAuthn form, and the ML-DSA-65 leg when present.
-
-```ts
-compositeSignatureJson(classical: ClassicalLeg, mlDsa: Uint8Array | null): { classical: { form: "raw"; signature: string; } | { form: "web_authn"; authenticator_data: string; client_data_json: string; signature: string; }; pq?: string; }
-```
-
-| Param | Type | Description |
-|---|---|---|
-| `classical` | `ClassicalLeg` |  |
-| `mlDsa` | `Uint8Array<ArrayBufferLike> \| null` |  |
-
-**Returns** `{ classical: { form: "raw"; signature: string; } \| { form: "web_authn"; authenticator_data: string; client_data_json: string; signature: string; }; pq?: string; }`
-
-**Errors** Throws on invalid input.
-
 #### `confirmationMatches`
 
 Whether `typed` is the assessed recipient's full address; a shortened form never matches.
@@ -11191,7 +11176,7 @@ developmentConfig(rpId: string): ResolvedPasskeyConfig
 
 #### `didEnvelopeHeader`
 
-The hex header value the node takes as `did_envelope`: `did` and `method` length-prefixed, `paramsHash`, `timestampMs`, `nonce`, then the JSON of the composite `signature`, length-prefixed.
+The hex header value the node takes as `did_envelope`: `did` and `method` length-prefixed, `paramsHash`, `timestampMs`, `nonce`, then the JSON of the account `signature`, length-prefixed.
 
 ```ts
 didEnvelopeHeader(fields: DidEnvelopeFields, signature: unknown): string
@@ -11372,17 +11357,17 @@ encodeWithSelector(selector: Uint8Array | string, types: string[], values: AbiVa
 
 **Errors** Throws on invalid input.
 
-#### `enrollPqKeyOp`
+#### `enrollSlhDsaKeyOp`
 
-The `op` of an `AccountKeys` transaction that enrolls (or replaces) the account's ML-DSA-65 key.
+The `op` of an `AccountKeys` transaction that enrolls (or replaces) the account's SLH-DSA key.
 
 ```ts
-enrollPqKeyOp(mlDsaPublicKey: Uint8Array, possession: Uint8Array): Record<string, unknown>
+enrollSlhDsaKeyOp(slhDsaPublicKey: Uint8Array, possession: Uint8Array): Record<string, unknown>
 ```
 
 | Param | Type | Description |
 |---|---|---|
-| `mlDsaPublicKey` | `Uint8Array<ArrayBufferLike>` |  |
+| `slhDsaPublicKey` | `Uint8Array<ArrayBufferLike>` |  |
 | `possession` | `Uint8Array<ArrayBufferLike>` |  |
 
 **Returns** `Record<string, unknown>`
@@ -11761,7 +11746,7 @@ lookalikeParamsFromGoverned(prefix?: number, suffix?: number): LookalikeParams
 
 #### `machineDid`
 
-The machine DID of a hardware P-256 key `x || y` (64 bytes): the key's uncompressed SEC1 form, length-prefixed, hashed under the machine DID domain.
+The machine DID of a hardware device key `x || y` (64 bytes, P-256): the key's uncompressed SEC1 form, length-prefixed, hashed under the machine DID domain. The device key is attestation evidence that names the machine; it is not an account key and signs no Tenzro authority.
 
 ```ts
 machineDid(p256PublicKey: Uint8Array): Promise<string>
@@ -11791,51 +11776,17 @@ machineDidOfKey(sec1: Uint8Array): Promise<string>
 
 **Errors** Throws on invalid input.
 
-#### `machineRootApproval`
-
-A machine root's approval of `challenge` with its hardware `signer`.
-
-```ts
-machineRootApproval(challenge: CustodyChallengeResponse, signer: HybridSigner): Promise<RootApproval>
-```
-
-| Param | Type | Description |
-|---|---|---|
-| `challenge` | `CustodyChallengeResponse` |  |
-| `signer` | `HybridSigner` |  |
-
-**Returns** `Promise<RootApproval>`
-
-**Errors** Throws on invalid input.
-
-#### `machineRootAuthorization`
-
-Approve `challenge` as a machine root with its hardware `signer`.
-
-```ts
-machineRootAuthorization(challenge: CustodyChallengeResponse, signer: HybridSigner): Promise<MachineRootAuthorization>
-```
-
-| Param | Type | Description |
-|---|---|---|
-| `challenge` | `CustodyChallengeResponse` |  |
-| `signer` | `HybridSigner` |  |
-
-**Returns** `Promise<MachineRootAuthorization>`
-
-**Errors** Throws on invalid input.
-
 #### `machineRootBallot`
 
 The `root_approval` of a `GovernanceVote` for a validator whose identity is the autonomous machine holding `signer`: the hardware key its machine DID derives from approves exactly this ballot on the network `chainId`. Any account may submit it.
 
 ```ts
-machineRootBallot(signer: HybridSigner, chainId: number | bigint, proposalIdHex: string, vote: boolean, validatorHex: string): Promise<Record<string, unknown>>
+machineRootBallot(signer: AccountSigner, chainId: number | bigint, proposalIdHex: string, vote: boolean, validatorHex: string): Promise<Record<string, unknown>>
 ```
 
 | Param | Type | Description |
 |---|---|---|
-| `signer` | `HybridSigner` |  |
+| `signer` | `AccountSigner` |  |
 | `chainId` | `number \| bigint` |  |
 | `proposalIdHex` | `string` |  |
 | `vote` | `boolean` |  |
@@ -11850,15 +11801,32 @@ machineRootBallot(signer: HybridSigner, chainId: number | bigint, proposalIdHex:
 The `step_up` a machine root gives a held action, from the error data `tenzro_agentAct` returned. Send the same action again with the result as its `step_up`.
 
 ```ts
-machineRootStepUp(stepUp: Record<string, unknown>, signer: HybridSigner): Promise<AgentStepUp>
+machineRootStepUp(stepUp: Record<string, unknown>, signer: AccountSigner): Promise<AgentStepUp>
 ```
 
 | Param | Type | Description |
 |---|---|---|
 | `stepUp` | `Record<string, unknown>` |  |
-| `signer` | `HybridSigner` |  |
+| `signer` | `AccountSigner` |  |
 
 **Returns** `Promise<AgentStepUp>`
+
+**Errors** Throws on invalid input.
+
+#### `messageRepresentative`
+
+The message representative every account leg signs, identical to `tenzro_crypto::account_signature::message_representative`: `Prefix ‖ Label ‖ len(ctx) ‖ ctx ‖ SHA-512(message)`.
+
+```ts
+messageRepresentative(context: Uint8Array, message: Uint8Array): Promise<Uint8Array>
+```
+
+| Param | Type | Description |
+|---|---|---|
+| `context` | `Uint8Array<ArrayBufferLike>` |  |
+| `message` | `Uint8Array<ArrayBufferLike>` |  |
+
+**Returns** `Promise<Uint8Array<ArrayBufferLike>>`
 
 **Errors** Throws on invalid input.
 
@@ -11980,17 +11948,17 @@ omniSalt(did: string): Uint8Array
 
 #### `openHardwareSigner`
 
-Open the hardware signer for this host, or throw `backend-unavailable`. Node.js uses the TPM or Secure Enclave; a browser uses the given passkey.
+Open the hardware signer for this host, or throw `backend-unavailable`. Node.js uses the TPM or Secure Enclave.
 
 ```ts
-openHardwareSigner(options: OpenHardwareSignerOptions): HardwareKeySigner | WebAuthnSigner
+openHardwareSigner(options: OpenHardwareSignerOptions): HardwareKeySigner
 ```
 
 | Param | Type | Description |
 |---|---|---|
 | `options` | `OpenHardwareSignerOptions` |  |
 
-**Returns** `HardwareKeySigner \| WebAuthnSigner`
+**Returns** `HardwareKeySigner`
 
 **Errors** Throws on invalid input.
 
@@ -12279,40 +12247,6 @@ parseSignature(signature: string): { name: string; types: string[]; canonical: s
 
 **Errors** Throws on invalid input.
 
-#### `passkeyChallenge`
-
-The WebAuthn challenge (base64url) a passkey signs to approve, or prove possession for, `digest` under `context` (the account-owner context by default).
-
-```ts
-passkeyChallenge(digest: Uint8Array, context?: Uint8Array): Promise<string>
-```
-
-| Param | Type | Description |
-|---|---|---|
-| `digest` | `Uint8Array<ArrayBufferLike>` |  |
-| `context` | `Uint8Array<ArrayBufferLike>` |  |
-
-**Returns** `Promise<string>`
-
-**Errors** Throws on invalid input.
-
-#### `passkeyRootApproval`
-
-A passkey root's approval: its P-256 key (`x || y`) and its WebAuthn assertion over the challenge's `webauthn_challenge`, as the authenticator returned it.
-
-```ts
-passkeyRootApproval(publicKey: Uint8Array, assertion: { authenticatorData: Uint8Array; clientDataJSON: Uint8Array; signature: Uint8Array; }): RootApproval
-```
-
-| Param | Type | Description |
-|---|---|---|
-| `publicKey` | `Uint8Array<ArrayBufferLike>` |  |
-| `assertion` | `{ authenticatorData: Uint8Array; clientDataJSON: Uint8Array; signature: Uint8Array; }` |  |
-
-**Returns** `RootApproval`
-
-**Errors** Throws on invalid input.
-
 #### `payData`
 
 The 104 bytes a paying action carries: the Tenzro payee, the request and quote digests it bought, and the USD price (micro-units).
@@ -12385,23 +12319,6 @@ planPaymentPayload(accepted: X402PaymentRequirement, signedTx: SignedTransaction
 
 **Errors** Throws on invalid input.
 
-#### `pqEnrollmentMessage`
-
-What the new key signs to prove possession: the account slot of the sender's P-256 key followed by the new key, so the proof enrolls that key for that account and nothing else.
-
-```ts
-pqEnrollmentMessage(accountSlot: Uint8Array, mlDsaPublicKey: Uint8Array): Uint8Array
-```
-
-| Param | Type | Description |
-|---|---|---|
-| `accountSlot` | `Uint8Array<ArrayBufferLike>` |  |
-| `mlDsaPublicKey` | `Uint8Array<ArrayBufferLike>` |  |
-
-**Returns** `Uint8Array<ArrayBufferLike>`
-
-**Errors** Throws on invalid input.
-
 #### `previewSplit`
 
 The division the chain makes of `gross` under `rule`.
@@ -12453,22 +12370,6 @@ publicationPreimage(issuer: string, listener: string, hashes: PinnedHash[], sign
 | `signedAt` | `number` |  |
 
 **Returns** `Uint8Array<ArrayBuffer>`
-
-**Errors** Throws on invalid input.
-
-#### `rawP256`
-
-A P-256 key as the keystore holds it (`x || y`, hex), from SPKI DER, SEC1 or raw form.
-
-```ts
-rawP256(key: Uint8Array): string
-```
-
-| Param | Type | Description |
-|---|---|---|
-| `key` | `Uint8Array<ArrayBufferLike>` |  |
-
-**Returns** `string`
 
 **Errors** Throws on invalid input.
 
@@ -12710,6 +12611,18 @@ requestDigest(request: string): Promise<Uint8Array>
 
 **Errors** Throws on invalid input.
 
+#### `requireSlhDsaLegOp`
+
+The `op` of an `AccountKeys` transaction that makes every signature for the account carry the SLH-DSA leg.
+
+```ts
+requireSlhDsaLegOp(): Record<string, unknown>
+```
+
+**Returns** `Record<string, unknown>`
+
+**Errors** Throws on invalid input.
+
 #### `revocationTarget`
 
 What a root signs to revoke `did` for `reason`: the `target` of a `revoke_identity` custody challenge, SHA-256("tenzro/identity-revocation/v1" ‖ len ‖ did ‖ len ‖ reason) with 4-byte big-endian lengths.
@@ -12724,6 +12637,42 @@ revocationTarget(did: string, reason: string): Buffer
 | `reason` | `string` |  |
 
 **Returns** `Buffer<ArrayBufferLike>`
+
+**Errors** Throws on invalid input.
+
+#### `rootApproval`
+
+A root's approval of `challenge` with its ML-DSA-65 `signer`.
+
+```ts
+rootApproval(challenge: CustodyChallengeResponse, signer: AccountSigner): Promise<RootApproval>
+```
+
+| Param | Type | Description |
+|---|---|---|
+| `challenge` | `CustodyChallengeResponse` |  |
+| `signer` | `AccountSigner` |  |
+
+**Returns** `Promise<RootApproval>`
+
+**Errors** Throws on invalid input.
+
+#### `rootCustodyAuthorization`
+
+A human root's authorization of `challenge` with the ML-DSA-65 key `signer` holds (its seed unwrapped on the person's device with their passkey), named by `credentialIdHex`, the credential id the account's keystore lists the key under. `anchor` is the account's first key, for an account with no keystore on chain yet.
+
+```ts
+rootCustodyAuthorization(challenge: CustodyChallengeResponse, signer: AccountSigner, credentialIdHex: string, anchor?: CustodyAuthorization["anchor"]): Promise<CustodyAuthorization>
+```
+
+| Param | Type | Description |
+|---|---|---|
+| `challenge` | `CustodyChallengeResponse` |  |
+| `signer` | `AccountSigner` |  |
+| `credentialIdHex` | `string` |  |
+| `anchor` | `import("src").KeystoreAnchor \| undefined` |  |
+
+**Returns** `Promise<CustodyAuthorization>`
 
 **Errors** Throws on invalid input.
 
@@ -12840,6 +12789,23 @@ signInHtu(nonce: string): string
 | `nonce` | `string` |  |
 
 **Returns** `string`
+
+**Errors** Throws on invalid input.
+
+#### `slhDsaEnrollmentMessage`
+
+What the new key signs to prove possession: the account slot of the sender's ML-DSA-65 key followed by the new SLH-DSA key, so the proof enrolls that key for that account and nothing else.
+
+```ts
+slhDsaEnrollmentMessage(accountSlot: Uint8Array, slhDsaPublicKey: Uint8Array): Uint8Array
+```
+
+| Param | Type | Description |
+|---|---|---|
+| `accountSlot` | `Uint8Array<ArrayBufferLike>` |  |
+| `slhDsaPublicKey` | `Uint8Array<ArrayBufferLike>` |  |
+
+**Returns** `Uint8Array<ArrayBufferLike>`
 
 **Errors** Throws on invalid input.
 
@@ -13099,7 +13065,7 @@ verifyOpenShellReceipt(header: string, opts: Omit<OpenShellVerifyOptions, "sessi
 
 #### `verifyOpenShellSession`
 
-Verify a session from its entries alone, as the extensions' own verifier does: every entry signed under a session key the identity certified, numbered from 0 with no gap, of one session and one agent, each chained to the leaf hash of the entry before it. Returns the entries and the MMR root.
+Verify a session from its entries alone, as the extensions' own verifier does: every entry signed in a batch the identity signed, numbered from 0 with no gap, of one session and one agent, each chained to the leaf hash of the entry before it. Returns the entries and the MMR root.
 
 ```ts
 verifyOpenShellSession(entries: OpenShellSignedEntry[], opts: OpenShellVerifyOptions): Promise<VerifiedOpenShellSession>
@@ -13116,10 +13082,10 @@ verifyOpenShellSession(entries: OpenShellSignedEntry[], opts: OpenShellVerifyOpt
 
 #### `verifyOpenShellSignature`
 
-Check one session signature over `body` made at `atMs`: the identity certified the session key, the certificate was valid at `atMs`, the session key signed `body`, and a record made once hybrid records are in force carries a hybrid session key. Returns whether the session key is hybrid.
+Check one record signature over `body` made at `atMs`: the body is in the batch whose root the identity signed, with ML-DSA-65 and, for an identity with an SLH-DSA key, the SLH-DSA leg too, and the batch was not signed in the future of the record by more than the clock skew.
 
 ```ts
-verifyOpenShellSignature(body: Uint8Array, signature: Uint8Array, atMs: number, opts: Pick<OpenShellVerifyOptions, "identity" | "hybridRecordsFromMs">): Promise<boolean>
+verifyOpenShellSignature(body: Uint8Array, signature: Uint8Array, atMs: number, opts: Pick<OpenShellVerifyOptions, "identity">): Promise<void>
 ```
 
 | Param | Type | Description |
@@ -13127,9 +13093,9 @@ verifyOpenShellSignature(body: Uint8Array, signature: Uint8Array, atMs: number, 
 | `body` | `Uint8Array<ArrayBufferLike>` |  |
 | `signature` | `Uint8Array<ArrayBufferLike>` |  |
 | `atMs` | `number` |  |
-| `opts` | `Pick<OpenShellVerifyOptions, "identity" \| "hybridRecordsFromMs">` |  |
+| `opts` | `Pick<OpenShellVerifyOptions, "identity">` |  |
 
-**Returns** `Promise<boolean>`
+**Returns** `Promise<void>`
 
 **Errors** Throws on invalid input.
 
@@ -13185,22 +13151,6 @@ verifyWelcome(welcome: Welcome, nonce: string, keys: WelcomeKeys): Promise<void>
 
 **Errors** Error when a signature is not the node's.
 
-#### `webauthnChallengeOf`
-
-The WebAuthn challenge a passkey signs for `mPrime`: `base64url(SHA-256(mPrime))`, unpadded.
-
-```ts
-webauthnChallengeOf(mPrime: Uint8Array): Promise<string>
-```
-
-| Param | Type | Description |
-|---|---|---|
-| `mPrime` | `Uint8Array<ArrayBufferLike>` |  |
-
-**Returns** `Promise<string>`
-
-**Errors** Throws on invalid input.
-
 #### `welcomePreimage`
 
 The bytes a welcome's signatures cover: the domain, then the session's nonce, the DID and the device each behind its length, then `expires_at`; integers are 64-bit big-endian. The node signs their SHA-256.
@@ -13225,12 +13175,12 @@ welcomePreimage(nonce: string, did: string, device: string, expiresAt: number): 
 `params` with `did_envelope` set: `did`'s envelope, signed by `signer`, authorizing `method` over every other field of `params`. `signer` must hold the key `did` resolves to on the node.
 
 ```ts
-withRequestEnvelope<T extends Record<string, unknown>>(signer: HybridSigner, did: string, method: string, params: T, options?: DidEnvelopeOptions): Promise<T & { did_envelope: string; }>
+withRequestEnvelope<T extends Record<string, unknown>>(signer: AccountSigner, did: string, method: string, params: T, options?: DidEnvelopeOptions): Promise<T & { did_envelope: string; }>
 ```
 
 | Param | Type | Description |
 |---|---|---|
-| `signer` | `HybridSigner` |  |
+| `signer` | `AccountSigner` |  |
 | `did` | `string` |  |
 | `method` | `string` |  |
 | `params` | `T` |  |

@@ -1004,12 +1004,12 @@ pub struct ContentProvenanceManifest {
     /// outputs, `"deepfake"` for outputs that imitate a real person, place,
     /// or event (EU AI Act Art. 50(4) labeling).
     pub assertion: String,
-    /// Signer's public key (raw bytes — Ed25519 = 32B, secp256k1 = 33B).
+    /// The provider's ML-DSA-65 public key (1952 bytes).
     pub signer_public_key: Vec<u8>,
     /// Detached signature over the canonical preimage:
     /// `content_hash || model_id (utf8) || provider (32B) || signed_at_ms (le_u64) || assertion (utf8)`.
     pub signature: Vec<u8>,
-    /// Algorithm tag matching `signature` — `"ed25519"` or `"secp256k1"`.
+    /// Algorithm tag of `signature`: `"ml-dsa-65"`.
     pub algorithm: String,
 }
 
@@ -1106,13 +1106,9 @@ pub struct JurisdictionReceipt {
     pub jurisdiction: JurisdictionClaim,
     /// Wall-clock timestamp at which the receipt was signed.
     pub signed_at: Timestamp,
-    /// The P-256 leg (`x || y`, 64 bytes) of the serving node's hardware
-    /// identity key, which signed the batch holding the receipt.
+    /// The serving node's ML-DSA-65 identity key (1952 bytes), which signed
+    /// the batch holding the receipt.
     pub signer_public_key: Vec<u8>,
-    /// The ML-DSA-65 leg of the serving node's hardware identity key, when
-    /// its hardware holds one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signer_pq_key: Option<Vec<u8>>,
     /// The JSON of the batched signature (`tenzro_crypto::batch`) over
     /// [`canonical_preimage`]; `None` only before the receipt is signed.
     ///

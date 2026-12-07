@@ -128,10 +128,11 @@ impl TrustClient {
 
     /// Publish the measurement of an attestation `report` answering the
     /// challenge `nonce` (hex). The publisher's hardware `signer` signs
-    /// [`tee_publication_statement`] with its P-256 key.
+    /// [`tee_publication_statement`] with its P-256 device key: attestation
+    /// evidence in the format the publication takes, never account authority.
     pub async fn publish_tee_measurement(
         &self,
-        signer: &dyn crate::wallet::HybridSigner,
+        signer: &dyn crate::wallet::AccountSigner,
         report: Value,
         nonce: &str,
         measurement: &[u8],
@@ -146,14 +147,14 @@ impl TrustClient {
                 )
             })?;
         let statement = tee_publication_statement(vendor, measurement);
-        let signature = signer.sign_p256(&statement).await?;
+        let signature = signer.sign_external(&statement).await?;
         self.rpc
             .call(
                 "tenzro_publishTeeMeasurement",
                 json!({
                     "report": report,
                     "nonce": nonce.trim_start_matches("0x"),
-                    "publisher_key_hex": hex::encode(crate::wallet::p256_sec1(&signer.p256_public_key())),
+                    "publisher_key_hex": hex::encode(crate::wallet::p256_sec1(&signer.external_public_key())),
                     "signature_hex": hex::encode(signature),
                 }),
             )

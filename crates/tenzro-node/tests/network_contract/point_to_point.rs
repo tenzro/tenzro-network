@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use iroh::EndpointId;
 use tenzro_crypto::batch::ImmediateRecordSigner;
-use tenzro_crypto::composite::HybridSigner;
-use tenzro_crypto::composite::testing::TestHybridSigner;
+use tenzro_crypto::account_signature::AccountSigner;
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
 use tenzro_iroh::{
     ALPN_DA_COMMITTEE, ALPN_INFER, MAX_INFER_BYTES, MAX_STORE_REQUEST, Reply, RequestHandler,
     RequestProtocol,
@@ -122,7 +122,7 @@ impl CommitteeView for StaticCommittee {
 /// A member's hardware identity stand-in, named by its seed.
 fn session_of(seed: &u8) -> Arc<ImmediateRecordSigner> {
     Arc::new(tenzro_crypto::batch::ImmediateRecordSigner::new(Arc::new(
-        TestHybridSigner::p256_only(*seed),
+        TestAccountSigner::new(*seed),
     )))
 }
 
@@ -142,7 +142,7 @@ async fn da_committee() {
         keys.iter()
             .enumerate()
             .map(|(index, seed)| {
-                let key = TestHybridSigner::p256_only(*seed).public_key().clone();
+                let key = TestAccountSigner::new(*seed).public_key().clone();
                 CommitteeMember {
                     index,
                     address: validator_account(*seed),
@@ -185,7 +185,7 @@ async fn da_committee() {
     cluster
         .on_every_route(|client, server| async move {
             let lookup = by_address.clone();
-            let local = TestHybridSigner::p256_only(keys[client.index])
+            let local = TestAccountSigner::new(keys[client.index])
                 .public_key()
                 .clone();
             let surface = Arc::new(IrohDaCommitteeSurface::new(

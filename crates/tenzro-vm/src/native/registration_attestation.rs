@@ -136,11 +136,10 @@ fn client_data(payload: &RegisterIdentityPayload, controller: &[u8]) -> Result<(
 }
 
 fn require_human(state: &dyn VmState, payload: &RegisterIdentityPayload, now_s: u64) -> Result<()> {
-    let controller = match payload.controller_pubkey.as_slice() {
-        [0x04, xy @ ..] if xy.len() == 64 => xy,
-        other => other,
-    };
-    let (client_hash, host) = client_data(payload, controller)?;
+    // The passkey's registration is evidence about the device that unlocks
+    // the person's ML-DSA-65 key, not authority: its challenge names the
+    // controller key, which binds the attested passkey to this registration.
+    let (client_hash, host) = client_data(payload, &payload.controller_pubkey)?;
     let roots = attestation_root_ders(state);
     let facts = tenzro_auth::parse_attestation(
         &decode(payload, ATTESTATION_OBJECT_KEY)?,
@@ -152,14 +151,6 @@ fn require_human(state: &dyn VmState, payload: &RegisterIdentityPayload, now_s: 
     if facts.rp_id_hash != <[u8; 32]>::from(Sha256::digest(host.as_bytes())) {
         return Err(refuse(
             "the passkey was registered for another relying party than its origin",
-        ));
-    }
-    let tenzro_auth::CredentialKey::P256(key) = &facts.credential_key else {
-        return Err(refuse("a human's passkey is a P-256 key"));
-    };
-    if key[1..] != *controller {
-        return Err(refuse(
-            "the attested passkey is not this registration's controller key",
         ));
     }
     if !facts.user_verified {
@@ -219,7 +210,7 @@ pub(super) fn require(
                 )))
             }
         }
-        Some(RootKind::Passkey) => require_human(state, payload, now_ms()?.max(0) as u64 / 1000),
+        Some(RootKind::Human) => require_human(state, payload, now_ms()?.max(0) as u64 / 1000),
         None => Ok(()),
     }
 }
@@ -241,17 +232,13 @@ mod tests {
             identity_type: identity_type.into(),
             display_name: String::new(),
             controller_pubkey: controller,
-            key_type: "P-256".into(),
+            key_type: "ML-DSA-65".into(),
             wallet_id: String::new(),
             wallet_address: tenzro_types::primitives::Address::new([1; 32]),
-            pq_verifying_key: Vec::new(),
+            slh_dsa_verifying_key: Vec::new(),
             metadata: Default::default(),
             proof: RegistrationProof::Hardware {
-                signature: tenzro_types::account_signature::CompositeSignature::classical(
-                    tenzro_types::account_signature::ClassicalProof::Raw {
-                        signature: Vec::new(),
-                    },
-                ),
+                signature: tenzro_crypto::AccountSignature::new(Vec::new()),
             },
         }
     }
@@ -480,8 +467,10 @@ mod tests {
         let root = testca::issue("FIDO Root", &root_k, "FIDO Root", &root_k, true, 1);
         let leaf = testca::issue("Attestation", &att_k, "FIDO Root", &root_k, false, 2);
         let cred = p256::ecdsa::SigningKey::from_slice(&[0x21; 32]).unwrap();
-        let point = cred.verifying_key().to_sec1_point(false);
-        let controller = point.as_bytes()[1..].to_vec();
+        let controller = tenzro_crypto::pq::MlDsaSigningKey::from_seed(&[0x21; 32])
+            .unwrap()
+            .verifying_key_bytes()
+            .to_vec();
         let did = format!(
             "did:tenzro:human:{}",
             tenzro_types::did_derivation::human_id(&controller)
@@ -521,9 +510,12 @@ mod tests {
         let synced = require(&state, &registration(UP | UV | BE, &cred), at).unwrap_err();
         assert!(synced.to_string().contains("synced"), "{synced}");
         assert!(require(&state, &registration(UP, &cred), at).is_err());
-        let other = p256::ecdsa::SigningKey::from_slice(&[0x22; 32]).unwrap();
-        let err = require(&state, &registration(UP | UV, &other), at).unwrap_err();
-        assert!(err.to_string().contains("controller key"), "{err}");
+        // The attestation is evidence for the controller key its challenge
+        // names: under another controller key it is refused.
+        let mut moved = registration(UP | UV, &cred);
+        moved.controller_pubkey = vec![0x22; controller.len()];
+        let err = require(&state, &moved, at).unwrap_err();
+        assert!(err.to_string().contains("another challenge"), "{err}");
         set_roots(&mut state, &[], &mut Vec::new()).unwrap();
         let unrooted = require(&state, &registration(UP | UV, &cred), at).unwrap_err();
         assert!(unrooted.to_string().contains("root"), "{unrooted}");

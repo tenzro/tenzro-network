@@ -18,7 +18,7 @@ const CHAIN_ID: u64 = 13380;
 struct NoneEnrolled;
 
 impl tenzro_payments::EnrolledKeys for NoneEnrolled {
-    fn enrolled_pq_key(&self, _p256_xy: &[u8]) -> tenzro_payments::Result<Option<Vec<u8>>> {
+    fn enrolled_slh_dsa_key(&self, _account_key: &[u8]) -> tenzro_payments::Result<Option<Vec<u8>>> {
         Ok(None)
     }
 }

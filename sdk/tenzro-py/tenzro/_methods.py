@@ -106,7 +106,7 @@ METHODS: dict[str, Access] = {
     "tenzro_detect": "open",
     "tenzro_detectTee": "open",
     "tenzro_discoverModels": "open",
-    "tenzro_enrollPasskey": "owner",
+    "tenzro_enrollAccountKey": "owner",
     "tenzro_estimateGas": "open",
     "tenzro_eventStatus": "open",
     "tenzro_exchangeToken": "owner",
@@ -216,6 +216,7 @@ METHODS: dict[str, Access] = {
     "tenzro_getRole": "open",
     "tenzro_getRoleStakes": "open",
     "tenzro_getRouterMetrics": "open",
+    "tenzro_getRpcProviderLeg": "open",
     "tenzro_getSealedModel": "open",
     "tenzro_getSettlementPreference": "open",
     "tenzro_getSigningPayload": "open",
@@ -409,11 +410,12 @@ METHODS: dict[str, Access] = {
     "tenzro_revokeJwt": "owner",
     "tenzro_revokeKeyRelease": "owner",
     "tenzro_revokeMachineAccess": "owner",
-    "tenzro_rotateIdentityToPq": "open",
+    "tenzro_rotateIdentityKey": "open",
     "tenzro_scanModelFiles": "admin",
     "tenzro_sealModel": "admin",
     "tenzro_segment": "open",
     "tenzro_sendRawTransaction": "open",
+    "tenzro_sendZkProof": "open",
     "tenzro_serveModel": "admin",
     "tenzro_setAccessPolicy": "admin",
     "tenzro_setClusterMembership": "owner",
@@ -696,7 +698,7 @@ class Methods:
         return self.call("tenzro_acknowledgeCondition", params)
 
     def add_machine_access(self, params: Params = None) -> Any:
-        """``tenzro_addMachineAccess``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_addMachineAccess``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_addMachineAccess", params)
 
     def agent_accounts(self, params: Params = None) -> Any:
@@ -704,7 +706,7 @@ class Methods:
         return self.call("tenzro_agentAccounts", params)
 
     def agent_act(self, params: Params = None) -> Any:
-        """``tenzro_agentAct``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_agentAct``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_agentAct", params)
 
     def agent_node_pq_key(self, params: Params = None) -> Any:
@@ -712,7 +714,7 @@ class Methods:
         return self.call("tenzro_agentNodePqKey", params)
 
     def agent_voucher(self, params: Params = None) -> Any:
-        """``tenzro_agentVoucher``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_agentVoucher``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_agentVoucher", params)
 
     def agent_wallet_consent(self, params: Params = None) -> Any:
@@ -772,7 +774,7 @@ class Methods:
         return self.call("tenzro_cleanupIdleLocalModelServices", params)
 
     def close_payment_channel(self, params: Params = None) -> Any:
-        """``tenzro_closePaymentChannel``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_closePaymentChannel``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_closePaymentChannel", params)
 
     def cluster_members(self, params: Params = None) -> Any:
@@ -879,9 +881,9 @@ class Methods:
         """``tenzro_discoverModels``. Open to any caller the node's access policy admits."""
         return self.call("tenzro_discoverModels", params)
 
-    def enroll_passkey(self, params: Params = None) -> Any:
-        """``tenzro_enrollPasskey``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
-        return self.call("tenzro_enrollPasskey", params)
+    def enroll_account_key(self, params: Params = None) -> Any:
+        """``tenzro_enrollAccountKey``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
+        return self.call("tenzro_enrollAccountKey", params)
 
     def estimate_gas(self, params: Params = None) -> Any:
         """``tenzro_estimateGas``. Open to any caller the node's access policy admits."""
@@ -892,7 +894,7 @@ class Methods:
         return self.call("tenzro_eventStatus", params)
 
     def exchange_token(self, params: Params = None) -> Any:
-        """``tenzro_exchangeToken``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_exchangeToken``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_exchangeToken", params)
 
     def export_config(self, params: Params = None) -> Any:
@@ -1319,6 +1321,10 @@ class Methods:
         """``tenzro_getRouterMetrics``. Open to any caller the node's access policy admits."""
         return self.call("tenzro_getRouterMetrics", params)
 
+    def get_rpc_provider_leg(self, params: Params = None) -> Any:
+        """``tenzro_getRpcProviderLeg``. Open to any caller the node's access policy admits."""
+        return self.call("tenzro_getRpcProviderLeg", params)
+
     def get_sealed_model(self, params: Params = None) -> Any:
         """``tenzro_getSealedModel``. Open to any caller the node's access policy admits."""
         return self.call("tenzro_getSealedModel", params)
@@ -1600,7 +1606,7 @@ class Methods:
         return self.call("tenzro_listLevers", params)
 
     def list_machine_access(self, params: Params = None) -> Any:
-        """``tenzro_listMachineAccess``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_listMachineAccess``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_listMachineAccess", params)
 
     def list_mismatches(self, params: Params = None) -> Any:
@@ -1816,7 +1822,7 @@ class Methods:
         return self.call("tenzro_moeCatalogShape", params)
 
     def moe_dispute_receipt(self, params: Params = None) -> Any:
-        """``tenzro_moeDisputeReceipt``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_moeDisputeReceipt``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_moeDisputeReceipt", params)
 
     def moe_execute(self, params: Params = None) -> Any:
@@ -1896,11 +1902,11 @@ class Methods:
         return self.call("tenzro_onboardAutonomousAgent", params)
 
     def onboard_delegated_agent(self, params: Params = None) -> Any:
-        """``tenzro_onboardDelegatedAgent``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_onboardDelegatedAgent``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_onboardDelegatedAgent", params)
 
     def onboard_human(self, params: Params = None) -> Any:
-        """``tenzro_onboardHuman``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_onboardHuman``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_onboardHuman", params)
 
     def open_payment_channel(self, params: Params = None) -> Any:
@@ -1908,7 +1914,7 @@ class Methods:
         return self.call("tenzro_openPaymentChannel", params)
 
     def pair_device(self, params: Params = None) -> Any:
-        """``tenzro_pairDevice``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_pairDevice``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_pairDevice", params)
 
     def peer_count(self, params: Params = None) -> Any:
@@ -1988,7 +1994,7 @@ class Methods:
         return self.call("tenzro_recordAgentAuditSession", params)
 
     def record_execution_receipt(self, params: Params = None) -> Any:
-        """``tenzro_recordExecutionReceipt``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_recordExecutionReceipt``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_recordExecutionReceipt", params)
 
     def redeem_sealed_delivery(self, params: Params = None) -> Any:
@@ -2004,15 +2010,15 @@ class Methods:
         return self.call("tenzro_refreshToken", params)
 
     def register_identity(self, params: Params = None) -> Any:
-        """``tenzro_registerIdentity``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_registerIdentity``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_registerIdentity", params)
 
     def register_key_release(self, params: Params = None) -> Any:
-        """``tenzro_registerKeyRelease``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_registerKeyRelease``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_registerKeyRelease", params)
 
     def register_machine_identity(self, params: Params = None) -> Any:
-        """``tenzro_registerMachineIdentity``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_registerMachineIdentity``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_registerMachineIdentity", params)
 
     def register_model_endpoint(self, params: Params = None) -> Any:
@@ -2024,11 +2030,11 @@ class Methods:
         return self.call("tenzro_requestDeviceCode", params)
 
     def request_key_release(self, params: Params = None) -> Any:
-        """``tenzro_requestKeyRelease``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_requestKeyRelease``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_requestKeyRelease", params)
 
     def request_remote_grant(self, params: Params = None) -> Any:
-        """``tenzro_requestRemoteGrant``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_requestRemoteGrant``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_requestRemoteGrant", params)
 
     def rerank(self, params: Params = None) -> Any:
@@ -2076,24 +2082,24 @@ class Methods:
         return self.call("tenzro_revokeBoundDevice", params)
 
     def revoke_identity(self, params: Params = None) -> Any:
-        """``tenzro_revokeIdentity``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_revokeIdentity``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_revokeIdentity", params)
 
     def revoke_jwt(self, params: Params = None) -> Any:
-        """``tenzro_revokeJwt``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_revokeJwt``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_revokeJwt", params)
 
     def revoke_key_release(self, params: Params = None) -> Any:
-        """``tenzro_revokeKeyRelease``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_revokeKeyRelease``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_revokeKeyRelease", params)
 
     def revoke_machine_access(self, params: Params = None) -> Any:
-        """``tenzro_revokeMachineAccess``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_revokeMachineAccess``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_revokeMachineAccess", params)
 
-    def rotate_identity_to_pq(self, params: Params = None) -> Any:
-        """``tenzro_rotateIdentityToPq``. Open to any caller the node's access policy admits."""
-        return self.call("tenzro_rotateIdentityToPq", params)
+    def rotate_identity_key(self, params: Params = None) -> Any:
+        """``tenzro_rotateIdentityKey``. Open to any caller the node's access policy admits."""
+        return self.call("tenzro_rotateIdentityKey", params)
 
     def scan_model_files(self, params: Params = None) -> Any:
         """``tenzro_scanModelFiles``. Operator only: the node's access policy admits the operator DID or a policy admin."""
@@ -2111,6 +2117,10 @@ class Methods:
         """``tenzro_sendRawTransaction``. Open to any caller the node's access policy admits."""
         return self.call("tenzro_sendRawTransaction", params)
 
+    def send_zk_proof(self, params: Params = None) -> Any:
+        """``tenzro_sendZkProof``. Open to any caller the node's access policy admits."""
+        return self.call("tenzro_sendZkProof", params)
+
     def serve_model(self, params: Params = None) -> Any:
         """``tenzro_serveModel``. Operator only: the node's access policy admits the operator DID or a policy admin."""
         return self.call("tenzro_serveModel", params)
@@ -2120,7 +2130,7 @@ class Methods:
         return self.call("tenzro_setAccessPolicy", params)
 
     def set_cluster_membership(self, params: Params = None) -> Any:
-        """``tenzro_setClusterMembership``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_setClusterMembership``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_setClusterMembership", params)
 
     def set_draining(self, params: Params = None) -> Any:
@@ -2140,11 +2150,11 @@ class Methods:
         return self.call("tenzro_setRole", params)
 
     def set_settlement_preference(self, params: Params = None) -> Any:
-        """``tenzro_setSettlementPreference``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_setSettlementPreference``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_setSettlementPreference", params)
 
     def settle(self, params: Params = None) -> Any:
-        """``tenzro_settle``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_settle``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_settle", params)
 
     def settle_training_round(self, params: Params = None) -> Any:
@@ -2164,11 +2174,11 @@ class Methods:
         return self.call("tenzro_signChallengeVote", params)
 
     def sign_remote_action(self, params: Params = None) -> Any:
-        """``tenzro_signRemoteAction``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_signRemoteAction``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_signRemoteAction", params)
 
     def sign_remote_channel_voucher(self, params: Params = None) -> Any:
-        """``tenzro_signRemoteChannelVoucher``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_signRemoteChannelVoucher``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_signRemoteChannelVoucher", params)
 
     def signal_upgrade_ready(self, params: Params = None) -> Any:
@@ -2236,7 +2246,7 @@ class Methods:
         return self.call("tenzro_submitReconciliation", params)
 
     def submit_reserve_attestation(self, params: Params = None) -> Any:
-        """``tenzro_submitReserveAttestation``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_submitReserveAttestation``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_submitReserveAttestation", params)
 
     def submit_trust_record(self, params: Params = None) -> Any:
@@ -2360,7 +2370,7 @@ class Methods:
         return self.call("tenzro_unregisterModelEndpoint", params)
 
     def update_agent_terms(self, params: Params = None) -> Any:
-        """``tenzro_updateAgentTerms``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_updateAgentTerms``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_updateAgentTerms", params)
 
     def update_identity(self, params: Params = None) -> Any:
@@ -2368,7 +2378,7 @@ class Methods:
         return self.call("tenzro_updateIdentity", params)
 
     def update_payment_channel(self, params: Params = None) -> Any:
-        """``tenzro_updatePaymentChannel``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_updatePaymentChannel``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return self.call("tenzro_updatePaymentChannel", params)
 
     def urwa_get_frozen_tokens(self, params: Params = None) -> Any:
@@ -2669,7 +2679,7 @@ class AsyncMethods:
         return await self.call("tenzro_acknowledgeCondition", params)
 
     async def add_machine_access(self, params: Params = None) -> Any:
-        """``tenzro_addMachineAccess``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_addMachineAccess``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_addMachineAccess", params)
 
     async def agent_accounts(self, params: Params = None) -> Any:
@@ -2677,7 +2687,7 @@ class AsyncMethods:
         return await self.call("tenzro_agentAccounts", params)
 
     async def agent_act(self, params: Params = None) -> Any:
-        """``tenzro_agentAct``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_agentAct``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_agentAct", params)
 
     async def agent_node_pq_key(self, params: Params = None) -> Any:
@@ -2685,7 +2695,7 @@ class AsyncMethods:
         return await self.call("tenzro_agentNodePqKey", params)
 
     async def agent_voucher(self, params: Params = None) -> Any:
-        """``tenzro_agentVoucher``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_agentVoucher``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_agentVoucher", params)
 
     async def agent_wallet_consent(self, params: Params = None) -> Any:
@@ -2745,7 +2755,7 @@ class AsyncMethods:
         return await self.call("tenzro_cleanupIdleLocalModelServices", params)
 
     async def close_payment_channel(self, params: Params = None) -> Any:
-        """``tenzro_closePaymentChannel``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_closePaymentChannel``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_closePaymentChannel", params)
 
     async def cluster_members(self, params: Params = None) -> Any:
@@ -2852,9 +2862,9 @@ class AsyncMethods:
         """``tenzro_discoverModels``. Open to any caller the node's access policy admits."""
         return await self.call("tenzro_discoverModels", params)
 
-    async def enroll_passkey(self, params: Params = None) -> Any:
-        """``tenzro_enrollPasskey``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
-        return await self.call("tenzro_enrollPasskey", params)
+    async def enroll_account_key(self, params: Params = None) -> Any:
+        """``tenzro_enrollAccountKey``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
+        return await self.call("tenzro_enrollAccountKey", params)
 
     async def estimate_gas(self, params: Params = None) -> Any:
         """``tenzro_estimateGas``. Open to any caller the node's access policy admits."""
@@ -2865,7 +2875,7 @@ class AsyncMethods:
         return await self.call("tenzro_eventStatus", params)
 
     async def exchange_token(self, params: Params = None) -> Any:
-        """``tenzro_exchangeToken``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_exchangeToken``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_exchangeToken", params)
 
     async def export_config(self, params: Params = None) -> Any:
@@ -3292,6 +3302,10 @@ class AsyncMethods:
         """``tenzro_getRouterMetrics``. Open to any caller the node's access policy admits."""
         return await self.call("tenzro_getRouterMetrics", params)
 
+    async def get_rpc_provider_leg(self, params: Params = None) -> Any:
+        """``tenzro_getRpcProviderLeg``. Open to any caller the node's access policy admits."""
+        return await self.call("tenzro_getRpcProviderLeg", params)
+
     async def get_sealed_model(self, params: Params = None) -> Any:
         """``tenzro_getSealedModel``. Open to any caller the node's access policy admits."""
         return await self.call("tenzro_getSealedModel", params)
@@ -3573,7 +3587,7 @@ class AsyncMethods:
         return await self.call("tenzro_listLevers", params)
 
     async def list_machine_access(self, params: Params = None) -> Any:
-        """``tenzro_listMachineAccess``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_listMachineAccess``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_listMachineAccess", params)
 
     async def list_mismatches(self, params: Params = None) -> Any:
@@ -3789,7 +3803,7 @@ class AsyncMethods:
         return await self.call("tenzro_moeCatalogShape", params)
 
     async def moe_dispute_receipt(self, params: Params = None) -> Any:
-        """``tenzro_moeDisputeReceipt``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_moeDisputeReceipt``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_moeDisputeReceipt", params)
 
     async def moe_execute(self, params: Params = None) -> Any:
@@ -3869,11 +3883,11 @@ class AsyncMethods:
         return await self.call("tenzro_onboardAutonomousAgent", params)
 
     async def onboard_delegated_agent(self, params: Params = None) -> Any:
-        """``tenzro_onboardDelegatedAgent``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_onboardDelegatedAgent``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_onboardDelegatedAgent", params)
 
     async def onboard_human(self, params: Params = None) -> Any:
-        """``tenzro_onboardHuman``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_onboardHuman``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_onboardHuman", params)
 
     async def open_payment_channel(self, params: Params = None) -> Any:
@@ -3881,7 +3895,7 @@ class AsyncMethods:
         return await self.call("tenzro_openPaymentChannel", params)
 
     async def pair_device(self, params: Params = None) -> Any:
-        """``tenzro_pairDevice``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_pairDevice``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_pairDevice", params)
 
     async def peer_count(self, params: Params = None) -> Any:
@@ -3961,7 +3975,7 @@ class AsyncMethods:
         return await self.call("tenzro_recordAgentAuditSession", params)
 
     async def record_execution_receipt(self, params: Params = None) -> Any:
-        """``tenzro_recordExecutionReceipt``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_recordExecutionReceipt``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_recordExecutionReceipt", params)
 
     async def redeem_sealed_delivery(self, params: Params = None) -> Any:
@@ -3977,15 +3991,15 @@ class AsyncMethods:
         return await self.call("tenzro_refreshToken", params)
 
     async def register_identity(self, params: Params = None) -> Any:
-        """``tenzro_registerIdentity``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_registerIdentity``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_registerIdentity", params)
 
     async def register_key_release(self, params: Params = None) -> Any:
-        """``tenzro_registerKeyRelease``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_registerKeyRelease``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_registerKeyRelease", params)
 
     async def register_machine_identity(self, params: Params = None) -> Any:
-        """``tenzro_registerMachineIdentity``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_registerMachineIdentity``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_registerMachineIdentity", params)
 
     async def register_model_endpoint(self, params: Params = None) -> Any:
@@ -3997,11 +4011,11 @@ class AsyncMethods:
         return await self.call("tenzro_requestDeviceCode", params)
 
     async def request_key_release(self, params: Params = None) -> Any:
-        """``tenzro_requestKeyRelease``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_requestKeyRelease``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_requestKeyRelease", params)
 
     async def request_remote_grant(self, params: Params = None) -> Any:
-        """``tenzro_requestRemoteGrant``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_requestRemoteGrant``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_requestRemoteGrant", params)
 
     async def rerank(self, params: Params = None) -> Any:
@@ -4049,24 +4063,24 @@ class AsyncMethods:
         return await self.call("tenzro_revokeBoundDevice", params)
 
     async def revoke_identity(self, params: Params = None) -> Any:
-        """``tenzro_revokeIdentity``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_revokeIdentity``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_revokeIdentity", params)
 
     async def revoke_jwt(self, params: Params = None) -> Any:
-        """``tenzro_revokeJwt``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_revokeJwt``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_revokeJwt", params)
 
     async def revoke_key_release(self, params: Params = None) -> Any:
-        """``tenzro_revokeKeyRelease``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_revokeKeyRelease``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_revokeKeyRelease", params)
 
     async def revoke_machine_access(self, params: Params = None) -> Any:
-        """``tenzro_revokeMachineAccess``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_revokeMachineAccess``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_revokeMachineAccess", params)
 
-    async def rotate_identity_to_pq(self, params: Params = None) -> Any:
-        """``tenzro_rotateIdentityToPq``. Open to any caller the node's access policy admits."""
-        return await self.call("tenzro_rotateIdentityToPq", params)
+    async def rotate_identity_key(self, params: Params = None) -> Any:
+        """``tenzro_rotateIdentityKey``. Open to any caller the node's access policy admits."""
+        return await self.call("tenzro_rotateIdentityKey", params)
 
     async def scan_model_files(self, params: Params = None) -> Any:
         """``tenzro_scanModelFiles``. Operator only: the node's access policy admits the operator DID or a policy admin."""
@@ -4084,6 +4098,10 @@ class AsyncMethods:
         """``tenzro_sendRawTransaction``. Open to any caller the node's access policy admits."""
         return await self.call("tenzro_sendRawTransaction", params)
 
+    async def send_zk_proof(self, params: Params = None) -> Any:
+        """``tenzro_sendZkProof``. Open to any caller the node's access policy admits."""
+        return await self.call("tenzro_sendZkProof", params)
+
     async def serve_model(self, params: Params = None) -> Any:
         """``tenzro_serveModel``. Operator only: the node's access policy admits the operator DID or a policy admin."""
         return await self.call("tenzro_serveModel", params)
@@ -4093,7 +4111,7 @@ class AsyncMethods:
         return await self.call("tenzro_setAccessPolicy", params)
 
     async def set_cluster_membership(self, params: Params = None) -> Any:
-        """``tenzro_setClusterMembership``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_setClusterMembership``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_setClusterMembership", params)
 
     async def set_draining(self, params: Params = None) -> Any:
@@ -4113,11 +4131,11 @@ class AsyncMethods:
         return await self.call("tenzro_setRole", params)
 
     async def set_settlement_preference(self, params: Params = None) -> Any:
-        """``tenzro_setSettlementPreference``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_setSettlementPreference``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_setSettlementPreference", params)
 
     async def settle(self, params: Params = None) -> Any:
-        """``tenzro_settle``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_settle``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_settle", params)
 
     async def settle_training_round(self, params: Params = None) -> Any:
@@ -4137,11 +4155,11 @@ class AsyncMethods:
         return await self.call("tenzro_signChallengeVote", params)
 
     async def sign_remote_action(self, params: Params = None) -> Any:
-        """``tenzro_signRemoteAction``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_signRemoteAction``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_signRemoteAction", params)
 
     async def sign_remote_channel_voucher(self, params: Params = None) -> Any:
-        """``tenzro_signRemoteChannelVoucher``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_signRemoteChannelVoucher``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_signRemoteChannelVoucher", params)
 
     async def signal_upgrade_ready(self, params: Params = None) -> Any:
@@ -4209,7 +4227,7 @@ class AsyncMethods:
         return await self.call("tenzro_submitReconciliation", params)
 
     async def submit_reserve_attestation(self, params: Params = None) -> Any:
-        """``tenzro_submitReserveAttestation``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_submitReserveAttestation``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_submitReserveAttestation", params)
 
     async def submit_trust_record(self, params: Params = None) -> Any:
@@ -4333,7 +4351,7 @@ class AsyncMethods:
         return await self.call("tenzro_unregisterModelEndpoint", params)
 
     async def update_agent_terms(self, params: Params = None) -> Any:
-        """``tenzro_updateAgentTerms``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_updateAgentTerms``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_updateAgentTerms", params)
 
     async def update_identity(self, params: Params = None) -> Any:
@@ -4341,7 +4359,7 @@ class AsyncMethods:
         return await self.call("tenzro_updateIdentity", params)
 
     async def update_payment_channel(self, params: Params = None) -> Any:
-        """``tenzro_updatePaymentChannel``. Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``."""
+        """``tenzro_updatePaymentChannel``. Needs the owner's proof (account signature or DPoP-bound token) in ``params``."""
         return await self.call("tenzro_updatePaymentChannel", params)
 
     async def urwa_get_frozen_tokens(self, params: Params = None) -> Any:

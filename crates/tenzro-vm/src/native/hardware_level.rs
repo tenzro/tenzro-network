@@ -413,22 +413,17 @@ pub(super) fn prove(
         } => {
             let identity = super::funding::identity_record(state, &did)
                 .ok_or_else(|| refuse(format!("{did} is not registered")))?;
-            if identity.pq_verifying_key.is_empty() {
-                return Err(refuse(format!(
-                    "{did} has enrolled no ML-DSA key for its TPM to hold"
-                )));
-            }
             let certified = tenzro_tee::tpm_attest::verify_ml_dsa_certification(
                 &admitted.evidence,
                 &key_public,
                 &attest,
                 &signature,
-                &identity.pq_verifying_key,
-                &ml_dsa_binding(&did, &identity.pq_verifying_key),
+                &identity.controller_pubkey,
+                &ml_dsa_binding(&did, &identity.controller_pubkey),
             )
             .map_err(|e| refuse(format!("ML-DSA key certification refused: {e}")))?;
             let record = HeldMlDsaKey {
-                key: hex::encode(Sha256::digest(&identity.pq_verifying_key)),
+                key: hex::encode(Sha256::digest(&identity.controller_pubkey)),
                 attestation_key: certified.attestation_key,
                 certification: hex::encode(Sha256::digest(&attest)),
             };
@@ -603,17 +598,12 @@ fn derive_explained(
         let why = format!("{did} is not registered");
         return (HardwareStamp::default(), did, String::new(), Some(why));
     };
-    let pq = if record.pq_verifying_key.is_empty() {
-        ""
-    } else {
-        "+ml-dsa-65"
-    };
     let software = HardwareStamp {
         level: HardwareLevel::L0,
         kind: HardwareKind::Software,
         vendor: String::new(),
         spec: String::new(),
-        scheme: format!("p256{pq}"),
+        scheme: "ml-dsa-65".to_string(),
     };
     if identity_revoked_in_force(state, &did) {
         let why = format!("{did} is revoked");
@@ -650,12 +640,9 @@ fn derive_explained(
     let held_by_another = device_holder(state, &device)
         .is_some_and(|holder| holder != did && !identity_revoked_in_force(state, &holder));
     // The TPM holds the identity's own ML-DSA key: level 2; as a restricted
-    // ML-DSA attestation key: level 3. A later enrolment of another key
-    // matches no certification.
-    let held_ml_dsa = read_ml_dsa(state, &did).filter(|held| {
-        !record.pq_verifying_key.is_empty()
-            && held.key == hex::encode(Sha256::digest(&record.pq_verifying_key))
-    });
+    // ML-DSA attestation key: level 3.
+    let held_ml_dsa = read_ml_dsa(state, &did)
+        .filter(|held| held.key == hex::encode(Sha256::digest(&record.controller_pubkey)));
     // A GPU proven in the epoch is a second, independent hardware scheme.
     let gpu = !counted_gpus(state, &did, counts).is_empty();
     let level = match held_ml_dsa {
@@ -675,7 +662,9 @@ fn derive_explained(
         kind: HardwareKind::Tpm2,
         vendor,
         spec,
-        scheme: format!("ecdsa-p256{pq}{second}"),
+        // The TPM's attestation key is ECDSA P-256 (the vendor's format,
+        // evidence); the identity key it vouches for is ML-DSA-65.
+        scheme: format!("ecdsa-p256+ml-dsa-65{second}"),
     };
     let why = held_by_another.then(|| {
         format!("the TPM {device} is admitted under another identity that is not revoked")

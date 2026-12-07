@@ -79,15 +79,9 @@ def node(answers, *, tamper=False):
     return RpcClient("http://node.test", transport=httpx.MockTransport(handle)), seen
 
 
-class Signer:
-    def p256_public_key(self):
-        return bytes([7]) * 64
+from conftest import FakeAccountSigner
 
-    def ml_dsa_public_key(self):
-        return None
-
-    def sign_composite(self, m_prime):
-        return bytes([1]) * 64, None
+Signer = FakeAccountSigner
 
 
 def test_storage_sends_what_the_node_reads():

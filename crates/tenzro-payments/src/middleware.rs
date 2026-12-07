@@ -1773,11 +1773,7 @@ mod tests {
                 measured_at_ms: 0,
                 commitments: Default::default(),
                 meter_key: "ab".to_string(),
-                signature: tenzro_crypto::CompositeSignature::classical(
-                    tenzro_crypto::ClassicalProof::Raw {
-                        signature: Vec::new(),
-                    },
-                ),
+                signature: tenzro_crypto::account_signature::AccountSignature::new(Vec::new()),
             })
         }
     }
@@ -1900,7 +1896,7 @@ mod tests {
     /// metered cost on its channel, never the voucher's whole amount.
     #[tokio::test]
     async fn a_metered_challenge_takes_a_channel_voucher_and_charges_the_metered_cost() {
-        use tenzro_crypto::composite::HybridSigner as _;
+        use tenzro_crypto::account_signature::AccountSigner as _;
         let channel = Arc::new(Channel(std::sync::Mutex::new(Vec::new())));
         let gw = TenzroPaymentGateway::new(1337, Arc::new(crate::test_support::SeedKeys))
             .with_voucher_rail(channel.clone());
@@ -1933,7 +1929,7 @@ mod tests {
         let cumulative = 900u128;
         let signature = payer
             .sign(
-                tenzro_crypto::composite::SignatureContext::EscrowVoucher,
+                tenzro_crypto::account_signature::SignatureContext::EscrowVoucher,
                 &tenzro_types::payment_authorization::escrow_voucher_preimage(
                     1337, &escrow_id, cumulative, &[0u8; 32],
                 ),
@@ -1960,7 +1956,7 @@ mod tests {
                 ),
                 (
                     "public_key".to_string(),
-                    serde_json::json!(hex::encode(&payer.public_key().p256)),
+                    serde_json::json!(hex::encode(&payer.public_key().ml_dsa)),
                 ),
             ]),
         };

@@ -6,7 +6,7 @@
 use crate::error::{SdkError, SdkResult};
 use crate::rpc::RpcClient;
 use crate::wallet::{
-    HybridSigner, account_address, composite_message_representative, composite_signature_json,
+    AccountSigner, account_address, checked_ml_dsa_key, sign_account,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -182,10 +182,10 @@ pub struct PaymentCredential {
     pub amount: u128,
     /// Asset
     pub asset: String,
-    /// Composite signature over the authorization message
-    /// ([`crate::wallet::composite_signature_json`])
+    /// Account signature over the authorization message
+    /// ([`crate::wallet::account_signature_json`])
     pub signature: serde_json::Value,
-    /// `public_key` (the payer's P-256 key, hex) and, for a metered
+    /// `public_key` (the payer's ML-DSA-65 key, hex) and, for a metered
     /// credential, `upto_max` (the signed ceiling, decimal)
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -325,10 +325,10 @@ fn app_margin(challenge: &PaymentChallenge) -> SdkResult<Option<([u8; 32], u32)>
 /// `upto_max` and makes a metered credential. The paying account is
 /// `account` (its 32-byte slot) when given: a passkey account whose keystore
 /// on chain links the signer's passkey, such as the account every device of
-/// a wallet acts for. Otherwise it is the one the signer's P-256 key derives.
+/// a wallet acts for. Otherwise it is the one the signer's ML-DSA-65 key derives.
 pub async fn sign_credential(
     challenge: &PaymentChallenge,
-    signer: &dyn HybridSigner,
+    signer: &dyn AccountSigner,
     payer_did: &str,
     max_amount: Option<u128>,
     account: Option<[u8; 32]>,
@@ -340,11 +340,10 @@ pub async fn sign_credential(
             "max_amount {max_amount} is below the challenge amount {amount}"
         )));
     }
-    let public_key = signer.p256_public_key();
+    let public_key = checked_ml_dsa_key(signer)?;
     let payer = account.unwrap_or_else(|| account_address(&public_key));
     let message = authorization_message(challenge, &payer, max_amount)?;
-    let m_prime = composite_message_representative(PAYMENT_AUTHORIZATION_CONTEXT, &message);
-    let (p256, ml_dsa) = signer.sign_composite(&m_prime).await?;
+    let signature = sign_account(signer, PAYMENT_AUTHORIZATION_CONTEXT, &message).await?;
     let mut extra = serde_json::Map::new();
     extra.insert(
         "public_key".into(),
@@ -361,7 +360,7 @@ pub async fn sign_credential(
         payer_address: hex::encode(payer),
         amount,
         asset: challenge.asset.clone(),
-        signature: composite_signature_json(&p256, ml_dsa.as_deref()),
+        signature,
         extra,
     })
 }
@@ -445,21 +444,17 @@ impl PaymentClient {
     /// its key must be one of the DID's authentication keys.
     pub async fn set_settlement_preference(
         &self,
-        signer: &dyn crate::wallet::HybridSigner,
+        signer: &dyn crate::wallet::AccountSigner,
         payee_did: &str,
         asset: &str,
     ) -> SdkResult<serde_json::Value> {
-        use crate::wallet::{
-            ACCOUNT_OWNER_SIGNATURE_CONTEXT, composite_message_representative,
-            composite_signature_json,
-        };
+        use crate::wallet::{ACCOUNT_OWNER_SIGNATURE_CONTEXT, checked_ml_dsa_key, sign_account};
         let timestamp_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or_default();
         let preimage = settlement_preference_preimage(payee_did, asset, timestamp_ms);
-        let m_prime = composite_message_representative(ACCOUNT_OWNER_SIGNATURE_CONTEXT, &preimage);
-        let (p256, pq) = signer.sign_composite(&m_prime).await?;
+        let signature = sign_account(signer, ACCOUNT_OWNER_SIGNATURE_CONTEXT, &preimage).await?;
         self.rpc
             .call(
                 "tenzro_setSettlementPreference",
@@ -467,8 +462,8 @@ impl PaymentClient {
                     "payee_did": payee_did,
                     "asset": asset,
                     "timestamp_ms": timestamp_ms,
-                    "public_key": hex::encode(signer.p256_public_key()),
-                    "signature": composite_signature_json(&p256, pq.as_deref()),
+                    "public_key": hex::encode(checked_ml_dsa_key(signer)?),
+                    "signature": signature,
                 }),
             )
             .await

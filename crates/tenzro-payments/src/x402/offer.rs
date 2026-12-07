@@ -3,7 +3,7 @@
 //! An unsigned 402 body gives a buyer no way to prove which offer it paid
 //! against if the seller later disputes the price. The server binds a
 //! 32-byte domain-separated SHA-256 commitment over the canonical
-//! [`X402PaymentRequirement`] and P-256-signs it. The signature travels in
+//! [`X402PaymentRequirement`] and signs it with ML-DSA-65. The signature travels in
 //! `requirement.extra["offerSig"]` (+ `offerCommitment` + `offerSigner`) so a
 //! client that does not know the extension ignores it and one that does
 //! verifies the offer before paying.
@@ -26,9 +26,9 @@ pub const X402_OFFER_DOMAIN: &str = "tenzro/x402/offer";
 
 /// `extra` key carrying the hex-encoded offer commitment.
 pub const OFFER_COMMITMENT_KEY: &str = "offerCommitment";
-/// `extra` key carrying the hex-encoded P-256 offer signature (`r || s`).
+/// `extra` key carrying the hex-encoded ML-DSA-65 offer signature.
 pub const OFFER_SIG_KEY: &str = "offerSig";
-/// `extra` key carrying the hex-encoded P-256 signer public key (`x || y`).
+/// `extra` key carrying the hex-encoded ML-DSA-65 signer public key.
 pub const OFFER_SIGNER_KEY: &str = "offerSigner";
 
 /// Length of the offer commitment (SHA-256).
@@ -68,40 +68,36 @@ pub fn compute_offer_commitment(
     out
 }
 
-/// A server-signed offer: the offer commitment, the P-256 signature over
+/// A server-signed offer: the offer commitment, the ML-DSA-65 signature over
 /// it, and the signer's public key. All hex-encoded (no `0x` prefix).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SignedOffer {
     /// Hex-encoded 32-byte offer commitment.
     pub offer_commitment: String,
-    /// Hex-encoded P-256 signature (`r || s`) over the commitment bytes.
+    /// Hex-encoded ML-DSA-65 signature over the commitment bytes.
     pub offer_sig: String,
-    /// Hex-encoded P-256 public key (`x || y`) of the seller/facilitator.
+    /// Hex-encoded ML-DSA-65 public key of the seller/facilitator.
     pub offer_signer: String,
 }
 
 impl SignedOffer {
-    /// Sign the option `requirement` on `resource` with the server's hardware P-256 signer, returning the
+    /// Sign the option `requirement` on `resource` with the server's account signer, returning the
     /// signed-offer triple. The signature is over the raw 32-byte commitment.
     pub fn sign(
         resource: &str,
         requirement: &X402PaymentRequirement,
-        signer: &dyn tenzro_crypto::composite::HybridSigner,
+        signer: &dyn tenzro_crypto::account_signature::AccountSigner,
     ) -> Result<Self> {
-        let key = &signer.public_key().p256;
+        let key = &signer.public_key().ml_dsa;
         let commitment = compute_offer_commitment(resource, requirement);
         let sig = signer
             .sign(
-                tenzro_crypto::composite::SignatureContext::X402Offer,
+                tenzro_crypto::account_signature::SignatureContext::X402Offer,
                 &commitment,
             )
             .map_err(|e| PaymentError::CryptoError(format!("offer sign failed: {e}")))?;
-        let tenzro_crypto::composite::ClassicalProof::Raw { signature } = sig.classical else {
-            return Err(PaymentError::CryptoError(
-                "offers are signed with a device P-256 key, not a passkey".to_string(),
-            ));
-        };
+        let signature = sig.ml_dsa;
         Ok(Self {
             offer_commitment: hex::encode(commitment),
             offer_sig: hex::encode(&signature),
@@ -113,7 +109,7 @@ impl SignedOffer {
     ///
     /// Recomputes the commitment from the requirement (so a tampered price or
     /// pay-to address invalidates the signature), checks it matches the
-    /// carried commitment, then verifies the P-256 signature under the
+    /// carried commitment, then verifies the ML-DSA-65 signature under the
     /// carried signer key.
     pub fn verify(&self, resource: &str, requirement: &X402PaymentRequirement) -> Result<()> {
         let expected = compute_offer_commitment(resource, requirement);
@@ -131,13 +127,11 @@ impl SignedOffer {
             .map_err(|e| PaymentError::VerificationFailed(format!("bad offer signer hex: {e}")))?;
         // Any error (bad key, bad signature, mismatch) becomes a
         // VerificationFailed.
-        tenzro_crypto::composite::verify_classical_component(
+        tenzro_crypto::account_signature::verify_ml_dsa_component(
             &key_bytes,
-            tenzro_crypto::composite::SignatureContext::X402Offer,
+            tenzro_crypto::account_signature::SignatureContext::X402Offer,
             &expected,
-            &tenzro_crypto::composite::ClassicalProof::Raw {
-                signature: sig_bytes,
-            },
+            &sig_bytes,
         )
         .map_err(|e| PaymentError::VerificationFailed(format!("offer signature invalid: {e}")))?;
         Ok(())
@@ -189,7 +183,7 @@ mod tests {
 
     fn requirement() -> X402PaymentRequirement {
         X402PaymentRequirement::new(
-            "tenzro-hybrid",
+            "tenzro-mldsa65",
             "tenzro:1337",
             "1000",
             "0xrecipient",
@@ -199,9 +193,9 @@ mod tests {
         .with_extra(serde_json::json!({ "challengeId": "ch-1" }))
     }
 
-    fn signer() -> tenzro_crypto::composite::testing::TestHybridSigner {
+    fn signer() -> tenzro_crypto::account_signature::testing::TestAccountSigner {
         static SEED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
-        tenzro_crypto::composite::testing::TestHybridSigner::hybrid(
+        tenzro_crypto::account_signature::testing::TestAccountSigner::new(
             SEED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         )
     }

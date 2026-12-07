@@ -101,16 +101,11 @@ pub fn verify_provenance_under_root(
     if fields.did != receipt.trainer_did {
         return Err("the identity proven is another DID's".into());
     }
-    let key = registered_key(
-        &fields.did,
-        &fields.controller_pubkey,
-        &fields.key_type,
-        &fields.pq_verifying_key,
-    )?;
+    let key = registered_key(&fields.did, &fields.controller_pubkey, &fields.key_type)?;
     let signature: RecordSignature = serde_json::from_slice(&pack.receipt.signature)
         .map_err(|_| "the receipt's signature does not decode".to_string())?;
     signature
-        .verify_record_at(&key, &receipt.digest(), receipt.signed_at_ms)
+        .verify(&key, &receipt.digest(), receipt.signed_at_ms)
         .map_err(|e| format!("the receipt is not signed by the trainer: {e}"))?;
 
     let mut rounds = Vec::new();
@@ -229,11 +224,10 @@ mod tests {
             signed_at_ms: tenzro_crypto::session::now_ms(),
         };
         let sig = signer.sign_record(&receipt.digest()).unwrap();
-        let mut key = vec![0x04];
-        key.extend_from_slice(&signer.identity().p256);
+        let key = signer.identity().ml_dsa.clone();
         let mut slots = vec![(
             tenzro_types::identity::identity_slot(&did),
-            serde_json::json!({ "did": did, "controller_pubkey": key, "key_type": "p256" }),
+            serde_json::json!({ "did": did, "controller_pubkey": key, "key_type": "ML-DSA-65" }),
         )];
         for (r, s) in rounds.iter().zip(settled) {
             slots.push((
@@ -352,8 +346,8 @@ mod tests {
 
         let mut q = p.clone();
         let other = {
-            let id: Arc<dyn tenzro_crypto::composite::HybridSigner> =
-                Arc::new(tenzro_crypto::testing::TestHybridSigner::p256_only(30));
+            let id: Arc<dyn tenzro_crypto::account_signature::AccountSigner> =
+                Arc::new(tenzro_crypto::testing::TestAccountSigner::new(30));
             tenzro_crypto::batch::ImmediateRecordSigner::new(id)
         };
         q.receipt.signature =

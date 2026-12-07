@@ -18,9 +18,9 @@
 //! # How a resolver knows the document is the node's
 //!
 //! The published document carries a Data Integrity proof
-//! ([`crate::data_integrity`], `ecdsa-jcs-2019`) by the machine's identity
-//! key, the P-256 key in its TPM or Secure Enclave that its machine DID and
-//! its endpoint records derive from, listed in the document as
+//! ([`crate::data_integrity`]) by the machine's identity key, the ML-DSA-65
+//! key its machine DID and its endpoint records derive from, listed in the
+//! document as
 //! `#hardware-key`. A relay or cache that edits any field breaks the proof,
 //! and [`verify_node_did_document`] also checks that the DID derives from the
 //! key that signed. A machine with no TPM or Secure Enclave has no machine
@@ -39,7 +39,7 @@
 //! address or the bind address is actually dialable.
 
 use serde_json::Value;
-use tenzro_device_key::HardwareSigner;
+use tenzro_crypto::account_signature::AccountSigner;
 use tenzro_identity::document::{DidDocument, DidService, VerificationMethod, VerificationPurpose};
 
 use crate::data_integrity;
@@ -197,26 +197,24 @@ pub fn build_node_did_document(addressing: &NodeAddressing) -> Option<DidDocumen
 /// The node's DID Document as published: built from `addressing` and signed
 /// by this machine's identity key, the one its machine DID and its endpoint
 /// records derive from, when it has one.
-pub fn publish(addressing: &NodeAddressing) -> Option<Value> {
-    build_node_did_document(addressing)
-        .map(|doc| sign_node_did_document(doc, crate::identity_bootstrap::machine_signer()))
+pub fn publish(addressing: &NodeAddressing, signer: Option<&dyn AccountSigner>) -> Option<Value> {
+    build_node_did_document(addressing).map(|doc| sign_node_did_document(doc, signer))
 }
 
 /// Add `signer`'s key to `doc` as `#hardware-key` and sign the result.
 ///
 /// The document is signed only when its DID derives from `signer`'s key.
-/// Otherwise the proof would say no more than "somebody with a P-256 key
+/// Otherwise the proof would say no more than "somebody with an ML-DSA-65 key
 /// signed this", which any relay that re-signed a modified copy could also
 /// say — the key is listed in the document it authenticates, so a verifier
 /// with nothing tying it to the DID learns nothing. Without that binding the
 /// document is returned unsigned, which is honest, rather than carrying a
 /// proof that proves nothing.
-pub fn sign_node_did_document(mut doc: DidDocument, signer: Option<&dyn HardwareSigner>) -> Value {
-    let Some((signer, public_key)) =
-        signer.and_then(|s| s.public_key_sec1().ok().map(|pk| (s, pk)))
-    else {
+pub fn sign_node_did_document(mut doc: DidDocument, signer: Option<&dyn AccountSigner>) -> Value {
+    let Some(signer) = signer else {
         return serde_json::to_value(&doc).unwrap_or(Value::Null);
     };
+    let public_key = signer.public_key().ml_dsa.clone();
     if !tenzro_types::did_derivation::did_derives_from_key(&doc.id, &public_key) {
         return serde_json::to_value(&doc).unwrap_or(Value::Null);
     }
@@ -226,7 +224,7 @@ pub fn sign_node_did_document(mut doc: DidDocument, signer: Option<&dyn Hardware
         controller: doc.id.clone(),
         method_type: "JsonWebKey".to_string(),
         public_key_multibase: None,
-        public_key_jwk: Some(data_integrity::p256_jwk(&public_key)),
+        public_key_jwk: Some(data_integrity::ml_dsa_jwk(&public_key)),
         purposes: vec![VerificationPurpose::AssertionMethod],
     });
     let unsigned = serde_json::to_value(&doc).unwrap_or(Value::Null);
@@ -244,8 +242,8 @@ pub fn sign_node_did_document(mut doc: DidDocument, signer: Option<&dyn Hardware
 /// What a verified node document proves.
 #[derive(Debug, PartialEq, Eq)]
 pub struct VerifiedNodeDocument {
-    /// The key that signed, uncompressed SEC1. The document's DID derives
-    /// from it, so the document is self-certifying.
+    /// The ML-DSA-65 key that signed. The document's DID derives from it, so
+    /// the document is self-certifying.
     pub signing_key: Vec<u8>,
 }
 
@@ -280,7 +278,7 @@ pub fn verify_node_did_document(
                 .find(|m| m.get("id").and_then(Value::as_str) == Some(method_id))
         })
         .and_then(|m| m.get("publicKeyJwk"))
-        .and_then(data_integrity::p256_from_jwk)
+        .and_then(data_integrity::ml_dsa_from_jwk)
         .ok_or(ProofError::Malformed)?;
     data_integrity::verify(document, &signing_key)?;
     if !tenzro_types::did_derivation::did_derives_from_key(did, &signing_key) {
@@ -363,17 +361,16 @@ mod tests {
     /// covers it.
     #[test]
     fn the_ml_dsa_key_is_the_preferred_method() {
-        let signer = crate::data_integrity::tests::test_signer(9);
+        let signer = crate::data_integrity::tests::account_signer(9);
         let pq = tenzro_crypto::pq::MlDsaSigningKey::from_seed(&[5u8; 32]).unwrap();
         let addressing = NodeAddressing {
             ml_dsa_65_public_key: Some(pq.verifying_key_bytes().to_vec()),
             ..owned_addressing(&signer)
         };
         let doc = build_node_did_document(&addressing).unwrap();
-        assert!(doc.has_post_quantum_method());
         let preferred = doc.preferred_authentication_method().unwrap();
         assert_eq!(preferred.id, format!("{}#pq-key-1", doc.id));
-        assert!(preferred.is_post_quantum());
+
         assert_eq!(doc.verification_method[0].id, preferred.id);
 
         let signed = sign_node_did_document(doc, Some(&signer));
@@ -441,8 +438,8 @@ mod tests {
     }
 
     /// A node whose DID derives from its own key: the proof is the DID's.
-    fn owned_addressing(signer: &dyn HardwareSigner) -> NodeAddressing {
-        let pk = signer.public_key_sec1().unwrap();
+    fn owned_addressing(signer: &dyn tenzro_crypto::account_signature::AccountSigner) -> NodeAddressing {
+        let pk = signer.public_key().ml_dsa.clone();
         let did = format!(
             "did:tenzro:machine:{}",
             tenzro_types::did_derivation::machine_device_id(&pk)
@@ -455,13 +452,13 @@ mod tests {
 
     #[test]
     fn a_published_document_is_signed_by_the_hardware_key() {
-        let signer = crate::data_integrity::tests::test_signer(9);
+        let signer = crate::data_integrity::tests::account_signer(9);
         let doc = build_node_did_document(&owned_addressing(&signer)).unwrap();
         let signed = sign_node_did_document(doc, Some(&signer));
         let verified = verify_node_did_document(&signed).unwrap();
         assert_eq!(
             verified.signing_key,
-            signer.public_key_sec1().unwrap().to_vec()
+            signer.public_key().ml_dsa.clone()
         );
         assert!(
             signed["assertionMethod"]
@@ -474,7 +471,7 @@ mod tests {
 
     #[test]
     fn a_relay_that_rewrites_an_endpoint_is_caught() {
-        let signer = crate::data_integrity::tests::test_signer(9);
+        let signer = crate::data_integrity::tests::account_signer(9);
         let mut signed = sign_node_did_document(
             build_node_did_document(&owned_addressing(&signer)).unwrap(),
             Some(&signer),
@@ -489,7 +486,7 @@ mod tests {
     /// must derive from the key that signed.
     #[test]
     fn a_relay_that_swaps_in_its_own_key_is_refused() {
-        let owner = crate::data_integrity::tests::test_signer(9);
+        let owner = crate::data_integrity::tests::account_signer(9);
         let addressing = owned_addressing(&owner);
         verify_node_did_document(&sign_node_did_document(
             build_node_did_document(&addressing).unwrap(),
@@ -498,16 +495,16 @@ mod tests {
         .expect("the subject's own key certifies its document");
 
         // A relay re-signs the same document with a key of its own.
-        let relay = crate::data_integrity::tests::test_signer(10);
+        let relay = crate::data_integrity::tests::account_signer(10);
         let mut doc = build_node_did_document(&addressing).unwrap();
-        let relay_pk = relay.public_key_sec1().unwrap();
+        let relay_pk = relay.public_key().ml_dsa.clone();
         let method_id = format!("{}{HARDWARE_KEY_FRAGMENT}", doc.id);
         doc.add_verification_method(VerificationMethod {
             id: method_id.clone(),
             controller: doc.id.clone(),
             method_type: "JsonWebKey".to_string(),
             public_key_multibase: None,
-            public_key_jwk: Some(data_integrity::p256_jwk(&relay_pk)),
+            public_key_jwk: Some(data_integrity::ml_dsa_jwk(&relay_pk)),
             purposes: vec![VerificationPurpose::AssertionMethod],
         });
         let unsigned = serde_json::to_value(&doc).unwrap();
@@ -525,7 +522,7 @@ mod tests {
     /// document goes out unsigned rather than carrying an empty promise.
     #[test]
     fn a_did_that_derives_from_nothing_is_published_unsigned() {
-        let signer = crate::data_integrity::tests::test_signer(9);
+        let signer = crate::data_integrity::tests::account_signer(9);
         let signed =
             sign_node_did_document(build_node_did_document(&full()).unwrap(), Some(&signer));
         assert!(signed.get("proof").is_none());

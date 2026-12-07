@@ -1708,7 +1708,7 @@ fn verify_remote_receipt(
     req: &ExpertExecuteRequest,
     resp: &ExpertExecuteResponse,
     provider: &Address,
-    announced_key: Option<&tenzro_crypto::composite::CompositePublicKey>,
+    announced_key: Option<&tenzro_crypto::account_signature::AccountPublicKey>,
 ) -> Result<ExpertActivationCommitment, JsonRpcError> {
     let fail = |message: String| JsonRpcError {
         code: -32004,

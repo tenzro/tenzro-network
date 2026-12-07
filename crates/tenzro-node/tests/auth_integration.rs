@@ -141,7 +141,7 @@ async fn rpc_call_admin(client: &reqwest::Client, url: &str, body: Value) -> Val
 }
 
 /// Onboarding params for a human: the display fields in `fields` plus a
-/// fresh passkey and ML-DSA-65 key, signed over an `enroll_passkey` custody
+/// fresh ML-DSA-65 and SLH-DSA key, signed over an `enroll_key` custody
 /// challenge from the node, as a passkey-holding client would supply them.
 async fn human(client: &reqwest::Client, url: &str, fields: Value) -> Value {
     let holder = PasskeyHolder::generate();
@@ -169,11 +169,11 @@ fn machine(fields: Value) -> Value {
 }
 
 /// [`machine`], keeping the device key so the test can sign as the machine.
-fn machine_with_key(fields: Value) -> (Value, tenzro_crypto::testing::TestHybridSigner) {
-    use tenzro_crypto::composite::HybridSigner as _;
+fn machine_with_key(fields: Value) -> (Value, tenzro_crypto::testing::TestAccountSigner) {
+    use tenzro_crypto::account_signature::AccountSigner as _;
     let mut params = fields;
-    let key = tenzro_crypto::testing::TestHybridSigner::random();
-    let public = key.public_key().p256.clone();
+    let key = tenzro_crypto::testing::TestAccountSigner::random();
+    let public = key.public_key().ml_dsa.clone();
     params["device_public_key"] = json!(hex::encode(&public));
     params["machine_id"] = json!(format!("device-{}", hex::encode(&public[..8])));
     (params, key)
@@ -193,7 +193,7 @@ async fn passkey_controller(
     let enrolled = rpc_call(
         client,
         url,
-        rpc_request("tenzro_enrollPasskey", holder.enroll_params(authorization)),
+        rpc_request("tenzro_enrollAccountKey", holder.enroll_params(authorization)),
     )
     .await;
     let r = &enrolled["result"];
@@ -207,14 +207,14 @@ async fn passkey_controller(
         .to_string();
     let anchor = r["anchor"].clone();
     // The enrolment's identity registration is a transaction no block carries
-    // in this server, so the enrolled ML-DSA-65 key is recorded in chain state
+    // in this server, so the enrolled SLH-DSA key is recorded in chain state
     // as that transaction would.
     let storage = node.storage().expect("node storage").clone();
     let mut state = tenzro_vm::StateAdapter::with_storage(storage);
-    tenzro_vm::account_keys::set_enrolled_pq_key(
+    tenzro_vm::account_keys::set_enrolled_slh_dsa_key(
         &mut state,
-        &holder.public_xy(),
-        hex::decode(holder.ml_dsa_public_key_hex()).expect("ml-dsa key is hex"),
+        &holder.ml_dsa_key(),
+        holder.slh_dsa_key(),
         &mut Vec::new(),
     );
     state.commit().expect("commit enrolled key");
@@ -277,12 +277,11 @@ fn signed_revocation(
     node: &TenzroNode,
     op: &tenzro_types::identity::IdentityRevocationOp,
 ) -> Value {
-    use tenzro_crypto::composite::{HybridSigner as _, SignatureContext};
+    use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
     use tenzro_types::primitives::{ChainId, Nonce};
     use tenzro_types::transaction::{Transaction, TransactionType};
     use tenzro_vm::traits::VmState as _;
     let signer = hybrid_account::fresh_signer();
-    hybrid_account::enroll(node, &signer);
     let from = signer.address();
     let gas_limit = 200_000u64;
     let gas_price = 4_000_000_000u64;
@@ -314,7 +313,7 @@ fn signed_revocation(
         "timestamp": tx.timestamp.0,
         "valid_until": tx.valid_until.0,
         "tx_type": serde_json::to_value(&tx.tx_type).expect("tx_type"),
-        "public_key": hex::encode(&signer.public_key().p256),
+        "public_key": hex::encode(&signer.public_key().ml_dsa),
         "signature": signature,
     })
 }
@@ -335,20 +334,20 @@ fn with_anchor(mut authorization: Value, anchor: &Value) -> Value {
 /// half stays here.
 struct SigningIdentity {
     did: String,
-    key: tenzro_crypto::testing::TestHybridSigner,
+    key: tenzro_crypto::testing::TestAccountSigner,
 }
 
 impl SigningIdentity {
     /// Registered on `node` as if its registration had replicated.
     async fn register(node: &TenzroNode, seed: u8) -> Self {
-        use tenzro_crypto::composite::HybridSigner as _;
-        let key = tenzro_crypto::testing::TestHybridSigner::p256_only(seed);
+        use tenzro_crypto::account_signature::AccountSigner as _;
+        let key = tenzro_crypto::testing::TestAccountSigner::with_slh_dsa(seed);
         let did = node
             .identity_registry()
             .expect("identity registry")
             .register_human_via_binder(
                 vec![seed; 16],
-                key.public_key().p256.clone(),
+                key.public_key().clone(),
                 "Envelope Signer".to_string(),
             )
             .await
@@ -385,11 +384,11 @@ impl SigningIdentity {
             },
             signature: vec![],
         };
-        use tenzro_crypto::composite::HybridSigner as _;
+        use tenzro_crypto::account_signature::AccountSigner as _;
         let sig = self
             .key
             .sign(
-                tenzro_crypto::composite::SignatureContext::DidEnvelope,
+                tenzro_crypto::account_signature::SignatureContext::DidEnvelope,
                 &canonical_preimage(&env),
             )
             .expect("sign");
@@ -557,10 +556,10 @@ async fn test_onboard_human_returns_jwt_identity_and_wallet() {
     shutdown(tx, handle).await;
 }
 
-/// A passkey is enrolled only together with the ML-DSA-65 key of the
-/// hardware that holds it, proved by its leg over the same challenge.
+/// An account key is enrolled only as the pair of an ML-DSA-65 key and an
+/// SLH-DSA key, each proved by its signature over the same challenge.
 #[tokio::test]
-async fn test_passkey_enrolment_without_its_ml_dsa_key_is_refused() {
+async fn test_account_key_enrolment_without_its_slh_dsa_key_is_refused() {
     let (base_url, tx, handle, _tmp, node) = setup_test_server().await;
     let client = reqwest::Client::new();
     let holder = PasskeyHolder::generate();
@@ -571,40 +570,33 @@ async fn test_passkey_enrolment_without_its_ml_dsa_key_is_refused() {
             rpc_call(
                 &client,
                 &base_url,
-                rpc_request("tenzro_enrollPasskey", params),
+                rpc_request("tenzro_enrollAccountKey", params),
             )
             .await
         }
     };
 
-    // No ML-DSA-65 key at all.
+    // No SLH-DSA key at all.
     let authorization =
         holder.authorize(&challenge(&client, &base_url, holder.challenge_params()).await);
     let mut params = holder.enroll_params(authorization);
     params
         .as_object_mut()
         .expect("params object")
-        .remove("ml_dsa_public_key_hex");
+        .remove("slh_dsa_public_key_hex");
     let resp = enrol(params).await;
     assert_eq!(
         resp["error"]["code"], -32602,
-        "enrolled without ML-DSA-65: {resp}"
-    );
-    assert!(
-        resp["error"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("ml_dsa_public_key_hex is required"),
-        "{resp}"
+        "enrolled without SLH-DSA: {resp}"
     );
 
-    // The key, but no ML-DSA-65 leg over the challenge.
+    // The keys, but no SLH-DSA signature over the challenge.
     let mut authorization =
         holder.authorize(&challenge(&client, &base_url, holder.challenge_params()).await);
-    authorization
+    authorization["signature"]
         .as_object_mut()
-        .expect("authorization object")
-        .remove("ml_dsa_signature_hex");
+        .expect("signature object")
+        .remove("slh_dsa");
     let resp = enrol(holder.enroll_params(authorization)).await;
     assert_eq!(
         resp["error"]["code"], -32001,
@@ -614,24 +606,23 @@ async fn test_passkey_enrolment_without_its_ml_dsa_key_is_refused() {
         resp["error"]["message"]
             .as_str()
             .unwrap_or("")
-            .contains("ML-DSA-65"),
+            .contains("SLH-DSA"),
         "{resp}"
     );
 
-    // Someone else's ML-DSA-65 key: the leg does not verify against it.
+    // Someone else's SLH-DSA key: the signature does not verify against it.
     let other = PasskeyHolder::generate();
     let authorization =
         holder.authorize(&challenge(&client, &base_url, holder.challenge_params()).await);
     let mut params = holder.enroll_params(authorization);
-    params["ml_dsa_public_key_hex"] = json!(other.ml_dsa_public_key_hex());
+    params["slh_dsa_public_key_hex"] = json!(other.slh_dsa_public_key_hex());
     let resp = enrol(params).await;
     assert_eq!(
         resp["error"]["code"], -32001,
         "enrolled a key it does not hold: {resp}"
     );
 
-    // Both legs enrol, and the identity records the ML-DSA-65 key that
-    // passkey sign-in checks.
+    // Both keys enrol, and the identity records both.
     let authorization =
         holder.authorize(&challenge(&client, &base_url, holder.challenge_params()).await);
     let resp = enrol(holder.enroll_params(authorization)).await;
@@ -643,10 +634,8 @@ async fn test_passkey_enrolment_without_its_ml_dsa_key_is_refused() {
         .expect("identity registry")
         .resolve(did)
         .expect("identity");
-    assert_eq!(
-        hex::encode(&identity.pq_verifying_key),
-        holder.ml_dsa_public_key_hex()
-    );
+    assert_eq!(identity.ml_dsa_key, holder.ml_dsa_key());
+    assert_eq!(identity.slh_dsa_key, holder.slh_dsa_key());
     shutdown(tx, handle).await;
 }
 
@@ -741,7 +730,7 @@ async fn test_onboard_human_proof_by_a_different_key_is_refused() {
         resp["error"]["message"]
             .as_str()
             .unwrap_or("")
-            .contains("did not verify against the passkey being enrolled"),
+            .contains("did not verify against the keys being enrolled"),
         "{resp}"
     );
 
@@ -1675,10 +1664,10 @@ async fn token_exchange_needs_a_proof_from_the_parent_key() {
 /// A signed ContractDeploy transaction for a funded account.
 fn signed_deploy(
     node: &TenzroNode,
-    signer: &tenzro_crypto::composite::testing::TestHybridSigner,
+    signer: &tenzro_crypto::account_signature::testing::TestAccountSigner,
     code: Vec<u8>,
 ) -> Value {
-    use tenzro_crypto::composite::{HybridSigner as _, SignatureContext};
+    use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
     use tenzro_types::primitives::{Address, ChainId, Nonce};
     use tenzro_types::transaction::{Transaction, TransactionType};
     use tenzro_vm::traits::VmState as _;
@@ -1712,7 +1701,7 @@ fn signed_deploy(
         "timestamp": tx.timestamp.0,
         "valid_until": tx.valid_until.0,
         "tx_type": serde_json::to_value(&tx.tx_type).expect("tx_type"),
-        "public_key": hex::encode(&signer.public_key().p256),
+        "public_key": hex::encode(&signer.public_key().ml_dsa),
         "signature": signature,
     })
 }
@@ -1723,12 +1712,11 @@ fn signed_deploy(
 /// nothing.
 #[tokio::test]
 async fn deploy_contract_admits_a_signed_transaction_and_executes_nothing() {
-    use tenzro_crypto::composite::{HybridSigner as _, SignatureContext};
+    use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
     use tenzro_vm::traits::VmState as _;
     let (base_url, tx, handle, _tmp, node) = setup_test_server().await;
     let client = reqwest::Client::new();
     let signer = hybrid_account::fresh_signer();
-    hybrid_account::enroll(&node, &signer);
     let params = signed_deploy(&node, &signer, vec![0x60, 0x00]);
     let from = signer.address();
     let balance_before = {
@@ -1747,7 +1735,7 @@ async fn deploy_contract_admits_a_signed_transaction_and_executes_nothing() {
                 "vm_type": "evm",
                 "bytecode": "0x6000",
                 "deployer": deployer,
-                "public_key": hex::encode(&signer.public_key().p256),
+                "public_key": hex::encode(&signer.public_key().ml_dsa),
                 "signature": signer
                     .sign(SignatureContext::AccountOwner, message.as_bytes())
                     .expect("sign"),
@@ -1797,7 +1785,7 @@ async fn deploy_contract_admits_a_signed_transaction_and_executes_nothing() {
 /// DID its device key derives.
 #[tokio::test]
 async fn an_autonomous_agent_is_not_bonded_by_someone_elses_balance() {
-    use tenzro_crypto::composite::HybridSigner as _;
+    use tenzro_crypto::account_signature::AccountSigner as _;
     use tenzro_vm::traits::VmState as _;
     let (base_url, tx, handle, _tmp, node) = setup_test_server().await;
     let client = reqwest::Client::new();
@@ -1808,14 +1796,14 @@ async fn an_autonomous_agent_is_not_bonded_by_someone_elses_balance() {
         state.set_balance(&rich, 5_000_000_000_000_000_000);
         state.commit().expect("commit funded balance");
     }
-    let device = tenzro_crypto::testing::TestHybridSigner::p256_only(0x71);
+    let device = tenzro_crypto::testing::TestAccountSigner::new(0x71);
     let resp = rpc_call(
         &client,
         &base_url,
         rpc_request(
             "tenzro_onboardAutonomousAgent",
             json!({
-                "device_public_key": hex::encode(&device.public_key().p256),
+                "device_public_key": hex::encode(&device.public_key().ml_dsa),
                 "machine_id": "autonomous-test-machine",
                 "bond_funding_address": format!("0x{}", hex::encode(rich)),
             }),
@@ -1835,7 +1823,7 @@ async fn an_autonomous_agent_is_not_bonded_by_someone_elses_balance() {
 /// by any key but the passkey (a key the partner holds) is refused.
 #[tokio::test]
 async fn a_partner_run_onboarding_cannot_sign_for_or_move_the_users_funds() {
-    use tenzro_crypto::composite::{HybridSigner as _, SignatureContext};
+    use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
     use tenzro_types::primitives::{Address, ChainId, Nonce};
     use tenzro_types::transaction::{Transaction, TransactionType};
     let (base_url, tx, handle, _tmp, _node) = setup_test_server().await;
@@ -1857,13 +1845,13 @@ async fn a_partner_run_onboarding_cannot_sign_for_or_move_the_users_funds() {
 
     // The wallet is the account the person's passkey names, so only the
     // passkey signs for it.
-    let own = tenzro_crypto::composite::account_address(&person.public_xy());
+    let own = tenzro_crypto::account_signature::account_address(&person.ml_dsa_key());
     let wallet = result["wallet"]["address"]
         .as_str()
         .expect("a wallet address");
     let wallet_bytes = hex::decode(wallet.trim_start_matches("0x")).expect("hex");
     assert!(
-        tenzro_crypto::controls_account(&person.public_xy(), &wallet_bytes),
+        tenzro_crypto::controls_account(&person.ml_dsa_key(), &wallet_bytes),
         "the wallet {wallet} is not the passkey's own account {own:?}"
     );
 
@@ -1884,7 +1872,7 @@ async fn a_partner_run_onboarding_cannot_sign_for_or_move_the_users_funds() {
     }
 
     // A key the partner holds cannot move the person's funds.
-    let partner = tenzro_crypto::testing::TestHybridSigner::random();
+    let partner = tenzro_crypto::testing::TestAccountSigner::random();
     let from = Address::from_bytes(&wallet_bytes).expect("an account address");
     let to = Address::new([0x5a; 32]);
     let transfer = Transaction::new(
@@ -1914,7 +1902,7 @@ async fn a_partner_run_onboarding_cannot_sign_for_or_move_the_users_funds() {
                 "timestamp": transfer.timestamp.0,
                 "valid_until": transfer.valid_until.0,
                 "tx_type": serde_json::to_value(&transfer.tx_type).expect("tx_type"),
-                "public_key": hex::encode(&partner.public_key().p256),
+                "public_key": hex::encode(&partner.public_key().ml_dsa),
                 "signature": signature,
             }),
         ),

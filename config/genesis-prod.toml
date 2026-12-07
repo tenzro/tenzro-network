@@ -614,7 +614,7 @@ bridge_outflow = [
 # The finality program (RISC Zero image id) whose wrapped proofs the chain
 # accepts: the guest as RISC Zero's guest-builder container builds it, which the
 # prover embeds; `tenzro-finality-prover image-id` prints the same id anywhere.
-finality_program = "b55ad0d5b678ab4fda264abd31db0ccc779af98e367eede3feb18ceb6c2eae9d"
+finality_program = "dcf2a7c17cea8b4ecabc0424d6ced829b8c3b3070843bd78f4a6d58e3e6aaee4"
 
 # Bridge routes the network starts with. Chain selectors are written as
 # strings, since TOML integers stop at 2^63 - 1. Every route below is a

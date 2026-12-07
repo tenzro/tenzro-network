@@ -196,7 +196,7 @@ the payer is the account (CAIP-10) and the asset the grant's (CAIP-19).
 
 | Chain | How the account pays |
 |---|---|
-| EVM | `pay(to, amount, payee, request, quote, usd_e6)` on the account itself, run by `act`; `approveHash` makes a hash its ERC-1271 signature for an EIP-3009 transfer, counted against the grant when approved and valid only under that grant; `openChannel` reserves a deposit that `claimChannel` pays on a serving node's P-256 voucher (`channel_voucher_digest`) and `closeChannel` releases after expiry |
+| EVM | `pay(to, amount, payee, request, quote, usd_e6)` on the account itself, run by `act`; `approveHash` makes a hash its ERC-1271 signature for an EIP-3009 transfer, counted against the grant when approved and valid only under that grant; `openChannel` reserves a deposit that `claimChannel` pays on a serving node's P-256 voucher (the format the chain verifies) (`channel_voucher_digest`) and `closeChannel` releases after expiry |
 | Solana | a system or token transfer whose action data is the pay data |
 | Sui, Aptos, CosmWasm | an action with selector `pay` whose data is the pay data |
 | Stellar | the account's own `pay` function, authorized by the account's custom auth as one action |
@@ -209,7 +209,7 @@ holds no funds and no keys.
 
 | Scheme | Network | Settles by |
 |---|---|---|
-| `tenzro-hybrid`, `upto` | `tenzro:<chain id>` | a `PayerSettle` the payer signed |
+| `tenzro-mldsa65`, `upto` | `tenzro:<chain id>` | a `PayerSettle` the payer signed |
 | `batch-settlement` | `tenzro:<chain id>` | a cumulative voucher on an escrow, checked against chain state (an agent's against the node its Terms assign); the payee claims later |
 | `dvp` | `tenzro:<chain id>` | escrows locked by the hash of a sealed delivery's key; the seller is paid when it reveals the key |
 | `proven` | `tenzro:<chain id>` and each agent account chain with a report route | a delegated agent's payment record paying the payee at least the price in the required asset: on `tenzro:<chain id>` the `native` record its `tenzro_agentAct` `pay` wrote from its wallet within its Terms, on another chain the `proven` record of its account's payment; the payload names the record (`pay_ref`), one record buys one requirement and the receipt's transaction is `pay:<pay_ref>` |
@@ -245,7 +245,7 @@ cumulative voucher (`tenzro_agentVoucher`), so any number of requests over
 one channel leave one voucher for the payee to claim. On another chain the
 agent's account channel is paid the same way with
 `tenzro_signRemoteChannelVoucher` (CLI `tenzro payment remote-voucher`, MCP
-`sign_remote_channel_voucher`). A channel contract on a chain that verifies only classical signatures can take hash-based vouchers instead: when the channel opens it commits to the Merkle root of one-time WOTS+ keys (SHA-256, Winternitz 16) the serving node derives from its hardware root under a label naming the agent, the machine, the chain and the channel, and each voucher spends one key. Verifying one costs about 600 SHA-256 evaluations and no elliptic-curve arithmetic, so it holds when ECDSA is broken and stays cheap in a contract. The node stores only how many keys of each channel it spent, written and flushed before the signature leaves it, so a crash costs a key rather than reusing one. Contracts without hash-based vouchers keep taking the P-256 voucher. The shared vector
+`sign_remote_channel_voucher`). A channel contract on a chain that verifies only classical signatures can take hash-based vouchers instead: when the channel opens it commits to the Merkle root of one-time WOTS+ keys (SHA-256, Winternitz 16) the serving node derives from its hardware root under a label naming the agent, the machine, the chain and the channel, and each voucher spends one key. Verifying one costs about 600 SHA-256 evaluations and no elliptic-curve arithmetic, so it holds when ECDSA is broken and stays cheap in a contract. The node stores only how many keys of each channel it spent, written and flushed before the signature leaves it, so a crash costs a key rather than reusing one. Contracts without hash-based vouchers take the P-256 voucher, an external-format adapter. The shared vector
 `sdk/fixtures/payments/x402_agent_voucher.json` pins the wire both SDKs write
 and the node decodes.
 
@@ -265,7 +265,7 @@ A node's HTTP payment gate also checks the trusted agent signatures a card
 network's agent program has agents send (RFC 9421, `tag` `agent-browser-auth`
 or `agent-payer-auth`, covering `@authority` and `@path`, a single-use nonce,
 at most eight minutes between `created` and `expires`), against the key sets
-its operator lists in `payments.trusted_agent_keys` (Ed25519 JWKs). A request
+its operator lists in `payments.trusted_agent_keys` (Ed25519 JWKs, the key format of RFC 9421 HTTP message signatures). A request
 carrying one is served only when it verifies, and the verified agent is a
 signal to the handlers behind the gate; it pays like any caller.
 

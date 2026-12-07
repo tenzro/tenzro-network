@@ -46,7 +46,7 @@ export class MachineAccessClient {
 
   /**
    * Issue the custody challenge for `change`. Returns `challenge_id`,
-   * `webauthn_challenge` (what the owner's passkey signs) and the owner's
+   * `webauthn_challenge` (what the owner's account key signs) and the owner's
    * `account_address`.
    * Terms the node would refuse are refused here, before anyone signs them.
    */

@@ -1,4 +1,5 @@
-"""The hardware signer: no hardware, no key; a device key signs composites and DPoP proofs."""
+"""The hardware signer: no hardware, no key; the ML-DSA-65 account key signs as authority, and the
+P-256 device key only attests and signs for external protocols (DPoP)."""
 
 import base64
 import hashlib
@@ -8,11 +9,27 @@ import sys
 import pytest
 
 from tenzro.signer import DeviceKeySigner, HardwareDpopProver, NoHardwareSigner, jwk_thumbprint, open_hardware_signer
-from tenzro.wallet import HybridSigner
+from tenzro.wallet import SIGNATURE_PREFIX, AccountSigner, message_representative
+
+
+class FakeAccountKey:
+    """Stands in for the native binding's AccountKey: a fixed ML-DSA-65 key and signature."""
+
+    backend = "tpm"
+
+    def __init__(self):
+        self.signed = []
+
+    def public_key(self):
+        return bytes([5]) * 1952
+
+    def sign(self, representative):
+        self.signed.append(representative)
+        return bytes([6]) * 3309
 
 
 class FakeDeviceKey:
-    """Stands in for the native binding's DeviceKey: fixed public key, fixed signature."""
+    """Stands in for the native binding's DeviceKey: fixed P-256 public key, fixed signature."""
 
     backend = "tpm"
     label = "test"
@@ -43,22 +60,33 @@ def test_without_hardware_there_is_no_key(monkeypatch):
         open_hardware_signer("")
 
 
-def test_a_device_key_signs_the_p256_leg_over_sha256_of_m_prime():
+def test_the_account_key_signs_the_message_representative_with_ml_dsa_only():
+    account = FakeAccountKey()
+    signer = DeviceKeySigner(account, FakeDeviceKey())
+    assert isinstance(signer, AccountSigner)
+    assert signer.ml_dsa_public_key() == bytes([5]) * 1952
+    assert signer.slh_dsa_public_key() is None
+    m_prime = message_representative(b"tenzro/tx", b"msg")
+    legs = signer.sign(m_prime)
+    assert legs.ml_dsa == bytes([6]) * 3309 and legs.slh_dsa is None
+    assert account.signed == [m_prime]
+
+
+def test_the_device_key_attests_and_signs_only_for_external_protocols():
     key = FakeDeviceKey()
-    signer = DeviceKeySigner(key)
-    assert isinstance(signer, HybridSigner)
-    assert signer.p256_public_key() == bytes([1]) * 32 + bytes([2]) * 32
-    classical, pq = signer.sign_composite(b"m-prime")
-    assert classical == bytes([9]) * 64 and pq is None
-    assert key.digests == [hashlib.sha256(b"m-prime").digest()]
+    signer = DeviceKeySigner(FakeAccountKey(), key)
     assert signer.attest().evidence == b"evidence"
-    with pytest.raises(ValueError):
-        signer.sign_digest(b"short")
+    assert signer.external_public_key() == bytes([1]) * 32 + bytes([2]) * 32
+    assert signer.sign_external(b"http message") == bytes([9]) * 64
+    assert key.digests == [hashlib.sha256(b"http message").digest()]
+    with pytest.raises(ValueError, match="ML-DSA-65"):
+        signer.sign_external(SIGNATURE_PREFIX + b"anything")
+    assert key.digests == [hashlib.sha256(b"http message").digest()]
 
 
-def test_a_dpop_proof_is_es256_over_the_hardware_key_and_bound_to_the_token():
+def test_a_dpop_proof_is_es256_over_the_hardware_device_key_and_bound_to_the_token():
     key = FakeDeviceKey()
-    prover = HardwareDpopProver(DeviceKeySigner(key))
+    prover = HardwareDpopProver(DeviceKeySigner(FakeAccountKey(), key))
     proof = prover.proof("POST", "https://node.example", "token")
     header, payload, sig = proof.split(".")
     h = json.loads(_b64(header))

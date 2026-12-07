@@ -19,7 +19,8 @@ use std::collections::BTreeMap;
 
 use tenzro_types::tee::{AttestationReport, Measurement, TeeVendor};
 
-use super::{VerifiedAttestation, VerifyPolicy, ct_eq, fail};
+use super::minimums::{self, Component, Platform};
+use super::{HardwareCustody, VerifiedAttestation, VerifyPolicy, ct_eq, fail};
 use crate::error::Result;
 
 /// Metadata key holding the quote's DCAP collateral (JSON).
@@ -40,6 +41,15 @@ pub fn verify(report: &AttestationReport, policy: &VerifyPolicy) -> Result<Verif
     verify_quote(&report.attestation_data, &collateral, policy)
 }
 
+/// The `tcbEvaluationDataNumber` of Intel-signed TCB info: which TCB recovery
+/// the verdict on the platform includes.
+fn tcb_evaluation_data_number(tcb_info: &str) -> Option<u32> {
+    serde_json::from_str::<serde_json::Value>(tcb_info)
+        .ok()
+        .and_then(|v| v.get("tcbEvaluationDataNumber")?.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+}
+
 /// Verify a raw TDX quote against its collateral.
 pub fn verify_quote(
     quote: &[u8],
@@ -58,6 +68,16 @@ pub fn verify_quote(
         .report
         .as_td10()
         .ok_or_else(|| fail("quote is not a TDX quote"))?;
+    // `dcap-qvl` has refused a debug TD already; this states the rule here.
+    minimums::require_debug_disabled("Intel TDX", td.td_attributes[0] & 1 != 0)?;
+    // An out-of-date platform is UpToDate under TCB info from before the
+    // recovery that dated it, so the info itself must be recent enough.
+    let evaluation = tcb_evaluation_data_number(&collateral.tcb_info);
+    let reported: Vec<_> = evaluation
+        .map(|n| (Component::TcbEvaluationDataNumber, n))
+        .into_iter()
+        .collect();
+    minimums::require_level(policy.minimums, Platform::IntelTdx, &reported)?;
     if !ct_eq(&td.report_data, &policy.expected_user_data) {
         return Err(fail("TDX report data does not answer this challenge"));
     }
@@ -84,12 +104,19 @@ pub fn verify_quote(
     let mut details = BTreeMap::new();
     details.insert("advisory_ids".into(), verified.advisory_ids.join(","));
     details.insert("mr_seam".into(), hex::encode(td.mr_seam));
+    if let Some(n) = evaluation {
+        details.insert("tcb_evaluation_data_number".into(), n.to_string());
+    }
+    // A quote does not say whose machine it is.
+    let custody = HardwareCustody::OperatorOwned;
+    details.insert("hardware_custody".into(), custody.as_str().into());
     Ok(VerifiedAttestation {
         vendor: TeeVendor::IntelTdx,
         measurement: td.mr_td.to_vec(),
         user_data: td.report_data.to_vec(),
         tcb_status: verified.status,
         platform_id: verified.ppid,
+        custody,
         measurements,
         details,
     })
@@ -127,7 +154,52 @@ mod tests {
             expected_user_data: user_data,
             max_age_secs: 600,
             nvidia_jwks: None,
+            minimums: minimums::NOT_IN_FORCE,
         }
+    }
+
+    /// The recorded collateral is TCB evaluation data number 17.
+    static AT_17: [minimums::PlatformMinimum; 1] = [tdx_at(&[level(17)])];
+    static AT_18: [minimums::PlatformMinimum; 1] = [tdx_at(&[level(18)])];
+
+    const fn level(number: u32) -> minimums::Level {
+        minimums::Level {
+            component: Component::TcbEvaluationDataNumber,
+            at_least: Some(number),
+            source: "test, 2025",
+        }
+    }
+
+    const fn tdx_at(levels: &'static [minimums::Level]) -> minimums::PlatformMinimum {
+        minimums::PlatformMinimum {
+            platform: Platform::IntelTdx,
+            name: "Intel TDX",
+            levels,
+        }
+    }
+
+    #[test]
+    fn collateral_at_the_minimum_evaluation_number_is_accepted_and_older_is_refused() {
+        let mut p = policy(report_data());
+        p.minimums = &AT_17;
+        let v = verify_quote(QUOTE, &collateral(), &p).unwrap();
+        assert_eq!(v.details["tcb_evaluation_data_number"], "17");
+        assert_eq!(v.custody, HardwareCustody::OperatorOwned);
+
+        p.minimums = &AT_18;
+        let e = verify_quote(QUOTE, &collateral(), &p)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("Intel TDX"), "{e}");
+        assert!(
+            e.contains("reported TCB evaluation data number level 17 (0x11)"),
+            "{e}"
+        );
+        assert!(e.contains("required minimum 18 (0x12)"), "{e}");
+
+        // The table in force asks for a recovery this 2025 collateral predates.
+        p.minimums = minimums::MINIMUMS;
+        assert!(verify_quote(QUOTE, &collateral(), &p).is_err());
     }
 
     #[test]

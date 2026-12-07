@@ -1,6 +1,6 @@
 [package]
 name = "tenzro-device-key-node"
-version = "0.2.2"
+version = "0.2.3"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -26,6 +26,8 @@ napi-derive = { version = "2", optional = true }
 
 [dev-dependencies]
 p256 = { workspace = true }
+tenzro-crypto = { workspace = true }
+tenzro-types = { workspace = true }
 
 [build-dependencies]
 napi-build = "2"

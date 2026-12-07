@@ -49,14 +49,14 @@ from .signer import (
 from .typed_tx import TX_KINDS, TypedTransaction, TypedTxClient, tx_type
 from .wallet import (
     TRANSACTION_SIGNATURE_CONTEXT,
-    HybridSigner,
-    WebAuthnAssertion,
+    AccountSignatureLegs,
+    AccountSigner,
     account_address,
-    composite_message_representative,
-    composite_signature_json,
+    account_signature_json,
+    message_representative,
 )
 
-__version__ = "0.2.2"
+__version__ = "0.2.4"
 
 __all__ = [
     "DID_ENVELOPE_CONTEXT",
@@ -70,12 +70,13 @@ __all__ = [
     "TRANSACTION_SIGNATURE_CONTEXT",
     "TX_KINDS",
     "AccessCredential",
+    "AccountSignatureLegs",
+    "AccountSigner",
     "ApiError",
     "AsyncRpcClient",
     "CheckedEndpoint",
     "DeviceKeySigner",
     "HardwareDpopProver",
-    "HybridSigner",
     "NETWORK_CHAIN_ID",
     "NETWORK_SEEDS",
     "PREVIEW_NETWORK",
@@ -88,10 +89,9 @@ __all__ = [
     "SseEvent",
     "TypedTransaction",
     "TypedTxClient",
-    "WebAuthnAssertion",
     "account_address",
-    "composite_message_representative",
-    "composite_signature_json",
+    "message_representative",
+    "account_signature_json",
     "discover_endpoints",
     "governance_ballot_digest",
     "machine_root_ballot",

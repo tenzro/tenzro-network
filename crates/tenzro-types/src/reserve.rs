@@ -56,7 +56,7 @@ pub struct ReserveAttestation {
     /// attestor's TPM, Secure Enclave or passkey and, once the attestor has
     /// one enrolled, the hardware ML-DSA-65 leg.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signature: Option<crate::account_signature::CompositeSignature>,
+    pub signature: Option<crate::account_signature::AccountSignature>,
 }
 
 impl ReserveAttestation {

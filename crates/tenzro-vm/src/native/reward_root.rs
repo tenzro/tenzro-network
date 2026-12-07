@@ -42,7 +42,7 @@ pub fn may_earn(
         return Err(format!("{root} is not registered"));
     }
     match RootKind::of(&root) {
-        Some(RootKind::Passkey) => Ok(()),
+        Some(RootKind::Human) => Ok(()),
         Some(RootKind::Machine) => super::funding::machine_endorsed(state, &root, now_ms)
             .map_err(|e| format!("{root} has no manufacturer-endorsed TPM: {e}")),
         None => Err(format!("{root} is neither a human nor a machine root")),

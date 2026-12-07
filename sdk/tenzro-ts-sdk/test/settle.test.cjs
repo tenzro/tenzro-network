@@ -34,16 +34,12 @@ test("facilitator and relayer lines are held to an agent's Terms as the chain ho
   sdk.checkIntermediaryShare(rule([{ role: "referrer", recipient: addr("4"), basis: { bps: 3000 } }]), 10_000n, 0);
 });
 
-test("a passkey assertion is the WebAuthn form of the P-256 leg", async () => {
-  const sig = sdk.compositeSignatureJson(
-    { authenticatorData: new Uint8Array([1, 2]), clientDataJson: new Uint8Array([3]), signature: new Uint8Array([4, 5]) },
-    null,
-  );
-  assert.deepEqual(sig, { classical: { form: "web_authn", authenticator_data: "0102", client_data_json: "03", signature: "0405" } });
-  assert.deepEqual(sdk.compositeSignatureJson(new Uint8Array([9]), new Uint8Array([7])), {
-    classical: { form: "raw", signature: "09" },
-    pq: "07",
-  });
-  // base64url(SHA-256("abc")), unpadded.
-  assert.equal(await sdk.webauthnChallengeOf(new TextEncoder().encode("abc")), "ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0");
+test("an account signature is the ML-DSA-65 signature and, when present, the SLH-DSA leg", () => {
+  const ml = new Uint8Array(3309).fill(9);
+  const slh = new Uint8Array(16224).fill(7);
+  assert.deepEqual(sdk.accountSignatureJson({ mlDsa: ml }), { ml_dsa: "09".repeat(3309) });
+  assert.deepEqual(sdk.accountSignatureJson({ mlDsa: ml, slhDsa: slh }), { ml_dsa: "09".repeat(3309), slh_dsa: "07".repeat(16224) });
+  // A signature of any other length is not an account signature.
+  assert.throws(() => sdk.accountSignatureJson({ mlDsa: new Uint8Array(64) }), /3309/);
+  assert.throws(() => sdk.accountSignatureJson({ mlDsa: ml, slhDsa: new Uint8Array(8) }), /16224/);
 });

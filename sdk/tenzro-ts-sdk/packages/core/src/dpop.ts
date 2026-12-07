@@ -1,7 +1,8 @@
 /**
  * DPoP proofs (RFC 9449) minted with the hardware P-256 key: ES256 over the
  * proof's signing input, the key's JWK in the header, `ath` binding the
- * access token. The node's verifier checks the thumbprint against the token's
+ * access token. RFC 9449 fixes ES256, so this is an external protocol format
+ * made with the device's external key; it is never Tenzro account authority. The node's verifier checks the thumbprint against the token's
  * `cnf.jkt`, the signature, `htm`/`htu`, `iat` within its window and `jti`
  * against replays.
  */
@@ -22,7 +23,7 @@ export class HardwareDpopProver implements DpopProver {
   private readonly jwk: { kty: "EC"; crv: "P-256"; x: string; y: string };
 
   constructor(private readonly signer: HardwareKeySigner) {
-    this.jwk = signer.publicKeyJwk();
+    this.jwk = signer.externalPublicKeyJwk();
   }
 
   async jkt(): Promise<string> {
@@ -39,8 +40,7 @@ export class HardwareDpopProver implements DpopProver {
       ath: b64url(createHash("sha256").update(accessToken).digest()),
     };
     const input = `${b64url(Buffer.from(JSON.stringify(header)))}.${b64url(Buffer.from(JSON.stringify(payload)))}`;
-    const digest = new Uint8Array(createHash("sha256").update(input).digest());
-    const signature = await this.signer.sign(digest);
-    return `${input}.${b64url(signature.bytes)}`;
+    const signature = await this.signer.signExternal(new TextEncoder().encode(input));
+    return `${input}.${b64url(signature)}`;
   }
 }

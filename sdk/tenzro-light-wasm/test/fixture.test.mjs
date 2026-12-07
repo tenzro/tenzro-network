@@ -28,7 +28,7 @@ test("syncs and proves an identity's keys", async () => {
   assert.equal(Buffer.from(cp.state_root).toString("hex"), expect.checkpoint.state_root);
 
   const id = JSON.parse(await lc.resolve_identity(expect.identity.did, ...clock));
-  for (const k of ["controller_key", "ml_dsa_key", "key_digest", "revoked", "key_type", "identity_type"]) {
+  for (const k of ["controller_key", "slh_dsa_key", "key_digest", "revoked", "key_type", "identity_type"]) {
     assert.equal(id[k], expect.identity[k], k);
   }
   assert.equal(await lc.resolve_identity(expect.absent_did, ...clock), null);
@@ -44,7 +44,6 @@ test("proves an identity's key history", async () => {
   assert.equal(h.head.head, want.head);
   const key = h.epochs.at(-1);
   assert.equal(key.version, want.version);
-  assert.equal(key.ed25519, want.ed25519);
   assert.equal(key.effective_from_ms, want.effective_from_ms);
 });
 

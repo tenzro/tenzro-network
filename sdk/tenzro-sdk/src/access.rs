@@ -1,8 +1,8 @@
 //! Node access: sign in for a DPoP-bound access token, and administer who
 //! may use a node.
 //!
-//! A caller proves who it is once, with a passkey or a hardware key, and
-//! receives a short-lived ES256 access token bound to its DPoP key. Every
+//! A caller proves who it is once, with its account key (unlocked by a
+//! passkey on the person's device) or a hardware key, and receives a short-lived ES256 access token bound to its DPoP key. Every
 //! later request carries the token and a fresh DPoP proof; the node
 //! re-evaluates its access policy for the token's DID on each one.
 //!
@@ -46,7 +46,7 @@ impl std::fmt::Debug for AccessCredential {
 pub struct AccessChallenge {
     /// Answer with this id.
     pub challenge_id: String,
-    /// The challenge a passkey signs (`webauthn.get`), base64url.
+    /// The challenge an account key signs, base64url.
     pub challenge: String,
     /// The message a hardware key signs, hex.
     pub device_message: String,
@@ -58,24 +58,28 @@ pub struct AccessChallenge {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SignInProof {
-    /// A passkey assertion over `challenge`, fields base64url.
-    Passkey {
-        /// The smart account the passkey is enrolled on, hex.
-        account_address: String,
-        /// The credential id.
+    /// The ML-DSA-65 signature of an account key the account's keystore
+    /// links, made on the person's device by the key their passkey unlocks.
+    /// It opens a session on the node and authorizes nothing on chain.
+    AccountKey {
+        /// The smart account the key is linked on, hex; the node finds it
+        /// from the credential when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_address: Option<String>,
+        /// The credential id naming which linked key signed, base64url.
         credential_id: String,
-        /// Authenticator data.
-        authenticator_data: String,
-        /// Client data JSON.
-        client_data_json: String,
-        /// The assertion signature.
-        signature: String,
+        /// The ML-DSA-65 signature over `challenge` under the account-owner
+        /// context, hex.
+        ml_dsa_signature: String,
     },
-    /// A hardware-key signature over `device_message`, fields hex.
+    /// A hardware-key signature over `device_message`, fields hex: a login
+    /// factor in the format the device key has (ECDSA P-256 `r || s` over
+    /// SHA-256 of the message, or Ed25519 over the message), never account
+    /// authority.
     Device {
         /// The key the DID derives from, or one registered on it.
         public_key: String,
-        /// ECDSA P-256 `r || s` over SHA-256 of the message, or Ed25519 over the message.
+        /// The signature over `device_message`.
         signature: String,
     },
 }

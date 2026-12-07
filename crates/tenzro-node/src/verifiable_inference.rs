@@ -303,7 +303,7 @@ pub(crate) fn check_answer(
     level: VerificationLevel,
     model_id: &str,
     nonce: &str,
-    pinned_key: Option<&tenzro_crypto::composite::CompositePublicKey>,
+    pinned_key: Option<&tenzro_crypto::account_signature::AccountPublicKey>,
     receipt: Option<&Value>,
     received_output_hash: &str,
 ) -> Result<(), String> {
@@ -405,6 +405,7 @@ pub(crate) fn handle_verify_receipt(
                     "vendor": v.vendor.as_str(),
                     "measurement": hex::encode(&v.measurement),
                     "tcb_status": v.tcb_status,
+                    "hardware_custody": v.custody.as_str(),
                 }),
                 Err(e) => return Ok(json!({ "valid": false, "error": e.to_string() })),
             }

@@ -737,11 +737,7 @@ mod tests {
                 authorization: PaymentAuthorization {
                     resellers: Vec::new(),
                     public_key: Vec::new(),
-                    signature: tenzro_types::account_signature::CompositeSignature::classical(
-                        tenzro_types::account_signature::ClassicalProof::Raw {
-                            signature: Vec::new(),
-                        },
-                    ),
+                    signature: tenzro_crypto::account_signature::AccountSignature::new(Vec::new()),
                     max_amount: leg.cost_wei,
                     asset: "TNZO".to_string(),
                     binding: leg.binding().unwrap(),

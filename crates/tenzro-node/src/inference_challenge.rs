@@ -144,7 +144,7 @@ pub fn supplied_commitment(
     hash_hex: &str,
     commitment: InferenceCommitment,
     receipt: &crate::inference_receipt::InferenceReceipt,
-    registered: &tenzro_crypto::composite::CompositePublicKey,
+    registered: &tenzro_crypto::account_signature::AccountPublicKey,
 ) -> Result<StoredCommitment> {
     let refuse = |m: String| NodeError::InvalidState(m);
     let actual = commitment.hash_hex();
@@ -408,33 +408,31 @@ pub fn reveal_signing_bytes(challenge_id: &str, verdict: bool, salt: &[u8]) -> V
     buf
 }
 
-/// Checks a seat's vote signature: hex of the voter's 64-byte P-256 key
-/// `x || y` followed by its signature (64-byte `r || s` or DER) under the challenge-vote
-/// context. The key must be the one the voter's account address commits to.
+/// Checks a seat's vote signature: hex of the voter's 1952-byte ML-DSA-65
+/// key followed by its 3309-byte signature under the challenge-vote context. The key must be the one the voter's account address commits to.
 fn check_seat_signature(seat: &CommitteeSeat, message: &[u8], signature_hex: &str) -> Result<()> {
     let raw = hex::decode(signature_hex.trim_start_matches("0x"))
         .map_err(|_| NodeError::Other("signature is not hex".to_string()))?;
-    if !(128..=136).contains(&raw.len()) {
+    const KEY_LEN: usize = tenzro_crypto::pq::ML_DSA_65_VK_LEN;
+    if raw.len() != KEY_LEN + tenzro_crypto::pq::ML_DSA_65_SIG_LEN {
         return Err(NodeError::Other(
-            "a vote signature is the 64-byte P-256 key followed by its signature".to_string(),
+            "a vote signature is the ML-DSA-65 key followed by its signature".to_string(),
         ));
     }
-    let (key, sig) = raw.split_at(64);
+    let (key, sig) = raw.split_at(KEY_LEN);
     let voter = hex::decode(seat.voter.trim_start_matches("0x"))
         .map_err(|_| NodeError::Other(format!("seat {} has an unreadable address", seat.voter)))?;
-    if !tenzro_crypto::composite::controls_account(key, &voter) {
+    if !tenzro_crypto::account_signature::controls_account(key, &voter) {
         return Err(NodeError::Other(format!(
             "the signing key is not the key of {}",
             seat.voter
         )));
     }
-    tenzro_crypto::composite::verify_classical_component(
+    tenzro_crypto::account_signature::verify_ml_dsa_component(
         key,
-        tenzro_crypto::composite::SignatureContext::ChallengeVote,
+        tenzro_crypto::account_signature::SignatureContext::ChallengeVote,
         message,
-        &tenzro_crypto::composite::ClassicalProof::Raw {
-            signature: sig.to_vec(),
-        },
+        sig,
     )
     .map_err(|_| {
         NodeError::Other(format!(
@@ -1340,21 +1338,21 @@ mod tests {
 
     /// Three validators with equal stake and real keys.
     struct Validators {
-        signers: Vec<tenzro_crypto::testing::TestHybridSigner>,
+        signers: Vec<tenzro_crypto::testing::TestAccountSigner>,
         candidates: Vec<CommitteeCandidate>,
     }
 
     fn validators(n: usize) -> Validators {
-        use tenzro_crypto::composite::HybridSigner as _;
+        use tenzro_crypto::account_signature::AccountSigner as _;
         let signers: Vec<_> = (0..n)
-            .map(|i| tenzro_crypto::testing::TestHybridSigner::p256_only(i as u8 + 1))
+            .map(|i| tenzro_crypto::testing::TestAccountSigner::new(i as u8 + 1))
             .collect();
         let candidates = signers
             .iter()
             .map(|s| CommitteeCandidate {
                 voter: canonical_voter(&hex::encode(s.public_key().account_slot())),
                 stake: 100,
-                consensus_pubkey: s.public_key().p256.clone(),
+                consensus_pubkey: s.public_key().ml_dsa.clone(),
             })
             .collect();
         Validators {
@@ -1364,7 +1362,7 @@ mod tests {
     }
 
     impl Validators {
-        fn signer_for(&self, voter: &str) -> &tenzro_crypto::testing::TestHybridSigner {
+        fn signer_for(&self, voter: &str) -> &tenzro_crypto::testing::TestAccountSigner {
             let i = self
                 .candidates
                 .iter()
@@ -1374,19 +1372,15 @@ mod tests {
         }
 
         fn sign(&self, voter: &str, msg: &[u8]) -> String {
-            // A committee member signs the vote with the P-256 key its
+            // A committee member signs the vote with the ML-DSA-65 key its
             // account address commits to, under the challenge-vote context.
             let signer = self.signer_for(voter);
-            let tenzro_crypto::composite::ClassicalProof::Raw { signature } = signer
-                .sign_classical(
-                    tenzro_crypto::composite::SignatureContext::ChallengeVote,
-                    msg,
-                )
-            else {
-                unreachable!("the test signer signs raw")
-            };
-            use tenzro_crypto::composite::HybridSigner as _;
-            hex::encode([signer.public_key().p256.as_slice(), signature.as_slice()].concat())
+            let signature = signer.sign_ml_dsa(
+                tenzro_crypto::account_signature::SignatureContext::ChallengeVote,
+                msg,
+            );
+            use tenzro_crypto::account_signature::AccountSigner as _;
+            hex::encode([signer.public_key().ml_dsa.as_slice(), signature.as_slice()].concat())
         }
 
         fn commit(&self, m: &ChallengeManager, ch: &str, voter: &str, verdict: bool, salt: &[u8]) {
@@ -1469,7 +1463,7 @@ mod tests {
 
     fn provider_signer() -> tenzro_crypto::batch::ImmediateRecordSigner {
         tenzro_crypto::batch::ImmediateRecordSigner::new(Arc::new(
-            tenzro_crypto::composite::testing::TestHybridSigner::random(),
+            tenzro_crypto::account_signature::testing::TestAccountSigner::random(),
         ))
     }
 
@@ -1492,7 +1486,7 @@ mod tests {
         let c = sample_commitment();
         let hash = c.hash_hex();
         let refused = |receipt: &crate::inference_receipt::InferenceReceipt,
-                       key: &tenzro_crypto::composite::CompositePublicKey,
+                       key: &tenzro_crypto::account_signature::AccountPublicKey,
                        commitment: InferenceCommitment,
                        hash: &str| {
             supplied_commitment(hash, commitment, receipt, key).expect_err("refused")
@@ -1615,16 +1609,14 @@ mod tests {
         let h = compute_vote_commit(false, b"s", &ch.challenge_id, &seat);
         // The operator of the node holding the dispute has its own key, not
         // the seat's: a vote it signs for the seat does not verify.
-        let operator = tenzro_crypto::testing::TestHybridSigner::p256_only(200);
-        let tenzro_crypto::composite::ClassicalProof::Raw { signature } = operator.sign_classical(
-            tenzro_crypto::composite::SignatureContext::ChallengeVote,
+        let operator = tenzro_crypto::testing::TestAccountSigner::new(200);
+        let signature = operator.sign_ml_dsa(
+            tenzro_crypto::account_signature::SignatureContext::ChallengeVote,
             &commit_signing_bytes(&ch.challenge_id, &h),
-        ) else {
-            unreachable!("the test signer signs raw")
-        };
-        use tenzro_crypto::composite::HybridSigner as _;
+        );
+        use tenzro_crypto::account_signature::AccountSigner as _;
         let forged =
-            hex::encode([operator.public_key().p256.as_slice(), signature.as_slice()].concat());
+            hex::encode([operator.public_key().ml_dsa.as_slice(), signature.as_slice()].concat());
         assert!(
             m.commit_vote(&ch.challenge_id, &seat, &h, &forged, T0 + 1)
                 .is_err()

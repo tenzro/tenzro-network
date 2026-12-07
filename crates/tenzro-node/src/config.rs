@@ -40,9 +40,10 @@ pub(crate) mod u128_as_string {
 /// The exact genesis schema version this build accepts.
 ///
 /// Every validator entry of the current schema carries the validator's
-/// address, the two halves of its hardware composite consensus key
-/// (`ml_dsa_public_key`, `p256_public_key`), its node `endpoint`, and a
-/// `proof_of_possession` of the key over all of them. A genesis file whose
+/// address, its hardware-held consensus key (`ml_dsa_public_key`), its
+/// SLH-DSA-SHAKE-192s key (`slh_dsa_public_key`), its node key, and a
+/// `proof_of_possession` and an `slh_dsa_proof` of the two keys over all of
+/// them. A genesis file whose
 /// `version` is missing or not exactly this value is rejected at startup.
 pub use tenzro_types::constants::GENESIS_SCHEMA_VERSION;
 
@@ -538,11 +539,47 @@ pub const PUBLIC_NETWORK_CHAIN_ID: u64 = 13380;
 /// validator gossips, so compiling it in discloses nothing.
 const PUBLIC_NETWORK_GENESIS_TOML: &str = include_str!("../genesis/public-testnet.toml");
 
+/// The addresses of the `[[validators]]` entries in a genesis file that do not
+/// yet carry `slh_dsa_public_key`, the second signature leg every validator
+/// needs. A genesis with any of them is not ready to ship.
+pub fn validators_without_slh_dsa_key(genesis_toml: &str) -> Vec<String> {
+    let Ok(doc) = genesis_toml.parse::<toml::Table>() else {
+        return Vec::new();
+    };
+    doc.get("validators")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|v| {
+            v.get("slh_dsa_public_key")
+                .and_then(toml::Value::as_str)
+                .is_none_or(str::is_empty)
+        })
+        .map(|v| {
+            v.get("address")
+                .and_then(toml::Value::as_str)
+                .unwrap_or("<no address>")
+                .to_string()
+        })
+        .collect()
+}
+
 /// Parse the built-in public-network genesis. Fails loudly if the bundled
 /// file is malformed or its chain_id has drifted from
 /// [`PUBLIC_NETWORK_CHAIN_ID`] — a compiled-in genesis that disagrees with the
 /// constant would be a silent footgun.
 pub fn public_network_genesis() -> Result<GenesisConfig> {
+    let pending = validators_without_slh_dsa_key(PUBLIC_NETWORK_GENESIS_TOML);
+    if !pending.is_empty() {
+        return Err(NodeError::Config(format!(
+            "built-in public-network genesis is waiting for the SLH-DSA-SHAKE-192s public key \
+             of {} validator(s): {}. Run `tenzro-node validator-entry` on each validator host \
+             (it derives the key in that host's TPM) and replace its entry in \
+             genesis/public-testnet.toml",
+            pending.len(),
+            pending.join(", ")
+        )));
+    }
     let g: GenesisConfig = toml::from_str(PUBLIC_NETWORK_GENESIS_TOML).map_err(|e| {
         NodeError::Config(format!("built-in public-network genesis is malformed: {e}"))
     })?;
@@ -706,9 +743,8 @@ pub const DEV_NEEDS_HARDWARE: &str = "a developer chain keeps its keys in this m
 
 /// A genesis validator
 ///
-/// Every validator carries its hardware-held composite consensus key
-/// (ML-DSA-65 and ECDSA-P256) and a proof that it holds the key: the key's
-/// composite signature over the registration. A genesis with a validator
+/// Every validator carries its hardware-held consensus key (ML-DSA) and a
+/// proof that it holds the key: the key's signature over the registration. A genesis with a validator
 /// whose proof does not verify is refused. Where to reach a validator is not
 /// in the genesis: each boot announces its network endpoint signed by this
 /// key.
@@ -718,9 +754,15 @@ pub struct GenesisValidator {
     pub address: String,
     /// Hex-encoded ML-DSA-65 verifying key (1952 bytes).
     pub ml_dsa_public_key: String,
-    /// Hex-encoded uncompressed SEC1 P-256 key (65 bytes).
-    pub p256_public_key: String,
-    /// Hex-encoded Ed25519 node key (32 bytes), derived from the node's
+    /// Hex-encoded SLH-DSA-SHAKE-192s verifying key (48 bytes): the key that
+    /// signs the registration and any later change of the consensus key,
+    /// never a vote.
+    pub slh_dsa_public_key: String,
+    /// Hex-encoded SLH-DSA-SHAKE-192s signature (16224 bytes) by that key
+    /// over the registration.
+    pub slh_dsa_proof: String,
+    /// Hex-encoded node key (32 bytes): the Ed25519 id of the node's iroh
+    /// endpoint, in the transport library's format, derived from the node's
     /// hardware; it signs the node's peer bindings and availability
     /// attestations.
     pub node_key: String,
@@ -743,35 +785,43 @@ pub struct GenesisValidator {
 
 impl GenesisValidator {
     /// This machine's entry: the node account, the public halves of its
-    /// hardware consensus key, its node key, and the two proofs of
-    /// possession: the consensus key's and the node key's, each signed over
-    /// the registration. Every key is derived from or held by this machine's
+    /// hardware consensus key and SLH-DSA key, its node key, and the proofs
+    /// of possession: the consensus key's, the SLH-DSA key's and the node
+    /// key's, each signed over the registration. Every key is derived from or held by this machine's
     /// TPM 2.0 or Secure Enclave; a machine without one has no entry.
     pub fn from_local_hardware(data_dir: &std::path::Path, stake: u64) -> Result<Self> {
         let keys = crate::keygen::NodeKeys::open(data_dir)?;
-        let identity = tenzro_device_key::HardwareHybridSigner::open_or_create(
+        let identity = tenzro_device_key::HardwareAccountSigner::open_or_create(
             crate::machine_admission::MACHINE_WALLET_KEY_LABEL,
         )
         .map_err(|e| NodeError::Config(format!("no hardware identity key: {e}")))?;
-        let address = tenzro_crypto::composite::HybridSigner::public_key(&identity).account_slot();
-        let node_signer = keys.ed25519_signer()?;
-        let node_key: [u8; 32] = tenzro_crypto::Signer::public_key(&node_signer)
-            .as_bytes()
-            .try_into()
-            .map_err(|_| NodeError::Config("the node key is not a 32-byte Ed25519 key".into()))?;
+        let address = tenzro_crypto::account_signature::AccountSigner::public_key(&identity).account_slot();
+        // The node key is the iroh endpoint id: Ed25519, the transport
+        // library's key format. It names the peer and is not authority.
+        let root = tenzro_device_key::derive::DerivationRoot::open_or_create()
+            .map_err(|e| NodeError::Config(format!("no hardware root for the node key: {e}")))?;
+        let node_key: [u8; 32] = root
+            .ed25519_public(crate::node::ENDPOINT_KEY_LABEL)
+            .map_err(|e| NodeError::Config(format!("the node key: {e}")))?;
         let signer = crate::validator_signer::HardwareValidatorSigner::open()
             .map_err(|e| NodeError::Config(format!("no hardware consensus key: {e}")))?;
         let key = tenzro_consensus::ValidatorSigner::public_key(&signer);
         let proof =
             tenzro_consensus::validator_key::prove_registration(&signer, &address, &node_key)
                 .map_err(|e| NodeError::Config(format!("the hardware refused to sign: {e}")))?;
-        let node_key_proof = tenzro_crypto::Signer::sign(
-            &node_signer,
+        let (slh_dsa_public_key, slh_dsa_proof) =
+            crate::validator_signer::slh_dsa_registration_legs(
+                &tenzro_consensus::validator_key::registration_message(&address, key, &node_key),
+            )
+            .map_err(|e| NodeError::Config(format!("no SLH-DSA registration signature: {e}")))?;
+        let node_key_proof = root
+            .ed25519_sign(
+                crate::node::ENDPOINT_KEY_LABEL,
             &tenzro_consensus::validator_key::node_key_registration_message(
                 &address, key, &node_key,
             ),
-        )
-        .map_err(|e| NodeError::Config(format!("the node key refused to sign: {e}")))?;
+            )
+            .map_err(|e| NodeError::Config(format!("the node key refused to sign: {e}")))?;
         let vrf = keys.vrf_prover()?;
         let vrf_key = tenzro_crypto::vrf::VrfProver::public_key(&vrf).0;
         let vrf_key_proof = tenzro_crypto::vrf::VrfProver::prove(
@@ -784,10 +834,11 @@ impl GenesisValidator {
         Ok(Self {
             address: hex::encode(address),
             ml_dsa_public_key: hex::encode(&key.ml_dsa),
-            p256_public_key: hex::encode(&key.p256),
+            slh_dsa_public_key: hex::encode(slh_dsa_public_key),
+            slh_dsa_proof: hex::encode(slh_dsa_proof),
             node_key: hex::encode(node_key),
             proof_of_possession: hex::encode(proof),
-            node_key_proof: hex::encode(node_key_proof.as_bytes()),
+            node_key_proof: hex::encode(node_key_proof),
             vrf_key: hex::encode(vrf_key),
             vrf_key_proof: hex::encode(vrf_key_proof.as_bytes()),
             stake,
@@ -798,12 +849,14 @@ impl GenesisValidator {
     /// The entry as a `[[validators]]` TOML table.
     pub fn to_toml(&self) -> String {
         let mut toml = format!(
-            "[[validators]]\naddress = \"{}\"\nml_dsa_public_key = \"{}\"\np256_public_key = \"{}\"\n\
+            "[[validators]]\naddress = \"{}\"\nml_dsa_public_key = \"{}\"\n\
+             slh_dsa_public_key = \"{}\"\nslh_dsa_proof = \"{}\"\n\
              node_key = \"{}\"\nproof_of_possession = \"{}\"\nnode_key_proof = \"{}\"\n\
              vrf_key = \"{}\"\nvrf_key_proof = \"{}\"\nstake = {}\n",
             self.address,
             self.ml_dsa_public_key,
-            self.p256_public_key,
+            self.slh_dsa_public_key,
+            self.slh_dsa_proof,
             self.node_key,
             self.proof_of_possession,
             self.node_key_proof,
@@ -825,6 +878,18 @@ impl GenesisValidator {
     /// Decodes the entry with its VRF key, checking every proof of
     /// possession, the VRF key's included.
     pub fn decode_with_vrf_key(&self) -> Result<(tenzro_consensus::ValidatorInfo, [u8; 32])> {
+        self.decode_registration()
+            .map(|(info, registration)| (info, registration.vrf_key))
+    }
+
+    /// Decodes the entry, checking every proof of possession, with its
+    /// registration as the chain records it. `self_stake` is in base units.
+    pub fn decode_registration(
+        &self,
+    ) -> Result<(
+        tenzro_consensus::ValidatorInfo,
+        tenzro_vm::native::GenesisValidatorRegistration,
+    )> {
         let hex_field = |name: &str, v: &str| {
             hex::decode(v.trim().trim_start_matches("0x"))
                 .map_err(|e| NodeError::Config(format!("genesis validator {name}: {e}")))
@@ -837,34 +902,69 @@ impl GenesisValidator {
             .map_err(|_| NodeError::Config("genesis validator node_key must be 32 bytes".into()))?;
         let key = tenzro_consensus::ValidatorPublicKey::new(
             hex_field("ml_dsa_public_key", &self.ml_dsa_public_key)?,
-            hex_field("p256_public_key", &self.p256_public_key)?,
         )
         .map_err(|e| NodeError::Config(format!("genesis validator key: {e}")))?;
+        let proof_of_possession = hex_field("proof_of_possession", &self.proof_of_possession)?;
         tenzro_consensus::validator_key::verify_registration(
             &address,
             &key,
             &node_key,
-            &hex_field("proof_of_possession", &self.proof_of_possession)?,
+            &proof_of_possession,
         )
         .map_err(|e| NodeError::Config(format!("genesis validator {}: {e}", self.address)))?;
+        // A registration carries both signatures: the SLH-DSA key signs the
+        // message the consensus key proves possession over.
+        let slh_dsa_pubkey = hex_field("slh_dsa_public_key", &self.slh_dsa_public_key)?;
+        let slh_dsa_proof = hex_field("slh_dsa_proof", &self.slh_dsa_proof)?;
+        tenzro_crypto::slh_dsa::slh_dsa_verify(
+            &slh_dsa_pubkey,
+            tenzro_crypto::account_signature::LABEL_SLH_DSA,
+            &tenzro_consensus::validator_key::registration_message(&address, &key, &node_key),
+            &slh_dsa_proof,
+        )
+        .map_err(|e| {
+            NodeError::Config(format!(
+                "genesis validator {}: SLH-DSA registration signature: {e}",
+                self.address
+            ))
+        })?;
+        let node_key_proof = hex_field("node_key_proof", &self.node_key_proof)?;
         tenzro_consensus::validator_key::verify_node_key_registration(
             &address,
             &key,
             &node_key,
-            &hex_field("node_key_proof", &self.node_key_proof)?,
+            &node_key_proof,
         )
         .map_err(|e| NodeError::Config(format!("genesis validator {}: {e}", self.address)))?;
         let vrf_key: [u8; 32] = hex_field("vrf_key", &self.vrf_key)?
             .try_into()
             .map_err(|_| NodeError::Config("genesis validator vrf_key must be 32 bytes".into()))?;
+        let vrf_key_proof = hex_field("vrf_key_proof", &self.vrf_key_proof)?;
         tenzro_consensus::validator_key::verify_vrf_key_registration(
             &address,
             &key,
             &node_key,
             &vrf_key,
-            &hex_field("vrf_key_proof", &self.vrf_key_proof)?,
+            &vrf_key_proof,
         )
         .map_err(|e| NodeError::Config(format!("genesis validator {}: {e}", self.address)))?;
+        let self_stake = (self.stake as u128)
+            .checked_mul(1_000_000_000_000_000_000u128)
+            .ok_or_else(|| {
+                NodeError::Config(format!("Genesis stake overflow for {}", self.address))
+            })?;
+        let registration = tenzro_vm::native::GenesisValidatorRegistration {
+            address,
+            ml_dsa_pubkey: key.ml_dsa.clone(),
+            slh_dsa_pubkey,
+            node_key,
+            proof_of_possession,
+            slh_dsa_proof,
+            node_key_proof,
+            vrf_key,
+            vrf_key_proof,
+            self_stake,
+        };
         Ok((
             tenzro_consensus::ValidatorInfo::new(
                 tenzro_types::primitives::Address::new(address),
@@ -872,7 +972,7 @@ impl GenesisValidator {
                 node_key,
                 self.stake as u128,
             ),
-            vrf_key,
+            registration,
         ))
     }
 }
@@ -1659,7 +1759,7 @@ impl RecoveryDelays {
     }
 }
 
-/// A consensus key scheme in a node config, by its composite name.
+/// A consensus key scheme in a node config, by its name.
 mod consensus_key_scheme_name {
     use serde::{Deserialize, Deserializer, Serializer};
     use tenzro_consensus::validator_key::SignatureScheme;
@@ -1678,7 +1778,7 @@ mod consensus_key_scheme_name {
         SignatureScheme::from_name(&name).ok_or_else(|| {
             serde::de::Error::custom(format!(
                 "unknown consensus key scheme {name:?}: the schemes are \
-                 COMPSIG-MLDSA65-ECDSA-P256 and COMPSIG-MLDSA87-ECDSA-P384"
+                 TENZRO-MLDSA65-SHA512 and TENZRO-MLDSA87-SHA512"
             ))
         })
     }
@@ -1701,9 +1801,8 @@ pub struct NodeConfig {
     #[serde(default)]
     pub validator_self_stake: Option<u128>,
 
-    /// The signature scheme of this node's consensus key, by its composite
-    /// name (`COMPSIG-MLDSA65-ECDSA-P256`, the default, or
-    /// `COMPSIG-MLDSA87-ECDSA-P384`). A scheme this machine's hardware
+    /// The signature scheme of this node's consensus key, by its name
+    /// (`TENZRO-MLDSA65-SHA512`, the default, or `TENZRO-MLDSA87-SHA512`). A scheme this machine's hardware
     /// cannot hold stops the node at startup. A validator registered under
     /// another scheme asks the chain to rotate to the key of this one, and
     /// validates again from the epoch boundary that seats it.
@@ -2940,7 +3039,7 @@ impl NodeConfig {
                 return Err(NodeError::Config(format!(
                     "Genesis schema version {} is not supported; this build requires \
                      version {} exactly. Regenerate genesis with each validator's \
-                     composite consensus key, endpoint and proof of possession.",
+                     consensus key, node key and proofs of possession.",
                     g.version, GENESIS_SCHEMA_VERSION
                 )));
             }
@@ -3063,7 +3162,8 @@ mod tests {
         let validator = GenesisValidator {
             address: "11".repeat(32),
             ml_dsa_public_key: String::new(),
-            p256_public_key: String::new(),
+            slh_dsa_public_key: String::new(),
+            slh_dsa_proof: String::new(),
             node_key: String::new(),
             proof_of_possession: String::new(),
             node_key_proof: String::new(),

@@ -203,25 +203,22 @@ pub(crate) async fn agent_voucher(
     };
     let digest = agent_voucher_digest(chain_id, &escrow_id, cumulative, &[0u8; 32], &signer);
     let label = crate::agent_delegation::key_label(&agent_did, &machine_did);
+    // The serving node signs with its ML-DSA-65 key for this agent.
     let signature = tokio::task::spawn_blocking(move || {
-        tenzro_device_key::signer::open_or_create(&label)
-            .and_then(|k| k.sign_prehash(&digest))
+        tenzro_device_key::DerivationRoot::open_or_create()
+            .and_then(|root| {
+                root.ml_dsa65_sign(
+                    &label,
+                    tenzro_types::account_signature::AGENT_NODE_PQ_CONTEXT,
+                    &digest,
+                )
+            })
             .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| err(-32603, e.to_string()))?
     .map_err(|e| err(-32603, format!("agent key: {e}")))?;
-    // The ML-DSA-65 signature rides beside the P-256 one when the agent's
-    // wallet requires that leg.
-    let pq = crate::agent_delegation::agent_pq_leg(&chain, &agent_did, &machine_did, digest)
-        .await
-        .map_err(|e| err(-32603, format!("agent ML-DSA key: {e}")))?;
-    let mut voucher_signature = tenzro_crypto::composite::CompositeSignature::classical(
-        tenzro_crypto::composite::ClassicalProof::Raw {
-            signature: signature.to_vec(),
-        },
-    );
-    voucher_signature.pq = pq;
+    let voucher_signature = tenzro_crypto::account_signature::AccountSignature::new(signature);
     let voucher = EscrowVoucher {
         binding: [0u8; 32],
         escrow_id,

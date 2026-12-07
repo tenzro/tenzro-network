@@ -159,6 +159,7 @@ fn plan(state: &dyn VmState, from: &[u8], now_ms: i64, op: &KeyReleaseOp) -> Res
                     gpu_roots: &roots,
                     gpu_references: &references,
                     now: (now_ms.max(0) / 1000) as u64,
+                    minimums: super::gateway_sets::tee_minimums_for_block(state),
                 },
             )
             .map_err(|e| refuse(format!("key release refused: {e}")))?;

@@ -1,11 +1,13 @@
-//! Secp256r1 / NIST P-256 primitives for Tenzro Network.
+//! NIST P-256 (secp256r1) verification, for the places a P-256 signature is
+//! evidence or an external format and never Tenzro authority.
 //!
-//! P-256 is the curve every modern platform authenticator uses for passkeys —
-//! Apple Secure Enclave, Android StrongBox, Microsoft Pluton / Windows Hello,
-//! TPM 2.0, YubiKey FIDO2. This module provides the keypair, signer, and
-//! verifier surface the rest of the workspace consumes for WebAuthn-bound
-//! self-custody flows. The on-chain counterpart is the `0x100` precompile
-//! (EIP-7951 / RIP-7212), which verifies signatures produced here.
+//! P-256 is the only curve platform authenticators and most hardware keys
+//! sign with (passkeys, Apple Secure Enclave, Android StrongBox, TPM 2.0).
+//! Tenzro's authority is ML-DSA-65 ([`crate::account_signature`]); a P-256
+//! signature is checked only as a passkey sign-in factor
+//! ([`crate::webauthn`]), as hardware attestation evidence, for an external
+//! protocol that fixes ES256, and by the EVM `0x100` precompile
+//! (EIP-7951 / RIP-7212) for contracts that ask for it.
 //!
 //! # Wire format
 //!

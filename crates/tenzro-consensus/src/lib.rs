@@ -5,8 +5,8 @@
 //!
 //! 1. **Channels** ([`channel`]). Validators talk over the node's QUIC
 //!    connections, each upgraded by a handshake both sides sign with their
-//!    per-boot session keys ([`session`], composite ML-DSA-65 with
-//!    ECDSA-P256) and keyed by a hybrid X25519 + ML-KEM-768 exchange. Every
+//!    per-boot session keys ([`session`], ML-DSA-65) and keyed by a hybrid
+//!    X25519 + ML-KEM-768 exchange. Every
 //!    frame carries a MAC. Each boot, a validator's hardware key signs one
 //!    announcement ([`announce`]) naming its endpoint and session key; peers
 //!    dial and admit only that endpoint and accept only that session key.
@@ -92,5 +92,5 @@ pub use ordering::{OrderingState, Resumed};
 pub use rbc::RbcStats;
 pub use session::{SessionBook, SessionCertificate};
 pub use validator::{ValidatorInfo, ValidatorSet, ValidatorStatus};
-pub use validator_key::{CompositeSignature, ValidatorPublicKey, ValidatorSigner};
+pub use validator_key::{ValidatorPublicKey, ValidatorSignature, ValidatorSigner};
 pub use wire::{Frame, Frontier, Message};

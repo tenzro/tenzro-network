@@ -52,6 +52,12 @@ export interface TeeVerifyResult {
   platform_id_hex?: string;
   /** The vendor's TCB verdict */
   tcb_status?: string;
+  /**
+   * Whether the evidence places the machine in a cloud provider's datacentre
+   * or leaves it in the operator's hands, where attestation does not cover
+   * physical attacks
+   */
+  hardware_custody?: "operator_owned" | "provider_datacentre";
   /** The facility the report was bound to, if a claim was presented */
   facility?: string | null;
   /** Every measurement register of the verified report */

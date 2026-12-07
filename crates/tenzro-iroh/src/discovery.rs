@@ -34,6 +34,7 @@ use crate::consensus::{read_frame, write_frame};
 use crate::error::{IrohError, IrohResult};
 use crate::identity_record::{EndpointRecord, RecordBook, RecordError, RecordScope};
 use crate::identity_transport::{endpoint_addr, iroh_endpoint_key};
+use crate::lan_discovery::LanBinding;
 use crate::relay::now_ms;
 
 /// ALPN of the discovery protocol.
@@ -60,6 +61,9 @@ pub enum DiscoveryRequest {
     Snapshot,
     /// The address the answering node sees the asker at over a direct path.
     Observe,
+    /// The answering node's signed claim, as a cluster member, to the endpoint
+    /// it answers on.
+    LanBinding,
 }
 
 /// A discovery response.
@@ -74,6 +78,8 @@ pub enum DiscoveryResponse {
     /// The asker's address on a direct path, or none when the connection
     /// runs only through a relay.
     Observed(Option<SocketAddr>),
+    /// The node's local-network binding, if it announces one.
+    LanBinding(Option<LanBinding>),
 }
 
 /// How long the answer to an `Observe` request waits for a direct path to
@@ -122,12 +128,23 @@ pub struct DiscoveryStore {
     book: RwLock<RecordBook>,
     epoch_set: RwLock<HashSet<String>>,
     committee: RwLock<HashSet<String>>,
+    lan_binding: RwLock<Option<LanBinding>>,
 }
 
 impl DiscoveryStore {
     /// An empty store.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the local-network binding this node serves to an asker.
+    pub fn set_lan_binding(&self, binding: LanBinding) {
+        *self.lan_binding.write() = Some(binding);
+    }
+
+    /// The local-network binding this node serves.
+    pub fn lan_binding(&self) -> Option<LanBinding> {
+        self.lan_binding.read().clone()
     }
 
     /// Keeps `record` as its identity's if it verifies and is newer than the
@@ -284,6 +301,9 @@ impl DiscoveryStore {
             ),
             // Answered by the protocol handler, which holds the connection.
             DiscoveryRequest::Observe => DiscoveryResponse::Observed(None),
+            // The claim is public: its member announces it to the whole local
+            // network, and it holds only for the endpoint it names.
+            DiscoveryRequest::LanBinding => DiscoveryResponse::LanBinding(self.lan_binding()),
         }
     }
 }

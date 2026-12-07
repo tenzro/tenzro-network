@@ -156,7 +156,6 @@ pub fn recovery_root(anchor_state_root: [u8; 32], manifest: &RecoveryManifest) -
             .map(|v| crate::state_commitment::EpochValidator {
                 address: v.address,
                 ml_dsa_public_key: v.public_key.ml_dsa.clone(),
-                p256_public_key: v.public_key.p256.clone(),
                 node_key: v.node_key,
                 stake: v.stake,
             })
@@ -296,7 +295,6 @@ pub async fn apply(
             .map(|s| RecoveryMember {
                 address: s.address,
                 ml_dsa_pubkey: s.ml_dsa_public_key.clone(),
-                p256_pubkey: s.p256_public_key.clone(),
                 node_key: s.node_key,
                 self_stake: s.stake.saturating_mul(ONE_TNZO),
             })
@@ -364,7 +362,7 @@ mod tests {
                         address: Address::new([i + 1; 32]),
                         stake: 5_000_000,
                         ml_dsa_public_key: key.ml_dsa.clone(),
-                        p256_public_key: key.p256.clone(),
+
                         node_key: [i + 1; 32],
                         live: true,
                     }

@@ -26,14 +26,14 @@
 //! trusting each committee at its expiry.
 //!
 //! The first step writes the unsigned delivery and the digest to sign; the
-//! verifier's hardware signer signs the digest with both keys: the
-//! secp256k1 key (`--signature`) and the ML-DSA-65 key (`--pq-signature`,
-//! context `tenzro/bridge/route-attestation/ml-dsa-65`). The second step adds
-//! a signature to the delivery, checking it belongs to a member of the
-//! route's committees, and prints the delivery once every committee holds its
-//! threshold of members signed on both legs. Outbound records and handovers
-//! are verified by the external chain's bridge contract and take the
-//! secp256k1 signature only.
+//! verifier signs the digest of a delivery with the ML-DSA-65 key the route
+//! registers for it (`--ml-dsa-signature`, context
+//! `tenzro/bridge/route-attestation/2/ml-dsa-65`). The second step adds a
+//! signature to the delivery, checking it belongs to a member of the route's
+//! committees, and prints the delivery once every committee holds its
+//! threshold of members signed. Outbound records and handovers are verified
+//! by the external chain's bridge contract and take the member's secp256k1
+//! signature (`--signature`), that chain's format.
 
 use std::path::PathBuf;
 
@@ -98,13 +98,14 @@ pub struct BridgeAttestCmd {
     /// A delivery written by the first step, to add a signature to
     #[arg(long)]
     request_in: Option<PathBuf>,
-    /// A verifier's 65-byte signature over the digest (hex)
+    /// A verifier's 65-byte secp256k1 signature over the digest (hex), for
+    /// an outbound record or a handover: the external chain's format
     #[arg(long, requires = "request_in")]
     signature: Option<String>,
     /// A verifier's 3309-byte ML-DSA-65 signature over the digest (hex), for
     /// a delivery
     #[arg(long, requires = "request_in")]
-    pq_signature: Option<String>,
+    ml_dsa_signature: Option<String>,
     /// Tenzro RPC endpoint
     #[arg(long, default_value = "http://127.0.0.1:8545")]
     rpc: String,
@@ -380,24 +381,7 @@ async fn evm_message(
 }
 
 fn delivery_of(request: &Value) -> Result<Delivery> {
-    let sigs = |k: &str| -> Result<Vec<([u8; 20], [u8; 65])>> {
-        request[k]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .map(|e| {
-                let a: [u8; 20] = hex_bytes(e[0].as_str().unwrap_or_default(), "address")?
-                    .try_into()
-                    .map_err(|_| anyhow!("address"))?;
-                let s: [u8; 65] = hex_bytes(e[1].as_str().unwrap_or_default(), "signature")?
-                    .try_into()
-                    .map_err(|_| anyhow!("signature"))?;
-                Ok((a, s))
-            })
-            .collect()
-    };
-    let pq_sigs = |k: &str| -> Result<Vec<([u8; 20], Vec<u8>)>> {
+    let sigs = |k: &str| -> Result<Vec<([u8; 20], Vec<u8>)>> {
         request[k]
             .as_array()
             .cloned()
@@ -409,7 +393,7 @@ fn delivery_of(request: &Value) -> Result<Delivery> {
                     .map_err(|_| anyhow!("address"))?;
                 Ok((
                     a,
-                    hex_bytes(e[1].as_str().unwrap_or_default(), "pq signature")?,
+                    hex_bytes(e[1].as_str().unwrap_or_default(), "signature")?,
                 ))
             })
             .collect()
@@ -425,9 +409,7 @@ fn delivery_of(request: &Value) -> Result<Delivery> {
         body: hex_bytes(request["body"].as_str().unwrap_or_default(), "body")?,
         proof: hex_bytes(request["proof"].as_str().unwrap_or_default(), "proof")?,
         committee: sigs("committee")?,
-        committee_pq: pq_sigs("committee_pq")?,
         blessing: sigs("blessing")?,
-        blessing_pq: pq_sigs("blessing_pq")?,
     })
 }
 
@@ -609,9 +591,7 @@ impl BridgeAttestCmd {
             body,
             proof,
             committee: Vec::new(),
-            committee_pq: Vec::new(),
             blessing: Vec::new(),
-            blessing_pq: Vec::new(),
         };
         let digest = attestation_digest(&route, &delivery);
         let request = json!({
@@ -625,9 +605,7 @@ impl BridgeAttestCmd {
             "proof": hex::encode(&delivery.proof),
             "digest": hex::encode(digest),
             "committee": [],
-            "committee_pq": [],
             "blessing": [],
-            "blessing_pq": [],
         });
         let out = self
             .request_out
@@ -677,6 +655,11 @@ impl BridgeAttestCmd {
             None
         };
         if let Some(sig) = &self.signature {
+            if !(outbound || handover) {
+                bail!(
+                    "a delivery takes the committee members' ML-DSA-65 signatures (--ml-dsa-signature); --signature is the secp256k1 signature the external chain verifies on an outbound record or a handover"
+                );
+            }
             let sig: [u8; 65] = hex_bytes(sig, "signature")?
                 .try_into()
                 .map_err(|_| anyhow!("a signature is 65 bytes"))?;
@@ -713,20 +696,20 @@ impl BridgeAttestCmd {
             }
             std::fs::write(path, serde_json::to_vec_pretty(&request)?)?;
         }
-        if let Some(pq) = &self.pq_signature {
+        if let Some(pq) = &self.ml_dsa_signature {
             if outbound || handover {
                 bail!(
                     "outbound records and handovers are verified by the external chain and take the secp256k1 signature only"
                 );
             }
-            let pq = hex_bytes(pq, "pq signature")?;
+            let pq = hex_bytes(pq, "ML-DSA-65 signature")?;
             let seat = |q: &tenzro_bridge::route::VerifierQuorum| {
                 q.members
                     .iter()
                     .find(|m| {
                         tenzro_crypto::pq::ml_dsa_verify(
                             &m.pq_public_key,
-                            tenzro_bridge::route::attestation::ROUTE_ATTESTATION_PQ_CONTEXT,
+                            tenzro_bridge::route::attestation::ROUTE_ATTESTATION_CONTEXT,
                             &digest,
                             &pq,
                         )
@@ -735,9 +718,9 @@ impl BridgeAttestCmd {
                     .map(|m| m.address)
             };
             let (committee, signer) = if let Some(a) = seat(&route.verifiers) {
-                ("committee_pq", a)
+                ("committee", a)
             } else if let Some(a) = route.blessing.as_ref().and_then(seat) {
-                ("blessing_pq", a)
+                ("blessing", a)
             } else {
                 bail!("the ML-DSA-65 signature is not by any member of the route's committees");
             };
@@ -793,20 +776,15 @@ impl BridgeAttestCmd {
             return Ok(());
         }
         let delivery = delivery_of(&request)?;
-        let dual = |q: &tenzro_bridge::route::VerifierQuorum,
-                    sigs: &[([u8; 20], [u8; 65])],
-                    pq: &[([u8; 20], Vec<u8>)]| {
-            tenzro_bridge::route::attestation::dual_signers(q, &digest, sigs, pq).len()
+        let signers = |q: &tenzro_bridge::route::VerifierQuorum,
+                       sigs: &[tenzro_bridge::route::attestation::MemberSignature]| {
+            tenzro_bridge::route::attestation::valid_signers(q, &digest, sigs).len()
         };
-        let signed = dual(
-            &route.verifiers,
-            &delivery.committee,
-            &delivery.committee_pq,
-        );
+        let signed = signers(&route.verifiers, &delivery.committee);
         let blessed = route
             .blessing
             .as_ref()
-            .map(|b| dual(b, &delivery.blessing, &delivery.blessing_pq));
+            .map(|b| signers(b, &delivery.blessing));
         let complete = have(signed, route.verifiers.threshold)
             && route
                 .blessing
@@ -814,11 +792,11 @@ impl BridgeAttestCmd {
                 .zip(blessed)
                 .is_none_or(|(b, n)| have(n, b.threshold));
         output::print_field(
-            "Committee (both legs)",
+            "Committee",
             &format!("{} of {}", signed, route.verifiers.threshold),
         );
         if let (Some(b), Some(n)) = (&route.blessing, blessed) {
-            output::print_field("Blessing (both legs)", &format!("{} of {}", n, b.threshold));
+            output::print_field("Blessing", &format!("{} of {}", n, b.threshold));
         }
         if complete {
             output::print_success(

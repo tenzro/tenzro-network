@@ -303,7 +303,7 @@ mod tests {
     use tenzro_identity::{TenzroDid, WalletBinding};
 
     /// The identity key of the machine the tests register.
-    const MACHINE_KEY: [u8; 65] = [4; 65];
+    const MACHINE_KEY: [u8; 1952] = [4; 1952];
 
     /// The machine identity `MACHINE_KEY` derives.
     fn machine() -> String {
@@ -329,8 +329,11 @@ mod tests {
                 WalletBinding {
                     wallet_id: "machine".into(),
                     address: wallet,
-                    public_key: MACHINE_KEY.to_vec(),
-                    pq_verifying_key: Vec::new(),
+                    public_key: tenzro_crypto::account_signature::AccountPublicKey::new(
+                        MACHINE_KEY.to_vec(),
+                        Some(vec![9u8; 48]),
+                    )
+                    .unwrap(),
                 },
                 Vec::new(),
                 HashMap::new(),

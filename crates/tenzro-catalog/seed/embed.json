@@ -83,5 +83,80 @@
         }
       }
     }
+  },
+  {
+    "capabilities": [],
+    "capability_priors": {},
+    "components": [
+      {
+        "path": "Qwen3-VL-Embedding-8B-BF16.gguf",
+        "repo": "gorse-io/Qwen3-VL-Embedding-8B-GGUF",
+        "revision": "ec61ae6ef7f183783d6811109cb425c424a2ce01",
+        "sha256": "cf43456c6ec2306a208e62ea82d05e17a71087e2d540efd45ec02808831f579c",
+        "size": 15143385920
+      },
+      {
+        "path": "mmproj-Qwen3-VL-Embedding-8B-F16.gguf",
+        "repo": "gorse-io/Qwen3-VL-Embedding-8B-GGUF",
+        "revision": "ec61ae6ef7f183783d6811109cb425c424a2ce01",
+        "sha256": "dfdd19e0db62139f7335d62e83150e2d5cf31347241a167efa86f8f91fa4620d",
+        "size": 1159030304
+      }
+    ],
+    "gated": false,
+    "licence": {
+      "name": "Apache 2.0",
+      "tier": "permissive"
+    },
+    "model": {
+      "engine": "embed",
+      "spec": {
+        "description": "Qwen3-VL Embedding 8B (Alibaba, Apache-2.0, 2026-01-07): vision-language embedder over text, pictures and video frames, together in one input; last-token pooled and L2-normalised, 4096 dimensions, multilingual retrieval. BF16 (no quantisation) with the F16 projector, community conversion (gorse-io) of the vendor checkpoint; no vendor GGUF exists.",
+        "embedding_dim": 4096,
+        "embedding_template": {
+          "ChatInstruct": {
+            "default_task": "Retrieve relevant documents for the query.",
+            "document_task": "Represent the user's input."
+          }
+        },
+        "family": "qwen3-vl-embedding",
+        "hf_filename": "Qwen3-VL-Embedding-8B-BF16.gguf",
+        "hf_repo": "gorse-io/Qwen3-VL-Embedding-8B-GGUF",
+        "id": "qwen3-vl-embedding-8b",
+        "matryoshka_dims": [],
+        "max_sequence_length": 32768,
+        "min_ram_gb": 20,
+        "mmproj": {
+          "filename": "mmproj-Qwen3-VL-Embedding-8B-F16.gguf"
+        },
+        "name": "Qwen3-VL Embedding 8B",
+        "quantization": "BF16",
+        "size_bytes": 16302416224,
+        "vision_input": {
+          "image_max_pixels": 1843200,
+          "image_mean": [
+            0.5,
+            0.5,
+            0.5
+          ],
+          "image_min_pixels": 4096,
+          "image_std": [
+            0.5,
+            0.5,
+            0.5
+          ],
+          "merge_size": 2,
+          "patch_size": 16,
+          "temporal_patch_size": 2,
+          "video_frame_max_pixels": 786432,
+          "video_frame_min_pixels": 131072,
+          "video_frame_round_factor": 64,
+          "video_frame_round_min_pixels": 16384,
+          "video_frames": 64,
+          "video_sample_fps": 2.0,
+          "video_total_pixels": 7864320
+        }
+      }
+    }
   }
 ]

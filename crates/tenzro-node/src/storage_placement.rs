@@ -176,9 +176,9 @@ pub struct StorageHoldingReceipt {
     pub constraint_digest: String,
     /// When it was signed (unix ms).
     pub signed_at_ms: u64,
-    /// The signer's P-256 key, and its ML-DSA-65 key when it has one.
+    /// The signer's ML-DSA-65 key, and its SLH-DSA key when it has one.
     pub signer_public_key: Vec<u8>,
-    pub signer_pq_key: Option<Vec<u8>>,
+    pub signer_slh_dsa_key: Option<Vec<u8>>,
     /// The batched record signature, JSON.
     pub batched: Option<Vec<u8>>,
 }
@@ -214,8 +214,8 @@ impl StorageHoldingReceipt {
     /// Signs the receipt with `signer`, filling the signer's keys first so
     /// they are what a verifier checks against.
     pub fn sign(&mut self, signer: &dyn tenzro_crypto::batch::RecordSigner) -> Result<(), String> {
-        self.signer_public_key = signer.identity().p256.clone();
-        self.signer_pq_key = signer.identity().pq.clone();
+        self.signer_public_key = signer.identity().ml_dsa.clone();
+        self.signer_slh_dsa_key = signer.identity().slh_dsa.clone();
         self.batched = None;
         let signed = signer
             .sign_record(&self.canonical_preimage())
@@ -228,9 +228,9 @@ impl StorageHoldingReceipt {
     /// those keys are the holder's is checked against the identity
     /// registered for `holder_did`.
     pub fn verify(&self) -> Result<(), String> {
-        let identity = tenzro_crypto::composite::CompositePublicKey::new(
+        let identity = tenzro_crypto::account_signature::AccountPublicKey::new(
             self.signer_public_key.clone(),
-            self.signer_pq_key.clone(),
+            self.signer_slh_dsa_key.clone(),
         )
         .map_err(|e| e.to_string())?;
         let sig: tenzro_crypto::batch::BatchedSignature = self
@@ -239,7 +239,7 @@ impl StorageHoldingReceipt {
             .and_then(|raw| serde_json::from_slice(raw).ok())
             .ok_or("the receipt carries no signature")?;
         tenzro_crypto::batch::RecordSignature::batched(sig)
-            .verify_record_at(&identity, &self.canonical_preimage(), self.signed_at_ms)
+            .verify_now(&identity, &self.canonical_preimage())
             .map_err(|e| e.to_string())
     }
 }
@@ -352,7 +352,7 @@ pub(crate) async fn handle_holding_receipt(
         constraint_digest: hex::encode(record.constraint.digest()),
         signed_at_ms: chrono::Utc::now().timestamp_millis().max(0) as u64,
         signer_public_key: Vec::new(),
-        signer_pq_key: None,
+        signer_slh_dsa_key: None,
         batched: None,
     };
     receipt.sign(signer.as_ref()).map_err(internal)?;
@@ -448,14 +448,14 @@ mod tests {
             constraint_digest: "00".repeat(32),
             signed_at_ms: 1_700_000_000_000,
             signer_public_key: Vec::new(),
-            signer_pq_key: None,
+            signer_slh_dsa_key: None,
             batched: None,
         }
     }
 
     fn signer() -> tenzro_crypto::batch::ImmediateRecordSigner {
         tenzro_crypto::batch::ImmediateRecordSigner::new(Arc::new(
-            tenzro_crypto::testing::TestHybridSigner::random(),
+            tenzro_crypto::testing::TestAccountSigner::random(),
         ))
     }
 

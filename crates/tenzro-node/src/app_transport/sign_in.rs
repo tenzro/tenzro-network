@@ -100,21 +100,11 @@ impl SignIn for NodeSignIn {
     }
 
     fn vouch(&self, digest: &[u8; 32]) -> Result<Vouch, String> {
-        let node = self
-            .node
-            .get()
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| "this node is not serving".to_string())?;
-        let engine = node
-            .auth_engine()
-            .ok_or_else(|| "this node issues no access tokens".to_string())?;
-        let signature = engine.signer().sign_prehash(digest)?;
-        let pq_signature = tenzro_device_key::DerivationRoot::open_or_create()
+        let signature = tenzro_device_key::DerivationRoot::open_or_create()
             .and_then(|root| root.ml_dsa65_sign(MACHINE_KEY_LABEL, WELCOME_PQ_CONTEXT, digest))
             .map_err(|e| format!("the machine's ML-DSA-65 key: {e}"))?;
         Ok(Vouch {
             signature: URL_SAFE_NO_PAD.encode(signature),
-            pq_signature: URL_SAFE_NO_PAD.encode(pq_signature),
         })
     }
 }

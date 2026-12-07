@@ -5,7 +5,7 @@
 
 use crate::error::SdkResult;
 use crate::rpc::RpcClient;
-use crate::wallet::HybridSigner;
+use crate::wallet::AccountSigner;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -37,16 +37,17 @@ impl IdentityClient {
         Self { rpc }
     }
 
-    /// Registers a human identity bound to a passkey
-    /// (`tenzro_registerIdentity` with `identity_type` `human`).
+    /// Registers a human identity rooted in an ML-DSA-65 key with an
+    /// SLH-DSA-SHAKE-192s key beside it (`tenzro_registerIdentity` with
+    /// `identity_type` `human`).
     ///
-    /// `public_key` is the passkey's P-256 key and `credential_id` its
-    /// credential id (both hex). `proof` is the passkey's composite signature
-    /// over the registration statement under the `IdentityRegistration`
-    /// context; the node refuses a registration without it. Applications that
-    /// enroll a passkey from a browser use
-    /// [`crate::passkey_client::PasskeyClient::enroll`] instead, which takes
-    /// the WebAuthn registration as it comes.
+    /// `public_key` is the ML-DSA-65 key, `slh_dsa_public_key` the SLH-DSA
+    /// key and `credential_id` the passkey that unlocks the key (all hex).
+    /// `proof` is the keys' signature over the registration statement under
+    /// the `IdentityRegistration` context, both legs; the node refuses a
+    /// registration without it. Applications that enroll a key from a browser
+    /// use [`crate::passkey_client::PasskeyClient::enroll`] instead, which
+    /// takes the WebAuthn registration as it comes.
     pub async fn register_human(
         &self,
         params: &RegisterHumanParams,
@@ -58,6 +59,7 @@ impl IdentityClient {
                     "identity_type": "human",
                     "display_name": params.display_name,
                     "public_key": params.public_key,
+                    "slh_dsa_public_key": params.slh_dsa_public_key,
                     "credential_id": params.credential_id,
                     "proof": params.proof,
                 }),
@@ -128,8 +130,8 @@ impl IdentityClient {
     ///
     /// The machine acts for its controller, carries its delegation scope and
     /// draws on its admission quota, so the controller signs the request:
-    /// `controller` is the controller's hardware signer (passkey, TPM or
-    /// Secure Enclave), and the request carries its DID envelope over every
+    /// `controller` is the controller's signer (its ML-DSA-65 key, unlocked by
+    /// a passkey or held through a TPM or Secure Enclave), and the request carries its DID envelope over every
     /// field. The node refuses a request without one, or with one from any
     /// other DID.
     ///
@@ -138,10 +140,10 @@ impl IdentityClient {
     /// ```no_run
     /// # use std::sync::Arc;
     /// # use tenzro_sdk::identity::RegisterMachineParams;
-    /// # use tenzro_sdk::wallet::HybridSigner;
+    /// # use tenzro_sdk::wallet::AccountSigner;
     /// # async fn example(
     /// #     client: &tenzro_sdk::TenzroClient,
-    /// #     controller: Arc<dyn HybridSigner>,
+    /// #     controller: Arc<dyn AccountSigner>,
     /// # ) -> Result<(), Box<dyn std::error::Error>> {
     /// let result = client
     ///     .identity()
@@ -161,7 +163,7 @@ impl IdentityClient {
     pub async fn register_machine(
         &self,
         params: RegisterMachineParams,
-        controller: &Arc<dyn HybridSigner>,
+        controller: &Arc<dyn AccountSigner>,
     ) -> SdkResult<RegisterIdentityResponse> {
         let request = crate::did_envelope::with_request_envelope(
             controller.as_ref(),
@@ -205,12 +207,14 @@ impl IdentityClient {
 pub struct RegisterHumanParams {
     /// The name shown for the identity.
     pub display_name: String,
-    /// The passkey's P-256 public key, hex.
+    /// The identity's ML-DSA-65 public key, hex.
     pub public_key: String,
-    /// The passkey's credential id, hex.
+    /// The identity's SLH-DSA-SHAKE-192s public key, hex.
+    pub slh_dsa_public_key: String,
+    /// The credential id of the passkey that unlocks the key, hex.
     pub credential_id: String,
-    /// The composite signature over the registration statement, context
-    /// `IdentityRegistration`: `{"classical": {"form": ..}, "pq"?}`.
+    /// The account signature over the registration statement, context
+    /// `IdentityRegistration`: `{"ml_dsa": hex, "slh_dsa": hex}`.
     pub proof: serde_json::Value,
 }
 
@@ -243,8 +247,8 @@ pub struct RegisterIdentityResponse {
 pub struct RegisterMachineParams {
     /// DID of the controlling identity, which signs the request
     pub controller_did: String,
-    /// The machine's P-256 public key (hex, `x || y`), from its TPM or
-    /// Secure Enclave
+    /// The machine's ML-DSA-65 public key (hex), derived from or sealed to
+    /// its TPM or Secure Enclave
     pub public_key: String,
     /// Capabilities for the machine (e.g., "inference", "analysis")
     pub capabilities: Vec<String>,
@@ -351,72 +355,90 @@ impl IdentityClient {
             .await
     }
 
-    /// Hand the authority of `did` to the hardware ML-DSA-65 key `new_key`.
-    /// The P-256 key the DID derives from (`signer`) signs the rotation, and
-    /// the new key signs it to prove possession. `sequence` is one more than
-    /// the last rotation (1 for the first).
-    pub async fn rotate_identity_to_pq(
+    /// Replace the key of the identity root `did` with another account key,
+    /// keeping the DID the first key derived (`tenzro_rotateIdentityKey`). An
+    /// identity root is a long-lived object, so both keys sign the rotation
+    /// with ML-DSA-65 and SLH-DSA: `replaced` is the key in force, `new` the
+    /// key that takes over and proves its holder has it. `backend` says where
+    /// the new key lives: `secure_enclave`, `tpm` or `software`. `sequence`
+    /// is one more than the last rotation (1 for the first).
+    pub async fn rotate_identity_key(
         &self,
-        signer: &dyn crate::wallet::HybridSigner,
-        new_key: &dyn PqRotationKey,
+        replaced: &dyn crate::wallet::AccountSigner,
+        new: &dyn crate::wallet::AccountSigner,
+        backend: &str,
         did: &str,
         sequence: u64,
     ) -> SdkResult<serde_json::Value> {
-        let new_pq_key = new_key.verifying_key();
-        let backend = new_key.backend();
-        let statement = pq_rotation_statement(did, &new_pq_key, backend, sequence);
-        let new_key_signature = new_key.sign_ml_dsa(PQ_ROTATION_CONTEXT, &statement).await?;
-        let authority_signature = signer.sign_p256(&statement).await?;
+        use crate::wallet::{checked_ml_dsa_key, checked_slh_dsa_key, sign_account};
+        let key_of = |signer: &dyn crate::wallet::AccountSigner, what: &str| -> SdkResult<(Vec<u8>, Vec<u8>)> {
+            let ml_dsa = checked_ml_dsa_key(signer)?;
+            let slh_dsa = checked_slh_dsa_key(signer)?.ok_or_else(|| {
+                crate::error::SdkError::InvalidParameter(format!(
+                    "the {what} has no SLH-DSA key: an identity root's rotation is signed with both legs"
+                ))
+            })?;
+            Ok((ml_dsa, slh_dsa))
+        };
+        let (old_ml, old_slh) = key_of(replaced, "key in force")?;
+        let (new_ml, new_slh) = key_of(new, "new key")?;
+        let statement =
+            key_rotation_statement(did, &old_ml, &old_slh, &new_ml, &new_slh, backend, sequence);
+        let replaced_key_signature =
+            sign_account(replaced, KEY_ROTATION_CONTEXT, &statement).await?;
+        let new_key_signature = sign_account(new, KEY_ROTATION_CONTEXT, &statement).await?;
         self.rpc
             .call(
-                "tenzro_rotateIdentityToPq",
+                "tenzro_rotateIdentityKey",
                 serde_json::json!({
                     "did": did,
-                    "new_pq_key": hex::encode(&new_pq_key),
+                    "new_key": {
+                        "ml_dsa": hex::encode(&new_ml),
+                        "slh_dsa": hex::encode(&new_slh),
+                    },
                     "backend": backend,
                     "sequence": sequence,
-                    "authority_signature": hex::encode(authority_signature),
-                    "new_key_signature": hex::encode(new_key_signature),
+                    "replaced_key_signature": replaced_key_signature,
+                    "new_key_signature": new_key_signature,
                 }),
             )
             .await
     }
 }
 
-/// FIPS 204 context string of the new key's signature over a post-quantum
-/// rotation.
-pub const PQ_ROTATION_CONTEXT: &[u8] = b"tenzro/identity/pq-rotation";
+/// Signature context both keys sign a key rotation under: the one that binds
+/// a key to an identity (`SignatureContext::IdentityRegistration`); the
+/// domain in the statement keeps a rotation apart from a registration.
+pub const KEY_ROTATION_CONTEXT: &[u8] = b"tenzro/identity/registration";
 
-/// A hardware-held ML-DSA-65 key an identity rotates to. The SDK never holds
-/// the private key; this is implemented over the TPM or Secure Enclave.
-#[async_trait::async_trait]
-// The async_trait expansion already marks the returned future must_use.
-#[allow(clippy::double_must_use)]
-pub trait PqRotationKey: Send + Sync {
-    /// The ML-DSA-65 verifying key (1952 bytes).
-    fn verifying_key(&self) -> Vec<u8>;
-    /// The hardware holding it: `tpm` or `secure_enclave`.
-    fn backend(&self) -> &'static str;
-    /// Sign `message` under the FIPS 204 context string `context`.
-    async fn sign_ml_dsa(&self, context: &[u8], message: &[u8]) -> SdkResult<Vec<u8>>;
-}
-
-/// The statement both keys sign in a post-quantum rotation, identical to
-/// `tenzro_identity::pq_rotation::PqRotation::statement`.
-pub fn pq_rotation_statement(
+/// The statement both keys sign in a key rotation, identical to
+/// `tenzro_identity::key_rotation::KeyRotation::statement`: the DID, the
+/// SHA-256 of the key being replaced, the new ML-DSA-65 and SLH-DSA keys,
+/// where the new key lives and the sequence number.
+pub fn key_rotation_statement(
     did: &str,
-    new_pq_key: &[u8],
+    old_ml_dsa: &[u8],
+    old_slh_dsa: &[u8],
+    new_ml_dsa: &[u8],
+    new_slh_dsa: &[u8],
     backend: &str,
     sequence: u64,
 ) -> [u8; 32] {
     use sha2::{Digest, Sha256};
+    fn field(h: &mut Sha256, bytes: &[u8]) {
+        h.update((bytes.len() as u32).to_be_bytes());
+        h.update(bytes);
+    }
+    let mut replaced = Sha256::new();
+    field(&mut replaced, old_ml_dsa);
+    field(&mut replaced, old_slh_dsa);
     let mut h = Sha256::new();
-    h.update(b"tenzro/identity/pq-rotation/v1\0");
-    h.update((did.len() as u32).to_be_bytes());
-    h.update(did.as_bytes());
-    h.update((new_pq_key.len() as u32).to_be_bytes());
-    h.update(new_pq_key);
-    h.update(backend.as_bytes());
+    h.update(b"tenzro/identity/key-rotation/v3\0");
+    field(&mut h, did.as_bytes());
+    h.update(replaced.finalize());
+    field(&mut h, new_ml_dsa);
+    field(&mut h, new_slh_dsa);
+    field(&mut h, backend.as_bytes());
     h.update(sequence.to_be_bytes());
     h.finalize().into()
 }
@@ -432,20 +454,23 @@ mod tests {
     struct FixedSigner;
 
     #[async_trait]
-    impl HybridSigner for FixedSigner {
-        fn p256_public_key(&self) -> [u8; 64] {
-            [7; 64]
+    impl AccountSigner for FixedSigner {
+        fn ml_dsa_public_key(&self) -> Vec<u8> {
+            vec![7; crate::wallet::ML_DSA_65_VK_LEN]
         }
-        fn ml_dsa_public_key(&self) -> Option<Vec<u8>> {
+        fn slh_dsa_public_key(&self) -> Option<Vec<u8>> {
             None
         }
-        async fn sign_composite(&self, _m_prime: &[u8]) -> SdkResult<([u8; 64], Option<Vec<u8>>)> {
-            Ok(([9; 64], None))
+        async fn sign_ml_dsa(&self, _m_prime: &[u8]) -> SdkResult<Vec<u8>> {
+            Ok(vec![9; crate::wallet::ML_DSA_65_SIG_LEN])
         }
-        async fn sign_ml_dsa_leg(&self, _m_prime: &[u8]) -> SdkResult<Vec<u8>> {
-            unreachable!("this signer holds no ML-DSA-65 key")
+        async fn sign_slh_dsa(&self, _m_prime: &[u8]) -> SdkResult<Vec<u8>> {
+            unreachable!("this signer holds no SLH-DSA key")
         }
-        async fn sign_p256(&self, _message: &[u8]) -> SdkResult<[u8; 64]> {
+        fn external_public_key(&self) -> [u8; 64] {
+            unreachable!()
+        }
+        async fn sign_external(&self, _data: &[u8]) -> SdkResult<[u8; 64]> {
             unreachable!()
         }
     }
@@ -496,7 +521,7 @@ mod tests {
         let server = tokio::spawn(capture_one(listener));
         let rpc = RpcClient::new(&url, std::time::Duration::from_secs(10), None).unwrap();
         let identity = IdentityClient::new(Arc::new(rpc));
-        let controller: Arc<dyn HybridSigner> = Arc::new(FixedSigner);
+        let controller: Arc<dyn AccountSigner> = Arc::new(FixedSigner);
         let out = identity
             .register_machine(
                 RegisterMachineParams {

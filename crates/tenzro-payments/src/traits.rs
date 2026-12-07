@@ -47,12 +47,12 @@ pub trait PaymentProtocol: Send + Sync {
     ) -> Result<PaymentReceipt>;
 
     /// Client-side: creates a payment credential to satisfy a challenge,
-    /// signed by the payer's own hybrid key.
+    /// signed by the payer's own account key.
     async fn create_credential(
         &self,
         challenge: &PaymentChallenge,
         payer_did: &str,
-        signer: &dyn tenzro_crypto::composite::HybridSigner,
+        signer: &dyn tenzro_crypto::account_signature::AccountSigner,
     ) -> Result<PaymentCredential>;
 }
 

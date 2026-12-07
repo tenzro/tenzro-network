@@ -264,7 +264,6 @@ mod tests {
             address: Address::new([byte; 32]),
             public_key: ValidatorPublicKey {
                 ml_dsa: vec![byte; 4],
-                p256: vec![byte; 4],
             },
             stake: 1,
             seats,

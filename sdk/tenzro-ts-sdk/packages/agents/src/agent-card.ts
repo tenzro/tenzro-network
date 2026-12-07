@@ -9,6 +9,10 @@
  * that key, so the check that matters is the last one here: the DID the
  * signing key derives must be the DID the caller meant to reach.
  *
+ * ES256 here is the A2A agent-card format (JWS), and the machine hardware
+ * key is attestation evidence that names the machine: neither is Tenzro
+ * account authority, which is ML-DSA-65 alone.
+ *
  * A card that does not pass is refused. There is no unverified fallback.
  */
 
@@ -44,8 +48,10 @@ async function sha256(bytes: Uint8Array): Promise<Uint8Array> {
 }
 
 /**
- * The machine DID of a hardware P-256 key `x || y` (64 bytes): the key's
- * uncompressed SEC1 form, length-prefixed, hashed under the machine DID domain.
+ * The machine DID of a hardware device key `x || y` (64 bytes, P-256): the
+ * key's uncompressed SEC1 form, length-prefixed, hashed under the machine DID
+ * domain. The device key is attestation evidence that names the machine; it
+ * is not an account key and signs no Tenzro authority.
  */
 export async function machineDid(p256PublicKey: Uint8Array): Promise<string> {
   if (p256PublicKey.length !== 64) throw new Error(`P-256 public key must be 64 bytes (x || y), got ${p256PublicKey.length}`);

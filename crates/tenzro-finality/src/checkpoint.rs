@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::committee::{Committee, SeatSet, ValidatorIndex};
 use crate::error::{FinalityError, Result};
-use crate::key::{CompositeSignature, ValidatorPublicKey};
+use crate::key::{ValidatorSignature, ValidatorPublicKey};
 use crate::session::{SessionBook, SessionCertificate};
 use crate::{Digest, Round};
 
@@ -118,7 +118,7 @@ pub struct VoteSignature {
     /// The hardware key's certificate of the session key.
     pub session: SessionCertificate,
     /// Composite signature by the session key over the checkpoint digest.
-    pub signature: CompositeSignature,
+    pub signature: ValidatorSignature,
 }
 
 impl VoteSignature {
@@ -154,7 +154,7 @@ pub struct Certificate {
     pub sessions: Vec<Digest>,
     /// Per signer, in the same order, the session key's signature over the
     /// checkpoint digest.
-    pub signatures: Vec<CompositeSignature>,
+    pub signatures: Vec<ValidatorSignature>,
 }
 
 impl Certificate {

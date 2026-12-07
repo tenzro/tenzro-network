@@ -36,7 +36,7 @@ use tenzro_crypto::hybrid_seal::{self, HybridSealed, HybridSecretKey};
 use zeroize::Zeroizing;
 
 use crate::error::{ConsensusError, Result};
-use crate::validator_key::{CompositeSignature, ValidatorPublicKey, ValidatorSigner};
+use crate::validator_key::{ValidatorSignature, ValidatorPublicKey, ValidatorSigner};
 
 /// Domain separator of an endpoint announcement.
 pub const ANNOUNCEMENT_DOMAIN: &[u8] = b"tenzro/consensus/endpoint";
@@ -312,8 +312,8 @@ pub struct EndpointAnnouncement {
     /// When it stops naming the validator's endpoint and session key, in
     /// Unix milliseconds.
     pub not_after_ms: u64,
-    /// Composite signature by the validator's consensus key.
-    pub signature: CompositeSignature,
+    /// Signature by the validator's consensus key.
+    pub signature: ValidatorSignature,
 }
 
 /// What the validator signs: every field but the signature.
@@ -354,10 +354,7 @@ impl EndpointAnnouncement {
             disclosure_key,
             issued_ms: now_ms,
             not_after_ms: now_ms.saturating_add(lifetime_ms),
-            signature: CompositeSignature {
-                ml_dsa: Vec::new(),
-                p256: Vec::new(),
-            },
+            signature: ValidatorSignature { ml_dsa: Vec::new() },
         };
         a.signature = signer.sign(ANNOUNCEMENT_DOMAIN, &announcement_message(&a))?;
         Ok(a)

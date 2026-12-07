@@ -30,10 +30,10 @@ export interface SubmitResult {
 /**
  * Certifications, ratings, operator policies and model provenance.
  *
- * Every record is signed by its author on their own TPM, Secure Enclave or
- * passkey before it reaches this client, and the node re-verifies each one, so
+ * Every record is signed by its author with their ML-DSA-65 key before it
+ * reaches this client, and the node re-verifies each one, so
  * submitting a record grants it nothing it cannot prove. Records are JSON
- * documents (W3C Verifiable Credential 2.0 shapes with an `ecdsa-jcs-2019`
+ * documents (W3C Verifiable Credential 2.0 shapes with an `mldsa65-jcs-2024`
  * proof) and are passed through unchanged.
  */
 export class TrustClient {

@@ -113,7 +113,7 @@ mod tests {
                 auto_approve: None,
                 credentials: Vec::new(),
             },
-            root: RootKind::Passkey,
+            root: RootKind::Human,
             version: 3,
             approval_digest: "ab".repeat(32),
             updated_at_ms: 1_800_000_000_000,

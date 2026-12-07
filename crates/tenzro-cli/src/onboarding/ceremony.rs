@@ -232,12 +232,13 @@ pub fn try_open_browser(url: &str) -> bool {
 pub struct CeremonyResult {
     /// The passkey credential id.
     pub credential_id: Vec<u8>,
-    /// The passkey's P-256 public key, raw `x || y`.
-    pub p256_xy: [u8; 64],
-    /// The ML-DSA-65 verifying key enrolled with the passkey.
-    pub ml_dsa_public_key: Vec<u8>,
-    /// The custody authorization: challenge id, assertion and ML-DSA-65
-    /// signature over the `enroll_passkey` challenge.
+    /// The account key: the ML-DSA-65 verifying key the wallet derives from
+    /// the passkey's PRF output.
+    pub account_public_key: Vec<u8>,
+    /// The SLH-DSA-SHAKE-192s verifying key enrolled with it.
+    pub slh_dsa_public_key: Vec<u8>,
+    /// The custody authorization: challenge id, credential id and the
+    /// signature of the keys being enrolled over the custody challenge.
     pub authorization: Value,
 }
 
@@ -245,8 +246,8 @@ pub struct CeremonyResult {
 struct CallbackPayload {
     state: String,
     credential_id_hex: String,
-    public_key_hex: String,
-    ml_dsa_public_key_hex: String,
+    account_public_key_hex: String,
+    slh_dsa_public_key_hex: String,
     client_data_json: String,
     attestation_object: String,
     authorization: Value,
@@ -255,28 +256,6 @@ struct CallbackPayload {
 fn unhex(field: &str, s: &str) -> Result<Vec<u8>, String> {
     hex::decode(s.trim().trim_start_matches("0x"))
         .map_err(|e| format!("`{field}` is not hex ({e})"))
-}
-
-/// Raw 64-byte `x || y` from a raw, SEC1 or SPKI P-256 public key.
-pub fn normalize_p256(bytes: &[u8]) -> Result<[u8; 64], String> {
-    // SubjectPublicKeyInfo header for an uncompressed prime256v1 key.
-    const SPKI_PREFIX: [u8; 26] = [
-        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
-        0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
-    ];
-    let raw: &[u8] = match bytes.len() {
-        64 => bytes,
-        65 if bytes[0] == 0x04 => &bytes[1..],
-        91 if bytes.starts_with(&SPKI_PREFIX) && bytes[26] == 0x04 => &bytes[27..],
-        n => {
-            return Err(format!(
-                "`public_key_hex` is {n} bytes; expected a P-256 key as raw x||y (64), SEC1 (65) or SPKI (91)"
-            ));
-        }
-    };
-    let mut xy = [0u8; 64];
-    xy.copy_from_slice(raw);
-    Ok(xy)
 }
 
 /// Validate a callback body against `session`. Returns the reason on refusal.
@@ -302,12 +281,21 @@ fn validate_payload(
             "`credential_id_hex` must be 1 to 1023 bytes".to_string()
         ));
     }
-    let p256_xy = normalize_p256(&unhex("public_key_hex", &payload.public_key_hex).map_err(bad)?)
-        .map_err(bad)?;
-    let ml_dsa_public_key =
-        unhex("ml_dsa_public_key_hex", &payload.ml_dsa_public_key_hex).map_err(bad)?;
-    if ml_dsa_public_key.is_empty() {
-        return Err(bad("`ml_dsa_public_key_hex` is empty".to_string()));
+    let account_public_key =
+        unhex("account_public_key_hex", &payload.account_public_key_hex).map_err(bad)?;
+    if account_public_key.len() != 1952 {
+        return Err(bad(format!(
+            "`account_public_key_hex` is {} bytes; an account key is a 1952-byte ML-DSA-65 key",
+            account_public_key.len()
+        )));
+    }
+    let slh_dsa_public_key =
+        unhex("slh_dsa_public_key_hex", &payload.slh_dsa_public_key_hex).map_err(bad)?;
+    if slh_dsa_public_key.len() != 48 {
+        return Err(bad(format!(
+            "`slh_dsa_public_key_hex` is {} bytes; an SLH-DSA-SHAKE-192s key is 48 bytes",
+            slh_dsa_public_key.len()
+        )));
     }
 
     // The registration must have been made for this ceremony: its
@@ -364,25 +352,28 @@ fn validate_payload(
                 .to_string(),
         ));
     }
-    let assertion = auth
-        .get("assertion")
-        .filter(|v| v.is_object())
-        .ok_or_else(|| bad("`authorization.assertion` is missing".to_string()))?;
-    let ml_sig = auth
-        .get("ml_dsa_signature_hex")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| bad("`authorization.ml_dsa_signature_hex` is missing".to_string()))?;
+    for leg in ["ml_dsa", "slh_dsa"] {
+        if !auth
+            .get("signature")
+            .and_then(|s| s.get(leg))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Err(bad(format!(
+                "`authorization.signature.{leg}` is missing: the keys being enrolled sign the \
+                 custody challenge with ML-DSA-65 and SLH-DSA"
+            )));
+        }
+    }
 
     Ok(CeremonyResult {
         credential_id,
-        p256_xy,
-        ml_dsa_public_key,
+        account_public_key,
+        slh_dsa_public_key,
         authorization: json!({
             "challenge_id": challenge_id,
             "credential_id_hex": hex::encode(&auth_cred),
-            "assertion": assertion,
-            "ml_dsa_signature_hex": ml_sig,
+            "signature": auth["signature"],
         }),
     })
 }
@@ -399,8 +390,8 @@ pub fn build_onboard_params(result: &CeremonyResult, display_name: &str) -> Valu
     json!({
         "display_name": display_name,
         "credential_id": hex::encode(&result.credential_id),
-        "public_key": hex::encode(result.p256_xy),
-        "ml_dsa_public_key_hex": hex::encode(&result.ml_dsa_public_key),
+        "public_key": hex::encode(&result.account_public_key),
+        "slh_dsa_public_key": hex::encode(&result.slh_dsa_public_key),
         "authorization": result.authorization,
     })
 }
@@ -724,15 +715,14 @@ pub(crate) mod tests {
         json!({
             "state": state,
             "credential_id_hex": "0a0b0c",
-            "public_key_hex": hex::encode([7u8; 64]),
-            "ml_dsa_public_key_hex": "aabbcc",
+            "account_public_key_hex": hex::encode([7u8; 1952]),
+            "slh_dsa_public_key_hex": hex::encode([8u8; 48]),
             "client_data_json": URL_SAFE_NO_PAD.encode(cdj.to_string()),
             "attestation_object": URL_SAFE_NO_PAD.encode([1u8, 2, 3]),
             "authorization": {
                 "challenge_id": "ch-1",
                 "credential_id_hex": "0a0b0c",
-                "assertion": { "authenticator_data": [1], "client_data_json": [2], "signature": [3], "user_handle": null },
-                "ml_dsa_signature_hex": "ddeeff",
+                "signature": { "ml_dsa": "ddeeff", "slh_dsa": "aabbcc" },
             },
         })
     }
@@ -771,7 +761,7 @@ pub(crate) mod tests {
         assert!(good.starts_with("HTTP/1.1 200"), "{good}");
         let result = waiter.await.unwrap().unwrap();
         assert_eq!(result.credential_id, vec![0x0a, 0x0b, 0x0c]);
-        assert_eq!(result.p256_xy, [7u8; 64]);
+        assert_eq!(result.account_public_key, vec![7u8; 1952]);
     }
 
     #[tokio::test]
@@ -785,9 +775,19 @@ pub(crate) mod tests {
         let not_json = post(port, "{not json", None).await;
         assert!(not_json.starts_with("HTTP/1.1 400"), "{not_json}");
         let mut p = payload(&session, &session.state);
-        p["public_key_hex"] = json!("zz");
+        p["account_public_key_hex"] = json!("zz");
         let bad_key = post(port, &p.to_string(), None).await;
         assert!(bad_key.starts_with("HTTP/1.1 400"), "{bad_key}");
+        // A P-256 key is no account key.
+        let mut p = payload(&session, &session.state);
+        p["account_public_key_hex"] = json!(hex::encode([7u8; 64]));
+        let p256_key = post(port, &p.to_string(), None).await;
+        assert!(p256_key.starts_with("HTTP/1.1 400"), "{p256_key}");
+        // An identity root without its SLH-DSA key is refused.
+        let mut p = payload(&session, &session.state);
+        p["slh_dsa_public_key_hex"] = json!("");
+        let no_slh_dsa = post(port, &p.to_string(), None).await;
+        assert!(no_slh_dsa.starts_with("HTTP/1.1 400"), "{no_slh_dsa}");
         let mut p = payload(&session, &session.state);
         p["authorization"]["credential_id_hex"] = json!("ffff");
         let wrong_cred = post(port, &p.to_string(), None).await;
@@ -884,10 +884,11 @@ pub(crate) mod tests {
         let p = build_onboard_params(&result, "Ada");
         assert_eq!(p["display_name"], "Ada");
         assert_eq!(p["credential_id"], "0a0b0c");
-        assert_eq!(p["public_key"], hex::encode([7u8; 64]));
-        assert_eq!(p["ml_dsa_public_key_hex"], "aabbcc");
+        assert_eq!(p["public_key"], hex::encode([7u8; 1952]));
+        assert_eq!(p["slh_dsa_public_key"], hex::encode([8u8; 48]));
         assert_eq!(p["authorization"]["challenge_id"], "ch-1");
-        assert_eq!(p["authorization"]["ml_dsa_signature_hex"], "ddeeff");
+        assert_eq!(p["authorization"]["signature"]["ml_dsa"], "ddeeff");
+        assert_eq!(p["authorization"]["signature"]["slh_dsa"], "aabbcc");
     }
 
     #[test]
@@ -907,22 +908,6 @@ pub(crate) mod tests {
         assert!(u.contains("callback=http%3A%2F%2F127.0.0.1%3A4321%2Fcallback"));
         assert!(u.contains("rpc=https%3A%2F%2Frpc.tenzro.com"));
         assert!(u.ends_with("name=A%20B"));
-    }
-
-    #[test]
-    fn p256_forms_normalize() {
-        let xy = [9u8; 64];
-        let mut sec1 = vec![4u8];
-        sec1.extend_from_slice(&xy);
-        let mut spki = vec![
-            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
-            0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
-        ];
-        spki.extend_from_slice(&sec1);
-        assert_eq!(normalize_p256(&xy).unwrap(), xy);
-        assert_eq!(normalize_p256(&sec1).unwrap(), xy);
-        assert_eq!(normalize_p256(&spki).unwrap(), xy);
-        assert!(normalize_p256(&[1, 2, 3]).is_err());
     }
 
     #[test]

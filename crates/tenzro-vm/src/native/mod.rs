@@ -72,7 +72,7 @@ pub use staking::{
 mod zk_registry;
 pub use zk_registry::{SELECTOR_ZK_ATTEST, zk_attest_gas};
 
-use tenzro_settlement::escrow::{EscrowAccount, EscrowStatus, verify_release_conditions};
+use tenzro_settlement::escrow::{EscrowAccount, EscrowStatus, Refusal, verify_release_conditions};
 use tenzro_types::asset::AssetId;
 use tenzro_types::kill_switch::{KillSwitchAction, KillSwitchReceipt};
 use tenzro_types::primitives::{Address, BlockHeight, Timestamp};
@@ -643,7 +643,7 @@ const GAS_VALIDATOR_REGISTER: u64 = 150_000;
 const GAS_VALIDATOR_ROTATE_KEY: u64 = 150_000;
 const GAS_VALIDATOR_EXIT: u64 = 80_000;
 const GAS_VALIDATOR_UPDATE_METADATA: u64 = 50_000;
-// Two composite signature verifications over checkpoint bodies, plus the
+// Two ML-DSA signature verifications over checkpoint bodies, plus the
 // bond, vault and replay-marker writes.
 const GAS_CHECKPOINT_EQUIVOCATION: u64 = 150_000;
 // The epoch's vote tally and the pending-payment queue, both rewritten.
@@ -1735,15 +1735,7 @@ impl NativeExecutor {
             let outcome = crate::governance::decide_guarded(&proposal, &tally, now_ms, loosens)
                 .map_err(|e| VmError::InvalidTransaction(e.to_string()))?;
             if outcome != ProposalStatus::Passed {
-                let reason = if loosens && proposal.outcome(&tally) == ProposalStatus::Passed {
-                    format!(
-                        "it loosens an economic safety bound, which needs yes votes of {} bps \
-                         of all eligible stake",
-                        proposal.rules.large_spend_approval_bps
-                    )
-                } else {
-                    tally.failure_reason(proposal.track, &proposal.rules)
-                };
+                let reason = proposal.rejection_reason(&tally, loosens);
                 return Err(VmError::InvalidTransaction(format!(
                     "proposal {proposal_id} did not pass: {reason}"
                 )));
@@ -4919,15 +4911,13 @@ impl NativeExecutor {
             })?;
 
         // The consensus key is admitted only with proof that the registrant
-        // holds it: a composite signature by that key over this validator's
-        // address, both key legs and its node key, and the node key's own
-        // signature over the same. Without them anyone could register
-        // someone else's key and have its signatures counted for them.
-        let key = tenzro_consensus::ValidatorPublicKey::new(
-            payload.ml_dsa_pubkey.clone(),
-            payload.p256_pubkey.clone(),
-        )
-        .map_err(|e| VmError::InvalidTransaction(format!("consensus key: {e}")))?;
+        // holds it: the key's ML-DSA signature over this validator's address,
+        // the key and its node key, the validator's SLH-DSA signature over
+        // the same message, and the node key's own signature over it. A
+        // registration is a root object: without both the ML-DSA and the
+        // SLH-DSA signature it is refused.
+        let key = tenzro_consensus::ValidatorPublicKey::new(payload.ml_dsa_pubkey.clone())
+            .map_err(|e| VmError::InvalidTransaction(format!("consensus key: {e}")))?;
         if !staking::scheme_admitted(state, key.scheme()) {
             return Err(VmError::InvalidTransaction(format!(
                 "consensus key: governance does not admit keys of scheme {:?}",
@@ -4942,6 +4932,19 @@ impl NativeExecutor {
         )
         .map_err(|e| {
             VmError::InvalidTransaction(format!("consensus key proof of possession: {e}"))
+        })?;
+        tenzro_crypto::slh_dsa::slh_dsa_verify(
+            &payload.slh_dsa_pubkey,
+            tenzro_crypto::account_signature::LABEL_SLH_DSA,
+            &tenzro_consensus::validator_key::registration_message(
+                &tx.from,
+                &key,
+                &payload.node_key,
+            ),
+            &payload.slh_dsa_proof,
+        )
+        .map_err(|e| {
+            VmError::InvalidTransaction(format!("SLH-DSA signature over the registration: {e}"))
         })?;
         tenzro_consensus::validator_key::verify_node_key_registration(
             &tx.from,
@@ -5035,12 +5038,12 @@ impl NativeExecutor {
         state.set_nonce(&tx.from, old_nonce + 1);
 
         // Log layout: `from(32) || stake_le(16) || node_key(32) ||
-        //              p256_pubkey(65) || ml_dsa_pubkey_len_le(4) || ml_dsa_pubkey ||
+        //              slh_dsa_pubkey(48) || ml_dsa_pubkey_len_le(4) || ml_dsa_pubkey ||
         //              withdrawal(32) || metadata_uri_len_le(4) || metadata_uri`
         let mut log_data = Vec::with_capacity(
             32 + 16
                 + 32
-                + 65
+                + payload.slh_dsa_pubkey.len()
                 + 4
                 + payload.ml_dsa_pubkey.len()
                 + 32
@@ -5050,7 +5053,7 @@ impl NativeExecutor {
         log_data.extend_from_slice(&tx.from);
         log_data.extend_from_slice(&payload.self_stake.to_le_bytes());
         log_data.extend_from_slice(&payload.node_key);
-        log_data.extend_from_slice(&payload.p256_pubkey);
+        log_data.extend_from_slice(&payload.slh_dsa_pubkey);
         log_data.extend_from_slice(&(payload.ml_dsa_pubkey.len() as u32).to_le_bytes());
         log_data.extend_from_slice(&payload.ml_dsa_pubkey);
         log_data.extend_from_slice(payload.withdrawal_address.as_bytes());
@@ -5116,8 +5119,7 @@ impl NativeExecutor {
     /// proof, not an accusation. One offence is recorded once: the marker is
     /// keyed by the key's fingerprint, the epoch and the index.
     ///
-    /// Log layout: `epoch_be(8) || index_be(8) || p256_pubkey(65) ||
-    /// ml_dsa_pubkey`.
+    /// Log layout: `epoch_be(8) || index_be(8) || ml_dsa_pubkey`.
     fn execute_checkpoint_equivocation(
         &self,
         tx: &VmTransaction,
@@ -5168,10 +5170,9 @@ impl NativeExecutor {
         let old_nonce = state.get_nonce(&tx.from);
         state.set_nonce(&tx.from, old_nonce + 1);
 
-        let mut log_data = Vec::with_capacity(16 + 65 + evidence.public_key.ml_dsa.len());
+        let mut log_data = Vec::with_capacity(16 + evidence.public_key.ml_dsa.len());
         log_data.extend_from_slice(&epoch.to_be_bytes());
         log_data.extend_from_slice(&index.to_be_bytes());
-        log_data.extend_from_slice(&evidence.public_key.p256);
         log_data.extend_from_slice(&evidence.public_key.ml_dsa);
         let log = Log::new(
             SYSTEM_ADDRESS.to_vec(),
@@ -5878,14 +5879,11 @@ impl NativeExecutor {
         // that key. Derivation alone would let anyone who has read a public
         // key register its owner's DID first and choose the wallet the record
         // pays to.
-        let controller_xy = match payload.controller_pubkey.as_slice() {
-            [0x04, xy @ ..] if xy.len() == 64 => xy,
-            other => other,
-        };
-        let enrolled_pq = crate::account_keys::enrolled_pq_key(&*state, controller_xy);
+        let controller_key = payload.controller_pubkey.as_slice();
+        let enrolled_slh_dsa = crate::account_keys::enrolled_slh_dsa_key(&*state, controller_key);
         if !tenzro_tee::identity_evidence::registration_is_authorized(
             &payload,
-            enrolled_pq.as_deref(),
+            enrolled_slh_dsa.as_deref(),
         ) {
             return Err(VmError::InvalidTransaction(format!(
                 "identity DID '{}' is not authorized by its controller key",
@@ -5965,28 +5963,28 @@ impl NativeExecutor {
             wallet_index_value.clone(),
         );
 
-        // The ML-DSA-65 key the proof's leg verified against becomes the key
+        // The SLH-DSA key the proof's leg verified against becomes the key
         // enrolled for the controller, so every later approval by it must
         // carry both legs.
         let mut enrolment_changes = Vec::new();
         let mut enrolment_log = None;
-        if let Some(pq) = tenzro_tee::identity_evidence::registration_enrolled_pq_key(
+        if let Some(slh_dsa) = tenzro_tee::identity_evidence::registration_enrolled_slh_dsa_key(
             &payload,
-            enrolled_pq.as_deref(),
+            enrolled_slh_dsa.as_deref(),
         ) {
-            crate::account_keys::set_enrolled_pq_key(
+            crate::account_keys::set_enrolled_slh_dsa_key(
                 state,
-                controller_xy,
-                pq.to_vec(),
+                controller_key,
+                slh_dsa.to_vec(),
                 &mut enrolment_changes,
             );
             enrolment_log = Some(Log::new(
                 SYSTEM_ADDRESS.to_vec(),
                 vec![
-                    crate::account_keys::PQ_KEY_ENROLLED_TOPIC.to_vec(),
-                    tenzro_crypto::composite::account_slot(controller_xy).to_vec(),
+                    crate::account_keys::SLH_DSA_KEY_ENROLLED_TOPIC.to_vec(),
+                    tenzro_crypto::account_signature::account_slot(controller_key).to_vec(),
                 ],
-                pq.to_vec(),
+                slh_dsa.to_vec(),
             ));
         }
 
@@ -6179,8 +6177,9 @@ impl NativeExecutor {
 
     /// Replaces the sender's consensus key from the next epoch boundary:
     /// the new key must prove possession over the registration message for
-    /// the sender and its registered node key, be of a scheme governance
-    /// admits, and be registered to no one. The old key stays indexed to the
+    /// the sender and its registered node key, the validator's registered
+    /// SLH-DSA key must sign the same message, and the new key must be of a
+    /// scheme governance admits and registered to no one. The old key stays indexed to the
     /// sender, so evidence against it still reaches the bond.
     async fn execute_validator_rotate_key(
         &self,
@@ -6192,8 +6191,8 @@ impl NativeExecutor {
         #[derive(serde::Deserialize)]
         struct Rotation {
             ml_dsa_pubkey: Vec<u8>,
-            p256_pubkey: Vec<u8>,
             proof_of_possession: Vec<u8>,
+            slh_dsa_signature: Vec<u8>,
         }
         let refuse = |m: String| VmError::InvalidTransaction(format!("ValidatorRotateKey: {m}"));
         let rotation: Rotation = serde_json::from_slice(&tx.data[4..])
@@ -6208,11 +6207,8 @@ impl NativeExecutor {
         if staking::bonded_stake_of(state, &tx.from) == 0 {
             return Err(refuse("the sender has no bond".into()));
         }
-        let key = tenzro_consensus::ValidatorPublicKey::new(
-            rotation.ml_dsa_pubkey.clone(),
-            rotation.p256_pubkey.clone(),
-        )
-        .map_err(|e| refuse(format!("consensus key: {e}")))?;
+        let key = tenzro_consensus::ValidatorPublicKey::new(rotation.ml_dsa_pubkey.clone())
+            .map_err(|e| refuse(format!("consensus key: {e}")))?;
         if !staking::scheme_admitted(state, key.scheme()) {
             return Err(refuse(format!(
                 "governance does not admit keys of scheme {:?}",
@@ -6229,6 +6225,17 @@ impl NativeExecutor {
             &rotation.proof_of_possession,
         )
         .map_err(|e| refuse(format!("proof of possession: {e}")))?;
+        tenzro_crypto::slh_dsa::slh_dsa_verify(
+            &registered.slh_dsa_pubkey,
+            tenzro_crypto::account_signature::LABEL_SLH_DSA,
+            &tenzro_consensus::validator_key::registration_message(
+                &tx.from,
+                &key,
+                &registered.node_key,
+            ),
+            &rotation.slh_dsa_signature,
+        )
+        .map_err(|e| refuse(format!("SLH-DSA signature by the registered key: {e}")))?;
 
         let gas_cost = tx
             .gas_price
@@ -6247,7 +6254,6 @@ impl NativeExecutor {
         let mut record: serde_json::Value = serde_json::from_slice(&marker)
             .map_err(|e| refuse(format!("registration record: {e}")))?;
         record["ml_dsa_pubkey"] = serde_json::json!(rotation.ml_dsa_pubkey);
-        record["p256_pubkey"] = serde_json::json!(rotation.p256_pubkey);
         state.set_storage(
             &SYSTEM_ADDRESS,
             marker_key.as_bytes(),
@@ -6258,7 +6264,7 @@ impl NativeExecutor {
         let log = Log::new(
             SYSTEM_ADDRESS.to_vec(),
             vec![VALIDATOR_KEY_ROTATION_TOPIC.to_vec()],
-            validator_key_rotation_log(&tx.from, &rotation.ml_dsa_pubkey, &rotation.p256_pubkey),
+            validator_key_rotation_log(&tx.from, &rotation.ml_dsa_pubkey),
         );
         Ok(ExecutionResult::success(
             gas_meter.final_used(),
@@ -6454,22 +6460,25 @@ struct RefundEscrowPayload {
 
 /// JSON payload decoded from `tx.data[4..]` for `RegisterValidator`.
 ///
-/// `ml_dsa_pubkey` (1952 bytes, FIPS 204) and `p256_pubkey` (65-byte
-/// uncompressed SEC1) are the two legs of the validator's hardware-held
-/// composite consensus key; `node_key` is the node's Ed25519 key;
-/// `proof_of_possession` is the consensus key's composite signature over the
-/// registration and `node_key_proof` the node key's Ed25519 signature over
-/// it. `vrf_key` is the separate key the validator's VRF proofs verify
+/// `ml_dsa_pubkey` (1952 bytes, FIPS 204) is the validator's consensus key
+/// and `slh_dsa_pubkey` (48 bytes, FIPS 205) the key that signs its
+/// registration and any later change of consensus key; `node_key` is the
+/// node's Ed25519 transport key (the network library's format, not
+/// authority). `proof_of_possession` is the consensus key's ML-DSA signature
+/// over the registration, `slh_dsa_proof` the SLH-DSA key's signature over
+/// the same message, and `node_key_proof` the node key's Ed25519 signature
+/// over it. `vrf_key` is the separate key the validator's VRF proofs verify
 /// under, and `vrf_key_proof` its VRF proof over the registration.
 /// `withdrawal_address` is the `Address` rewards/return-of-stake settle to.
 /// `metadata_uri` is an optional ≤256-byte off-chain pointer (e.g. moniker,
 /// website, contact).
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct ValidatorRegisterPayload {
     ml_dsa_pubkey: Vec<u8>,
-    p256_pubkey: Vec<u8>,
+    slh_dsa_pubkey: Vec<u8>,
     node_key: [u8; 32],
     proof_of_possession: Vec<u8>,
+    slh_dsa_proof: Vec<u8>,
     node_key_proof: Vec<u8>,
     vrf_key: [u8; 32],
     vrf_key_proof: Vec<u8>,
@@ -6477,6 +6486,59 @@ struct ValidatorRegisterPayload {
     self_stake: u128,
     #[serde(default)]
     metadata_uri: String,
+}
+
+/// The registration of a genesis validator, whose proofs the reader of the
+/// genesis file has verified. Its rewards and returned stake settle to its
+/// own account.
+#[derive(Debug, Clone)]
+pub struct GenesisValidatorRegistration {
+    /// The validator account.
+    pub address: [u8; 32],
+    /// Its ML-DSA consensus key.
+    pub ml_dsa_pubkey: Vec<u8>,
+    /// Its SLH-DSA-SHAKE-192s key (48 bytes), which signs any later change
+    /// of the consensus key.
+    pub slh_dsa_pubkey: Vec<u8>,
+    /// Its node key: the Ed25519 transport key, not authority.
+    pub node_key: [u8; 32],
+    /// The consensus key's signature over the registration.
+    pub proof_of_possession: Vec<u8>,
+    /// The SLH-DSA key's signature over the registration.
+    pub slh_dsa_proof: Vec<u8>,
+    /// The node key's signature over the registration.
+    pub node_key_proof: Vec<u8>,
+    /// Its VRF key.
+    pub vrf_key: [u8; 32],
+    /// The VRF key's proof over the registration.
+    pub vrf_key_proof: Vec<u8>,
+    /// Its bonded stake in base units.
+    pub self_stake: u128,
+}
+
+impl GenesisValidatorRegistration {
+    /// The storage entry `(key, value)` under [`SYSTEM_ADDRESS`] that
+    /// records the registration, in the form a `RegisterValidator`
+    /// transaction leaves.
+    pub fn storage_entry(&self) -> (Vec<u8>, Vec<u8>) {
+        let record = ValidatorRegisterPayload {
+            ml_dsa_pubkey: self.ml_dsa_pubkey.clone(),
+            slh_dsa_pubkey: self.slh_dsa_pubkey.clone(),
+            node_key: self.node_key,
+            proof_of_possession: self.proof_of_possession.clone(),
+            slh_dsa_proof: self.slh_dsa_proof.clone(),
+            node_key_proof: self.node_key_proof.clone(),
+            vrf_key: self.vrf_key,
+            vrf_key_proof: self.vrf_key_proof.clone(),
+            withdrawal_address: Address::new(self.address),
+            self_stake: self.self_stake,
+            metadata_uri: String::new(),
+        };
+        (
+            format!("validator_register:{}", hex::encode(self.address)).into_bytes(),
+            serde_json::to_vec(&record).expect("a registration record is JSON-safe"),
+        )
+    }
 }
 
 /// The validator account a `ValidatorExit` log names: its data is the
@@ -6489,25 +6551,20 @@ pub fn validator_exit_log_account(data: &[u8]) -> Option<&[u8]> {
 }
 
 /// The data of a `ValidatorKeyRotation` log: the account's length and the
-/// account, the ML-DSA leg's length (u32 LE) and the leg, then the ECDSA leg.
-pub fn validator_key_rotation_log(account: &[u8], ml_dsa: &[u8], ecdsa: &[u8]) -> Vec<u8> {
-    let mut d = Vec::with_capacity(1 + account.len() + 4 + ml_dsa.len() + ecdsa.len());
+/// account, then the new ML-DSA key.
+pub fn validator_key_rotation_log(account: &[u8], ml_dsa: &[u8]) -> Vec<u8> {
+    let mut d = Vec::with_capacity(1 + account.len() + ml_dsa.len());
     d.push(account.len() as u8);
     d.extend_from_slice(account);
-    d.extend_from_slice(&(ml_dsa.len() as u32).to_le_bytes());
     d.extend_from_slice(ml_dsa);
-    d.extend_from_slice(ecdsa);
     d
 }
 
-/// The account, ML-DSA leg and ECDSA leg a `ValidatorKeyRotation` log names.
-pub fn decode_validator_key_rotation_log(data: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+/// The account and ML-DSA key a `ValidatorKeyRotation` log names.
+pub fn decode_validator_key_rotation_log(data: &[u8]) -> Option<(&[u8], &[u8])> {
     let (&n, rest) = data.split_first()?;
     let account = rest.get(..n as usize)?;
-    let rest = &rest[n as usize..];
-    let len = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
-    let ml_dsa = rest.get(4..4 + len)?;
-    Some((account, ml_dsa, &rest[4 + len..]))
+    Some((account, &rest[n as usize..]))
 }
 
 /// The withdrawal address `validator` named when it registered.
@@ -6540,13 +6597,12 @@ fn identity_storage_key(did: &str) -> Vec<u8> {
     tenzro_types::identity::identity_slot(did).into_bytes()
 }
 
-/// The hardware identity key `did` registered on chain: its P-256 point, with
-/// its ML-DSA-65 key when it enrolled one. Refused when the DID has no
-/// identity or its key is not a hardware P-256 key.
+/// The identity key `did` registered on chain: its ML-DSA-65 key. Refused
+/// when the DID has no identity or its key is not an ML-DSA-65 key.
 pub(crate) fn registered_identity_key(
     state: &dyn VmState,
     did: &str,
-) -> Result<tenzro_crypto::CompositePublicKey> {
+) -> Result<tenzro_crypto::AccountPublicKey> {
     let refuse = |m: String| VmError::InvalidTransaction(m);
     let record: tenzro_types::identity::RegisterIdentityPayload = state
         .get_storage(&SYSTEM_ADDRESS, &identity_storage_key(did))
@@ -6557,7 +6613,6 @@ pub(crate) fn registered_identity_key(
         did,
         &record.controller_pubkey,
         &record.key_type,
-        &record.pq_verifying_key,
     )
     .map_err(refuse)
 }
@@ -8762,7 +8817,7 @@ fn require_bond_poster(
     if agent_did == controller_did {
         let derives = tx.public_key.as_deref().is_some_and(|key| {
             let sec1 = [&[0x04u8][..], key].concat();
-            tenzro_crypto::composite::controls_account(key, &tx.from)
+            tenzro_crypto::account_signature::controls_account(key, &tx.from)
                 && (tenzro_types::did_derivation::machine_did(key) == agent_did
                     || tenzro_types::did_derivation::machine_did(&sec1) == agent_did)
         });
@@ -8973,6 +9028,14 @@ pub(crate) fn record_escrow_owed(
         owed,
     );
     Ok(())
+}
+
+/// A refusal none of a transition's own conditions explains: the escrow
+/// record holds numbers no transition leaves behind.
+pub(crate) fn unsound_escrow(escrow_id_hex: &str, refusal: Refusal) -> VmError {
+    VmError::Internal(format!(
+        "escrow {escrow_id_hex} record is unsound: {refusal:?}"
+    ))
 }
 
 fn write_escrow_record(
@@ -9190,18 +9253,19 @@ pub(crate) fn release_escrow(
             }
         )));
     }
-    if escrow.status != EscrowStatus::Funded {
-        return Err(VmError::InvalidTransaction(format!(
-            "Escrow {} is not in Funded state ({:?})",
-            escrow_id_hex, escrow.status
-        )));
-    }
-    if now_ms > escrow.expires_at.0 {
-        return Err(VmError::InvalidTransaction(format!(
-            "Escrow {} has expired",
-            escrow_id_hex
-        )));
-    }
+    let step = escrow
+        .position()
+        .release(now_ms)
+        .map_err(|refusal| match refusal {
+            Refusal::NotFunded => VmError::InvalidTransaction(format!(
+                "Escrow {} is not in Funded state ({:?})",
+                escrow_id_hex, escrow.status
+            )),
+            Refusal::Expired => {
+                VmError::InvalidTransaction(format!("Escrow {} has expired", escrow_id_hex))
+            }
+            other => unsound_escrow(escrow_id_hex, other),
+        })?;
     // A custom condition is free text no validator can check: once the rule
     // is live no proof releases an escrow under one, and its payer refunds
     // it.
@@ -9242,7 +9306,7 @@ pub(crate) fn release_escrow(
         }
     }
 
-    let remaining = escrow.amount - escrow.claimed;
+    let remaining = step.to_payee;
     let payee_bytes = escrow.payee.as_bytes().to_vec();
     let mut changes = Vec::new();
     let earning = payment_settlement::escrow_earning(&*state, &payee_bytes, false, None);
@@ -9257,8 +9321,7 @@ pub(crate) fn release_escrow(
         &mut changes,
     )?;
     economy::count_settlement(state, 1, &mut changes)?;
-    escrow.claimed = escrow.amount;
-    escrow.status = EscrowStatus::Released;
+    escrow.settle(&step);
     changes.push(write_escrow_record(
         state,
         &storage_key,
@@ -9307,20 +9370,22 @@ pub(crate) fn refund_escrow(
             "EscrowUnauthorized: only payer can refund".to_string(),
         ));
     }
-    if escrow.status != EscrowStatus::Funded {
-        return Err(VmError::InvalidTransaction(format!(
-            "Escrow {} is not in Funded state ({:?})",
-            escrow.escrow_id, escrow.status
-        )));
-    }
     let streamed = payment_settlement::stream_due(&*state, &escrow, now_ms, true);
-    if streamed.is_none() && now_ms <= escrow.expires_at.0 {
-        return Err(VmError::InvalidTransaction(
-            "EscrowNotExpired: refund disallowed before expiry".to_string(),
-        ));
-    }
-    let accrued = streamed.unwrap_or(0);
-    let remaining = escrow.amount - escrow.claimed - accrued;
+    let step = escrow
+        .position()
+        .refund(now_ms, streamed)
+        .map_err(|refusal| match refusal {
+            Refusal::NotFunded => VmError::InvalidTransaction(format!(
+                "Escrow {} is not in Funded state ({:?})",
+                escrow.escrow_id, escrow.status
+            )),
+            Refusal::NotExpired => VmError::InvalidTransaction(
+                "EscrowNotExpired: refund disallowed before expiry".to_string(),
+            ),
+            other => unsound_escrow(&escrow.escrow_id, other),
+        })?;
+    let accrued = step.to_payee;
+    let remaining = step.to_payer;
     let mut changes = Vec::new();
     let mut burned = 0u128;
     if accrued > 0 {
@@ -9340,7 +9405,6 @@ pub(crate) fn refund_escrow(
         )?;
         economy::count_settlement(state, 1, &mut changes)?;
         burned = settled.burned;
-        escrow.claimed += accrued;
     }
     let payer_bytes = escrow.payer.as_bytes().to_vec();
     release_from_vault(
@@ -9352,7 +9416,7 @@ pub(crate) fn refund_escrow(
         now_ms,
         &mut changes,
     )?;
-    escrow.status = EscrowStatus::Refunded;
+    escrow.settle(&step);
     changes.push(write_escrow_record(
         state,
         &storage_key,
@@ -13142,10 +13206,9 @@ mod tests {
 
     // ---- Validator staking (register escrow / exit refund) tests -------------
 
-    /// A software composite key standing in for a validator's hardware key.
+    /// A software ML-DSA-65 key standing in for a validator's hardware key.
     struct TestConsensusKey {
         ml_dsa: ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa65>,
-        p256: p256::ecdsa::SigningKey,
         public: tenzro_consensus::ValidatorPublicKey,
     }
 
@@ -13153,22 +13216,11 @@ mod tests {
         fn new(seed: u8) -> Self {
             let ml_dsa =
                 ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa65>::from_seed(&[seed; 32].into());
-            let mut s = [seed; 32];
-            s[0] = 1;
-            let p256 = p256::ecdsa::SigningKey::from_slice(&s).unwrap();
             let public = tenzro_consensus::ValidatorPublicKey::new(
                 ml_dsa.verifying_key().encode().to_vec(),
-                p256.verifying_key()
-                    .to_sec1_point(false)
-                    .as_bytes()
-                    .to_vec(),
             )
             .unwrap();
-            Self {
-                ml_dsa,
-                p256,
-                public,
-            }
+            Self { ml_dsa, public }
         }
     }
 
@@ -13180,20 +13232,15 @@ mod tests {
             &self,
             domain: &[u8],
             message: &[u8],
-        ) -> tenzro_consensus::Result<tenzro_consensus::CompositeSignature> {
-            use p256::ecdsa::signature::hazmat::PrehashSigner;
-            use sha2::Digest;
+        ) -> tenzro_consensus::Result<tenzro_consensus::ValidatorSignature> {
             let rep =
                 tenzro_consensus::validator_key::message_representative(domain, message).unwrap();
             let ml = self
                 .ml_dsa
                 .sign_deterministic(&rep, tenzro_consensus::validator_key::ml_dsa_context())
                 .unwrap();
-            let digest: [u8; 32] = sha2::Sha256::digest(&rep).into();
-            let ec: p256::ecdsa::Signature = self.p256.sign_prehash(&digest).unwrap();
-            Ok(tenzro_consensus::CompositeSignature {
+            Ok(tenzro_consensus::ValidatorSignature {
                 ml_dsa: ml.encode().to_vec(),
-                p256: ec.to_bytes().to_vec(),
             })
         }
     }
@@ -13221,6 +13268,35 @@ mod tests {
                 .finalize()
                 .into(),
         )
+    }
+
+    /// The SLH-DSA-SHAKE-192s key the test validator `from` registers with.
+    fn validator_slh_dsa_key(from: &[u8]) -> tenzro_crypto::slh_dsa::SlhDsaSigningKey {
+        use tenzro_crypto::slh_dsa::SLH_DSA_SEED_LEN;
+        let seed = |tag: u8| -> [u8; SLH_DSA_SEED_LEN] {
+            let mut s = [tag; SLH_DSA_SEED_LEN];
+            for (dst, src) in s[1..].iter_mut().zip(from) {
+                *dst = *src;
+            }
+            s
+        };
+        tenzro_crypto::slh_dsa::SlhDsaSigningKey::from_seeds(&seed(1), &seed(2), &seed(3))
+    }
+
+    /// The SLH-DSA signature of `signer` over the registration of `key` and
+    /// `node_key` for the account `from`.
+    fn slh_dsa_registration_proof(
+        signer: &tenzro_crypto::slh_dsa::SlhDsaSigningKey,
+        from: &[u8],
+        key: &tenzro_consensus::ValidatorPublicKey,
+        node_key: &[u8; 32],
+    ) -> Vec<u8> {
+        signer
+            .sign(
+                tenzro_crypto::account_signature::LABEL_SLH_DSA,
+                &tenzro_consensus::validator_key::registration_message(from, key, node_key),
+            )
+            .unwrap()
     }
 
     /// Registers `key` and `node`'s key from `from`, with the consensus
@@ -13261,7 +13337,13 @@ mod tests {
         .unwrap();
         let payload = serde_json::json!({
             "ml_dsa_pubkey": key.public_key().ml_dsa,
-            "p256_pubkey": key.public_key().p256,
+            "slh_dsa_pubkey": validator_slh_dsa_key(from).verifying_key_bytes().to_vec(),
+            "slh_dsa_proof": slh_dsa_registration_proof(
+                &validator_slh_dsa_key(from),
+                from,
+                key.public_key(),
+                &node_key,
+            ),
             "node_key": node_key,
             "proof_of_possession": proof,
             "node_key_proof": node_key_proof,
@@ -13315,8 +13397,8 @@ mod tests {
         for seed in [41u8, 42] {
             state.set_balance(&account(seed), 10_000_000_000_000_000_000);
         }
-        let new_key = SoftwareTestSigner::from_seed_with_scheme(41, SignatureScheme::MlDsa87P384);
-        assert_eq!(new_key.public_key().scheme(), SignatureScheme::MlDsa87P384);
+        let new_key = SoftwareTestSigner::from_seed_with_scheme(41, SignatureScheme::MlDsa87);
+        assert_eq!(new_key.public_key().scheme(), SignatureScheme::MlDsa87);
         let r = executor
             .execute_transaction(&register(41, &new_key, 0), &mut state)
             .await;
@@ -13403,7 +13485,7 @@ mod tests {
             node.public_key().as_bytes().try_into().unwrap()
         };
 
-        let new = SoftwareTestSigner::from_seed_with_scheme(53, SignatureScheme::MlDsa87P384);
+        let new = SoftwareTestSigner::from_seed_with_scheme(53, SignatureScheme::MlDsa87);
         let rotate = |who: &[u8], key: &SoftwareTestSigner, prover: &SoftwareTestSigner| {
             let proof = tenzro_consensus::validator_key::prove_registration(prover, who, &node_key)
                 .unwrap();
@@ -13411,8 +13493,13 @@ mod tests {
             d.extend(
                 serde_json::to_vec(&serde_json::json!({
                     "ml_dsa_pubkey": key.public_key().ml_dsa,
-                    "p256_pubkey": key.public_key().p256,
                     "proof_of_possession": proof,
+                    "slh_dsa_signature": slh_dsa_registration_proof(
+                        &validator_slh_dsa_key(who),
+                        who,
+                        key.public_key(),
+                        &node_key,
+                    ),
                 }))
                 .unwrap(),
             );
@@ -13435,6 +13522,28 @@ mod tests {
             )
             .await;
         assert!(!ok(&r), "a proof made by another key");
+        // A key change is a root object: it carries the SLH-DSA signature of
+        // the key the validator registered with.
+        let good = rotate(&from, &new, &new);
+        for slh_dsa_signature in [
+            Vec::new(),
+            slh_dsa_registration_proof(
+                &validator_slh_dsa_key(&account(stranger)),
+                &from,
+                new.public_key(),
+                &node_key,
+            ),
+        ] {
+            let mut payload: serde_json::Value = serde_json::from_slice(&good[4..]).unwrap();
+            assert!(payload["slh_dsa_signature"].is_array());
+            payload["slh_dsa_signature"] = serde_json::json!(slh_dsa_signature);
+            let mut d = SELECTOR_VALIDATOR_ROTATE_KEY.to_vec();
+            d.extend(serde_json::to_vec(&payload).unwrap());
+            let r = executor
+                .execute_transaction(&call(&from, d, n(&state, &from)), &mut state)
+                .await;
+            assert!(!ok(&r), "without the registered SLH-DSA key's signature");
+        }
         let r = executor
             .execute_transaction(
                 &call(
@@ -13464,14 +13573,9 @@ mod tests {
                     .is_some_and(|t| t == VALIDATOR_KEY_ROTATION_TOPIC)
             })
             .expect("a rotation log");
-        let (who, ml, ec) = decode_validator_key_rotation_log(&log.data).unwrap();
         assert_eq!(
-            (who, ml, ec),
-            (
-                from.as_slice(),
-                new.public_key().ml_dsa.as_slice(),
-                new.public_key().p256.as_slice()
-            )
+            decode_validator_key_rotation_log(&log.data).unwrap(),
+            (from.as_slice(), new.public_key().ml_dsa.as_slice())
         );
         for key in [&old, &new] {
             assert_eq!(
@@ -13553,6 +13657,94 @@ mod tests {
                 "no registration marker is written"
             );
         }
+    }
+
+    /// A validator registration is a root object: without a valid SLH-DSA
+    /// signature beside the ML-DSA-65 proof of possession it is refused.
+    #[tokio::test]
+    async fn a_validator_registration_without_a_valid_slh_dsa_signature_is_refused() {
+        let executor = NativeExecutor::new(VmConfig::default()).unwrap();
+        let from = account(0x42);
+        let key = TestConsensusKey::new(3);
+        let node = tenzro_crypto::signatures::Ed25519SignerImpl::generate().unwrap();
+        let node_key: [u8; 32] = {
+            use tenzro_crypto::Signer;
+            node.public_key().as_bytes().try_into().unwrap()
+        };
+        let stake = 1_000_000_000_000_000_000;
+        let good = register_validator_data_with(&from, stake, &key, &key, &node, &node);
+        let public = tenzro_consensus::ValidatorSigner::public_key(&key);
+        let other_key = validator_slh_dsa_key(&account(0x43));
+        let edits: [&dyn Fn(&mut serde_json::Value); 5] = [
+            // No signature.
+            &|p| {
+                p.as_object_mut().unwrap().remove("slh_dsa_proof");
+            },
+            &|p| p["slh_dsa_proof"] = serde_json::json!(Vec::<u8>::new()),
+            // A signature by another SLH-DSA key than the one registered.
+            &|p| {
+                p["slh_dsa_proof"] = serde_json::json!(slh_dsa_registration_proof(
+                    &other_key, &from, public, &node_key
+                ))
+            },
+            // The registered key's signature over another sender's registration.
+            &|p| {
+                p["slh_dsa_proof"] = serde_json::json!(slh_dsa_registration_proof(
+                    &validator_slh_dsa_key(&from),
+                    &account(0x43),
+                    public,
+                    &node_key
+                ))
+            },
+            // No SLH-DSA key.
+            &|p| {
+                p.as_object_mut().unwrap().remove("slh_dsa_pubkey");
+            },
+        ];
+        let register = |data: Vec<u8>| {
+            VmTransaction::new(
+                from.clone(),
+                None,
+                0,
+                data,
+                300_000,
+                1_000_000_000,
+                0,
+                VmType::Evm,
+                1337,
+            )
+            .with_block_timestamp_ms(chrono::Utc::now().timestamp_millis())
+        };
+        let marker = format!("validator_register:{}", hex::encode(&from));
+        for edit in edits {
+            let mut payload: serde_json::Value = serde_json::from_slice(&good[4..]).unwrap();
+            assert!(payload["slh_dsa_proof"].is_array() && payload["slh_dsa_pubkey"].is_array());
+            edit(&mut payload);
+            let mut data = good[..4].to_vec();
+            data.extend(serde_json::to_vec(&payload).unwrap());
+            let mut state = StateAdapter::new();
+            state.set_balance(&from, 10_000_000_000_000_000_000_000u128);
+            let result = executor.execute_transaction(&register(data), &mut state).await;
+            assert!(
+                !matches!(result, Ok(r) if r.success),
+                "a registration without a valid SLH-DSA signature must fail"
+            );
+            assert!(
+                state
+                    .get_storage(&SYSTEM_ADDRESS, marker.as_bytes())
+                    .is_none(),
+                "no registration marker is written"
+            );
+        }
+        let mut state = StateAdapter::new();
+        state.set_balance(&from, 10_000_000_000_000_000_000_000u128);
+        let result = executor.execute_transaction(&register(good), &mut state).await;
+        assert!(matches!(result, Ok(r) if r.success));
+        assert!(
+            state
+                .get_storage(&SYSTEM_ADDRESS, marker.as_bytes())
+                .is_some()
+        );
     }
 
     /// A registration indexes its VRF key, not its node key, for the beacon;
@@ -13694,24 +13886,24 @@ mod tests {
 
     /// A controller key with its secret, so a registration can be signed the
     /// way a real one is.
-    fn controller(tag: u8) -> tenzro_crypto::composite::testing::TestHybridSigner {
-        tenzro_crypto::composite::testing::TestHybridSigner::hybrid(tag)
+    fn controller(tag: u8) -> tenzro_crypto::account_signature::testing::TestAccountSigner {
+        tenzro_crypto::account_signature::testing::TestAccountSigner::with_slh_dsa(tag)
     }
 
     fn controller_pk(tag: u8) -> Vec<u8> {
-        use tenzro_crypto::composite::HybridSigner as _;
-        controller(tag).public_key().p256.clone()
+        use tenzro_crypto::account_signature::AccountSigner as _;
+        controller(tag).public_key().ml_dsa.clone()
     }
 
     fn sign_registration(
-        signer: &tenzro_crypto::composite::testing::TestHybridSigner,
+        signer: &tenzro_crypto::account_signature::testing::TestAccountSigner,
         statement: &[u8; 32],
     ) -> tenzro_types::identity::RegistrationProof {
-        use tenzro_crypto::composite::HybridSigner as _;
+        use tenzro_crypto::account_signature::AccountSigner as _;
         tenzro_types::identity::RegistrationProof::Hardware {
             signature: signer
                 .sign(
-                    tenzro_crypto::composite::SignatureContext::IdentityRegistration,
+                    tenzro_crypto::account_signature::SignatureContext::IdentityRegistration,
                     statement,
                 )
                 .unwrap(),
@@ -13723,7 +13915,7 @@ mod tests {
     fn make_identity_register_data(
         did: &str,
         controller_pubkey: &[u8],
-        signer: &tenzro_crypto::composite::testing::TestHybridSigner,
+        signer: &tenzro_crypto::account_signature::testing::TestAccountSigner,
         wallet_tag: u8,
     ) -> Vec<u8> {
         let mut payload = tenzro_types::identity::RegisterIdentityPayload {
@@ -13731,24 +13923,20 @@ mod tests {
             identity_type: "human".to_string(),
             display_name: "Alice".to_string(),
             controller_pubkey: controller_pubkey.to_vec(),
-            key_type: "P256".to_string(),
+            key_type: "ML-DSA-65".to_string(),
             wallet_id: "wallet-1".to_string(),
             wallet_address: Address::new([wallet_tag; 32]),
-            pq_verifying_key: {
-                use tenzro_crypto::composite::HybridSigner as _;
+            slh_dsa_verifying_key: {
+                use tenzro_crypto::account_signature::AccountSigner as _;
                 signer
                     .public_key()
-                    .pq
+                    .slh_dsa
                     .clone()
-                    .unwrap_or_else(|| vec![1u8; 1952])
+                    .unwrap_or_else(|| vec![1u8; 48])
             },
             metadata: Default::default(),
             proof: tenzro_types::identity::RegistrationProof::Hardware {
-                signature: tenzro_types::account_signature::CompositeSignature::classical(
-                    tenzro_types::account_signature::ClassicalProof::Raw {
-                        signature: Vec::new(),
-                    },
-                ),
+                signature: tenzro_crypto::AccountSignature::new(Vec::new()),
             },
         };
         let statement = tenzro_types::identity::registration_statement(&payload);
@@ -13785,7 +13973,7 @@ mod tests {
         from: Vec<u8>,
         did: &str,
         controller_pubkey: &[u8],
-        signer: &tenzro_crypto::composite::testing::TestHybridSigner,
+        signer: &tenzro_crypto::account_signature::testing::TestAccountSigner,
         nonce: u64,
         wallet_tag: u8,
     ) -> VmTransaction {
@@ -13803,16 +13991,16 @@ mod tests {
         .with_block_timestamp_ms(chrono::Utc::now().timestamp_millis())
     }
 
-    /// A first registration is what enrols the controller's ML-DSA-65 key:
+    /// A first registration is what enrols the controller's SLH-DSA key:
     /// the key is in state once the transaction has executed. That a later
     /// approval then needs both legs is the next test.
     #[tokio::test]
-    async fn a_first_registration_enrols_the_controllers_ml_dsa_key() {
+    async fn a_first_registration_enrols_the_controllers_slh_dsa_key() {
         let executor = NativeExecutor::new(VmConfig::default()).unwrap();
         let mut state = StateAdapter::new();
         let from = vec![1u8; 20];
         state.set_balance(&from, 10_000_000_000_000_000_000);
-        assert!(crate::account_keys::enrolled_pq_key(&state, &controller_pk(9)).is_none());
+        assert!(crate::account_keys::enrolled_slh_dsa_key(&state, &controller_pk(9)).is_none());
 
         let first = identity_register_tx(from.clone(), 9, 0);
         assert!(
@@ -13823,20 +14011,21 @@ mod tests {
                 .success
         );
         let pq =
-            tenzro_crypto::composite::testing::TestHybridSigner::hybrid_pq_key(&controller_pk(9))
-                .expect("seed 9 hybrid key");
+            tenzro_crypto::account_signature::AccountSigner::public_key(&controller(9))
+                .slh_dsa
+                .clone()
+                .expect("a signer with an SLH-DSA key");
         assert_eq!(
-            crate::account_keys::enrolled_pq_key(&state, &controller_pk(9)),
+            crate::account_keys::enrolled_slh_dsa_key(&state, &controller_pk(9)),
             Some(pq)
         );
     }
 
-    /// A second registration for a controller that already has an ML-DSA-65
-    /// key enrolled, naming a different key, never replaces the enrolled one:
-    /// the registration by the same controller is accepted as a refresh of the
-    /// identity record, and the enrolled key is unchanged.
+    /// A second registration for a controller that already has an SLH-DSA
+    /// key enrolled, naming a different key, is refused: the enrolled key is
+    /// unchanged.
     #[tokio::test]
-    async fn a_second_registration_naming_another_key_does_not_replace_the_enrolled_key() {
+    async fn a_second_registration_naming_another_key_is_refused_and_replaces_nothing() {
         let executor = NativeExecutor::new(VmConfig::default()).unwrap();
         let mut state = StateAdapter::new();
         let from = vec![1u8; 20];
@@ -13849,7 +14038,7 @@ mod tests {
                 .unwrap()
                 .success
         );
-        let enrolled = crate::account_keys::enrolled_pq_key(&state, &controller_pk(9))
+        let enrolled = crate::account_keys::enrolled_slh_dsa_key(&state, &controller_pk(9))
             .expect("first registration enrols a key");
 
         let signer = controller(9);
@@ -13859,10 +14048,12 @@ mod tests {
         )
         .unwrap();
         let other =
-            tenzro_crypto::composite::testing::TestHybridSigner::hybrid_pq_key(&controller_pk(10))
-                .expect("seed 10 hybrid key");
+            tenzro_crypto::account_signature::AccountSigner::public_key(&controller(10))
+                .slh_dsa
+                .clone()
+                .expect("a signer with an SLH-DSA key");
         assert_ne!(other, enrolled);
-        payload.pq_verifying_key = other;
+        payload.slh_dsa_verifying_key = other;
         let statement = tenzro_types::identity::registration_statement(&payload);
         payload.proof = sign_registration(&signer, &statement);
         let mut data = SELECTOR_IDENTITY_REGISTER.to_vec();
@@ -13882,16 +14073,15 @@ mod tests {
         // The same controller re-registering refreshes the identity record, so
         // the second registration is accepted; the key enrolled for the
         // account is held in account_keys and is not touched by it.
-        let outcome = executor
-            .execute_transaction(&second, &mut state)
-            .await
-            .unwrap();
         assert!(
-            outcome.success,
-            "the same controller's re-registration is accepted"
+            executor
+                .execute_transaction(&second, &mut state)
+                .await
+                .is_err(),
+            "a registration naming another SLH-DSA key than the enrolled one is refused"
         );
         assert_eq!(
-            crate::account_keys::enrolled_pq_key(&state, &controller_pk(9)),
+            crate::account_keys::enrolled_slh_dsa_key(&state, &controller_pk(9)),
             Some(enrolled)
         );
     }
@@ -14066,73 +14256,75 @@ mod tests {
         );
     }
 
-    /// Once the controller has an ML-DSA-65 key enrolled in state, a
-    /// registration signed with the P-256 leg alone is refused: the hybrid is
-    /// checked against the stored key, never one the registration names.
+    /// An identity registration is a root object: one signed with the
+    /// ML-DSA-65 key alone is refused, and the SLH-DSA leg is checked against
+    /// the key enrolled in state, never one the registration names.
     #[tokio::test]
-    async fn a_registration_by_an_enrolled_controller_needs_the_hybrid() {
+    async fn a_registration_without_the_slh_dsa_leg_is_refused() {
         let executor = NativeExecutor::new(VmConfig::default()).unwrap();
         let mut state = StateAdapter::new();
         let from = vec![1u8; 20];
         state.set_balance(&from, 10_000_000_000_000_000_000);
-        let pq =
-            tenzro_crypto::composite::testing::TestHybridSigner::hybrid_pq_key(&controller_pk(9))
-                .expect("seed 9 hybrid key");
-        crate::account_keys::set_enrolled_pq_key(
+        let enrolled =
+            tenzro_crypto::account_signature::AccountSigner::public_key(&controller(9))
+                .slh_dsa
+                .clone()
+                .expect("a signer with an SLH-DSA key");
+        crate::account_keys::set_enrolled_slh_dsa_key(
             &mut state,
             &controller_pk(9),
-            pq,
+            enrolled,
             &mut Vec::new(),
         );
 
-        let p256_only = identity_register_tx_with(
+        let ml_dsa_only = identity_register_tx_with(
             from.clone(),
             &did_of(9),
             &controller_pk(9),
-            &tenzro_crypto::composite::testing::TestHybridSigner::p256_only(9),
+            &tenzro_crypto::account_signature::testing::TestAccountSigner::new(9),
             0,
             7,
         );
         assert!(
             executor
-                .execute_transaction(&p256_only, &mut state)
+                .execute_transaction(&ml_dsa_only, &mut state)
                 .await
                 .is_err()
         );
 
-        let hybrid = identity_register_tx_with(
+        let both_legs = identity_register_tx_with(
             from.clone(),
             &did_of(9),
             &controller_pk(9),
-            &tenzro_crypto::composite::testing::TestHybridSigner::hybrid(9),
+            &controller(9),
             0,
             7,
         );
         assert!(
             executor
-                .execute_transaction(&hybrid, &mut state)
+                .execute_transaction(&both_legs, &mut state)
                 .await
                 .unwrap()
                 .success
         );
     }
 
-    /// Hardware with no ML-DSA-65 key registers nothing: a registration that
-    /// names none, signed with P-256 alone, is refused.
+    /// A registration that names no SLH-DSA key, signed with ML-DSA-65
+    /// alone, is refused.
     #[tokio::test]
-    async fn a_registration_without_an_ml_dsa_key_is_refused() {
+    async fn a_registration_without_an_slh_dsa_key_is_refused() {
         let executor = NativeExecutor::new(VmConfig::default()).unwrap();
         let mut state = StateAdapter::new();
         let from = vec![1u8; 20];
         state.set_balance(&from, 10_000_000_000_000_000_000);
-        let signer = tenzro_crypto::composite::testing::TestHybridSigner::p256_only(9);
+        let signer = tenzro_crypto::account_signature::testing::TestAccountSigner::new(9);
 
         let mut payload: tenzro_types::identity::RegisterIdentityPayload = serde_json::from_slice(
             &identity_register_tx_with(from.clone(), &did_of(9), &controller_pk(9), &signer, 0, 7)
                 .data[4..],
         )
         .unwrap();
-        payload.pq_verifying_key = Vec::new();
+        payload.slh_dsa_verifying_key = Vec::new();
         let statement = tenzro_types::identity::registration_statement(&payload);
         payload.proof = sign_registration(&signer, &statement);
         let mut data = SELECTOR_IDENTITY_REGISTER.to_vec();
@@ -14174,20 +14366,16 @@ mod tests {
             identity_type: "human".to_string(),
             display_name: "Alice".to_string(),
             controller_pubkey: controller_pk(9),
-            key_type: "P256".to_string(),
+            key_type: "ML-DSA-65".to_string(),
             wallet_id: "wallet-1".to_string(),
             wallet_address: Address::new([7u8; 32]),
-            pq_verifying_key: {
-                use tenzro_crypto::composite::HybridSigner as _;
-                controller(9).public_key().pq.clone().unwrap()
+            slh_dsa_verifying_key: {
+                use tenzro_crypto::account_signature::AccountSigner as _;
+                controller(9).public_key().slh_dsa.clone().unwrap()
             },
             metadata: Default::default(),
             proof: tenzro_types::identity::RegistrationProof::Hardware {
-                signature: tenzro_types::account_signature::CompositeSignature::classical(
-                    tenzro_types::account_signature::ClassicalProof::Raw {
-                        signature: Vec::new(),
-                    },
-                ),
+                signature: tenzro_crypto::AccountSignature::new(Vec::new()),
             },
         };
         let statement = tenzro_types::identity::registration_statement(&payload);
@@ -14225,20 +14413,16 @@ mod tests {
             identity_type: "machine".to_string(),
             display_name: "Alice".to_string(),
             controller_pubkey: controller_pk(9),
-            key_type: "P256".to_string(),
+            key_type: "ML-DSA-65".to_string(),
             wallet_id: "wallet-1".to_string(),
             wallet_address: Address::new([7u8; 32]),
-            pq_verifying_key: {
-                use tenzro_crypto::composite::HybridSigner as _;
-                controller(9).public_key().pq.clone().unwrap()
+            slh_dsa_verifying_key: {
+                use tenzro_crypto::account_signature::AccountSigner as _;
+                controller(9).public_key().slh_dsa.clone().unwrap()
             },
             metadata: Default::default(),
             proof: tenzro_types::identity::RegistrationProof::Hardware {
-                signature: tenzro_types::account_signature::CompositeSignature::classical(
-                    tenzro_types::account_signature::ClassicalProof::Raw {
-                        signature: Vec::new(),
-                    },
-                ),
+                signature: tenzro_crypto::AccountSignature::new(Vec::new()),
             },
         };
         let statement = tenzro_types::identity::registration_statement(&payload);
@@ -15609,7 +15793,7 @@ mod tests {
             .enumerate()
             .map(|(i, k)| VerifierMember {
                 address: quorum_member_address(k),
-                pq_public_key: tenzro_bridge::route::attestation::testing::pq_key(&k.to_bytes())
+                pq_public_key: tenzro_bridge::route::attestation::testing::ml_dsa_key(&k.to_bytes())
                     .verifying_key_bytes()
                     .to_vec(),
                 operator: format!("operator-{i}"),

@@ -25,7 +25,6 @@ use tenzro_native_ops::identity_keys::{
     identity_keys_slot, identity_recovered_slot,
 };
 
-use super::agent_terms::verify_root_approval;
 use super::funding::{read_json, refuse, write_json};
 use super::identity_revocation::is_root_of;
 use super::*;
@@ -141,7 +140,6 @@ fn check_change(
     match change {
         IdentityKeyChange::Update {
             version,
-            ed25519,
             ml_dsa,
             ..
         } => {
@@ -158,7 +156,7 @@ fn check_change(
                 )));
             }
             if let Some(latest) = latest {
-                if latest.ed25519 == *ed25519 && latest.ml_dsa == *ml_dsa {
+                if latest.ml_dsa == *ml_dsa {
                     return Err(refuse(
                         "a key update names a key other than the one in force",
                     ));
@@ -168,7 +166,7 @@ fn check_change(
                 let recovered_since = recovered_at_ms(state, approver_did)
                     .is_some_and(|at| at >= latest.effective_from_ms);
                 if let Some(committed) = latest.next_commitment
-                    && committed != next_key_commitment(ed25519, ml_dsa)
+                    && committed != next_key_commitment(ml_dsa)
                     && !recovered_since
                 {
                     return Err(refuse(
@@ -225,13 +223,16 @@ pub fn authorize(
     }
     let history = read_identity_keys(state, did);
     check_change(state, did, &op.approver_did, &history, &op.change)?;
-    verify_root_approval(
+    // A change of an identity's keys is a root object: the root's SLH-DSA
+    // signature is required beside its ML-DSA-65 one.
+    super::agent_terms::verify_root_approval_under(
         state,
         &op.approver_did,
         OP_IDENTITY_KEYS,
         &op.target(),
         &op.approval,
         now_ms.max(0) as u64,
+        tenzro_crypto::account_signature::SlhDsaPolicy::Required,
     )
     .map_err(refuse)?;
     Ok(history)
@@ -250,12 +251,10 @@ pub fn apply(
     match &op.change {
         IdentityKeyChange::Update {
             version,
-            ed25519,
             ml_dsa,
             next_commitment,
         } => history.epochs.push(IdentityKeyEpoch {
             version: *version,
-            ed25519: *ed25519,
             ml_dsa: ml_dsa.clone(),
             effective_from_ms: at_ms,
             compromised_from_ms: None,
@@ -303,7 +302,6 @@ mod tests {
     fn a_history_at_its_bound_takes_no_further_key() {
         let epoch = |version: u64| IdentityKeyEpoch {
             version,
-            ed25519: [version as u8; 32],
             ml_dsa: Vec::new(),
             effective_from_ms: 0,
             compromised_from_ms: None,
@@ -314,7 +312,6 @@ mod tests {
         };
         let next = IdentityKeyChange::Update {
             version: MAX_KEY_EPOCHS as u64 + 1,
-            ed25519: [200; 32],
             ml_dsa: Vec::new(),
             next_commitment: None,
         };
@@ -328,31 +325,51 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("succeeds to a new root"), "{err}");
     }
-    use super::super::agent_terms::tests::{controller_approval, enroll, passkey};
+    use super::super::agent_terms::tests::{controller_approval, passkey};
     use super::*;
     use proptest::prelude::*;
-    use tenzro_crypto::composite::HybridSigner as _;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::account_signature::AccountSigner as _;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
     use tenzro_native_ops::identity_keys::{
         IDENTITY_DELEGATION_REVOKED_TOPIC, IDENTITY_KEY_COMPROMISED_TOPIC,
         IDENTITY_KEY_UPDATED_TOPIC, ML_DSA_65_PUBLIC_KEY_LEN,
     };
 
-    fn human_did(key: &TestHybridSigner) -> String {
+    fn human_did(key: &TestAccountSigner) -> String {
         format!(
             "did:tenzro:human:{}",
-            tenzro_types::did_derivation::human_id(&key.public_key().p256)
+            tenzro_types::did_derivation::human_id(&key.public_key().ml_dsa)
         )
     }
 
+    /// The identity root of these tests: the key of `passkey()` with an
+    /// SLH-DSA key beside it.
+    fn root() -> TestAccountSigner {
+        TestAccountSigner::with_slh_dsa(9)
+    }
+
+    /// Enrolls the SLH-DSA key of `signer` for its account.
+    fn enroll(state: &mut crate::StateAdapter, signer: &TestAccountSigner) {
+        crate::account_keys::set_enrolled_slh_dsa_key(
+            state,
+            &signer.public_key().ml_dsa,
+            signer
+                .public_key()
+                .slh_dsa
+                .clone()
+                .expect("a signer with an SLH-DSA key"),
+            &mut Vec::new(),
+        );
+    }
+
     /// A state in which the key history is in force and the human behind
-    /// `passkey()` is registered.
+    /// `root()` is registered, its SLH-DSA key enrolled.
     fn registered() -> (crate::StateAdapter, String) {
         let mut state = crate::StateAdapter::new();
         set_governed_param_for_test(&mut state, GATE, 0);
         let did = human_did(&passkey());
         state.set_storage(&SYSTEM_ADDRESS, &identity_storage_key(&did), b"{}".to_vec());
-        enroll(&mut state, &passkey());
+        enroll(&mut state, &root());
         (state, did)
     }
 
@@ -362,19 +379,18 @@ mod tests {
     }
 
     fn update(version: u64, n: u8, commit_to: Option<u8>) -> IdentityKeyChange {
-        let (ed25519, ml_dsa) = key(n);
+        let (_, ml_dsa) = key(n);
         IdentityKeyChange::Update {
             version,
-            ed25519,
             ml_dsa,
             next_commitment: commit_to.map(|next| {
-                let (ed, ml) = key(next);
-                next_key_commitment(&ed, &ml)
+                let (_, ml) = key(next);
+                next_key_commitment(&ml)
             }),
         }
     }
 
-    fn signed(did: &str, change: IdentityKeyChange, signer: &TestHybridSigner) -> IdentityKeyOp {
+    fn signed(did: &str, change: IdentityKeyChange, signer: &TestAccountSigner) -> IdentityKeyOp {
         let mut op = IdentityKeyOp {
             did: did.to_string(),
             change,
@@ -385,11 +401,7 @@ mod tests {
                 account: Vec::new(),
                 nonce: [0; 16],
                 root_public_key: Vec::new(),
-                signature: tenzro_types::account_signature::CompositeSignature::classical(
-                    tenzro_types::account_signature::ClassicalProof::Raw {
-                        signature: Vec::new(),
-                    },
-                ),
+                signature: tenzro_crypto::AccountSignature::new(Vec::new()),
             },
         };
         op.approval = controller_approval(OP_IDENTITY_KEYS, &op.target(), signer);
@@ -397,7 +409,7 @@ mod tests {
     }
 
     fn op(did: &str, change: IdentityKeyChange) -> IdentityKeyOp {
-        signed(did, change, &passkey())
+        signed(did, change, &root())
     }
 
     #[test]
@@ -408,6 +420,12 @@ mod tests {
             apply(&mut state, &op(&did, update(2, 1, None)), 10).is_err(),
             "the first key takes version 1"
         );
+        // A change of an identity root's keys carries the root's SLH-DSA
+        // signature: the ML-DSA-65 signature alone is refused.
+        let ml_dsa_only = signed(&did, update(1, 1, None), &passkey());
+        assert!(ml_dsa_only.approval.signature.slh_dsa.is_none());
+        let err = apply(&mut state, &ml_dsa_only, 10).unwrap_err();
+        assert!(err.to_string().contains("SLH-DSA"), "{err}");
         let (_, logs) = apply(&mut state, &op(&did, update(1, 1, None)), 10).unwrap();
         assert_eq!(logs[0].topics[0], IDENTITY_KEY_UPDATED_TOPIC);
         assert_eq!(logs[0].topics[1], did.as_bytes());
@@ -423,9 +441,9 @@ mod tests {
             history
                 .epochs
                 .iter()
-                .map(|e| (e.version, e.ed25519, e.effective_from_ms))
+                .map(|e| (e.version, e.ml_dsa[0], e.effective_from_ms))
                 .collect::<Vec<_>>(),
-            vec![(1, [1; 32], 10), (2, [2; 32], 20)]
+            vec![(1, 1u8, 10), (2, 2u8, 20)]
         );
         assert_eq!(read_identity_head(&state, &did).sequence, 2);
     }
@@ -499,14 +517,14 @@ mod tests {
         assert_eq!(delegation_revoked_at_ms(&state, &did, &[7; 32]), Some(30));
         // The record is the identity's own: another identity revoking the
         // same identifier writes beside it.
-        let other = TestHybridSigner::hybrid(0x42);
+        let other = TestAccountSigner::with_slh_dsa(0x42);
+        enroll(&mut state, &other);
         let other_did = human_did(&other);
         state.set_storage(
             &SYSTEM_ADDRESS,
             &identity_storage_key(&other_did),
             b"{}".to_vec(),
         );
-        enroll(&mut state, &other);
         let theirs = signed(
             &other_did,
             IdentityKeyChange::RevokeDelegation {
@@ -525,14 +543,14 @@ mod tests {
     #[test]
     fn only_the_identitys_root_changes_its_keys() {
         let (mut state, did) = registered();
-        let stranger = TestHybridSigner::hybrid(0x42);
+        let stranger = TestAccountSigner::with_slh_dsa(0x42);
+        enroll(&mut state, &stranger);
         let stranger_did = human_did(&stranger);
         state.set_storage(
             &SYSTEM_ADDRESS,
             &identity_storage_key(&stranger_did),
             b"{}".to_vec(),
         );
-        enroll(&mut state, &stranger);
         // The stranger names itself as approver.
         assert!(apply(&mut state, &signed(&did, update(1, 1, None), &stranger), 1).is_err());
         // The stranger signs while the root is named as approver.
@@ -544,7 +562,7 @@ mod tests {
         moved.change = update(1, 2, None);
         assert!(apply(&mut state, &moved, 1).is_err());
         // An identity the chain does not know has no keys to change.
-        let unknown = TestHybridSigner::hybrid(0x43);
+        let unknown = TestAccountSigner::new(0x43);
         assert!(
             apply(
                 &mut state,
@@ -562,7 +580,7 @@ mod tests {
         let mut state = crate::StateAdapter::new();
         let did = human_did(&passkey());
         state.set_storage(&SYSTEM_ADDRESS, &identity_storage_key(&did), b"{}".to_vec());
-        enroll(&mut state, &passkey());
+        enroll(&mut state, &root());
         let err = apply(&mut state, &op(&did, update(1, 1, None)), 10).unwrap_err();
         assert!(err.to_string().contains("not in force"), "{err}");
         // The logs other handlers emit move no head, and a recovery leaves
@@ -697,7 +715,7 @@ mod tests {
                 .map(|e| {
                     (
                         e.version,
-                        e.ed25519,
+                        e.ml_dsa[0],
                         e.effective_from_ms,
                         e.compromised_from_ms,
                         e.next_commitment,
@@ -710,12 +728,12 @@ mod tests {
                 .map(|(i, (n, from, compromised, commit))| {
                     (
                         i as u64 + 1,
-                        [*n; 32],
+                        *n,
                         *from,
                         *compromised,
                         commit.map(|c| {
-                            let (ed, ml) = key(c);
-                            next_key_commitment(&ed, &ml)
+                            let (_, ml) = key(c);
+                            next_key_commitment(&ml)
                         }),
                     )
                 })

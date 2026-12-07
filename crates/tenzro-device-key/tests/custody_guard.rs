@@ -47,6 +47,21 @@ const KEYGEN: &[&str] = &[
 /// `(path suffix, pattern, why it is not a custody path)`.
 const ALLOWED: &[(&str, &str, &str)] = &[
     (
+        "crates/tenzro-cli/src/commands/release.rs",
+        "MlDsaSigningKey::generate(",
+        "the ML-DSA-65 release key (`tenzro release ml-dsa keygen`): offline release signing keys are not machine keys, so the seed is written once to an owner-only file by design",
+    ),
+    (
+        "crates/tenzro-cli/src/commands/release.rs",
+        ".seed_bytes()",
+        "the seed of the ML-DSA-65 release key, written once to the owner-only file `keygen` creates",
+    ),
+    (
+        "crates/tenzro-cli/src/commands/release.rs",
+        "SigningKey::generate(",
+        "the SLH-DSA release key (`tenzro release slh-dsa keygen`): no TPM or Secure Enclave makes FIPS 205 keys, so it is written once to an owner-only file by design",
+    ),
+    (
         "crates/tenzro-crypto/src/",
         "",
         "the primitives themselves; this guard checks their callers",

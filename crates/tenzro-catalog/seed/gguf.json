@@ -26017,5 +26017,727 @@
         }
       }
     }
+  },
+  {
+    "capabilities": [
+      "code",
+      "reasoning",
+      "tools"
+    ],
+    "capability_priors": {},
+    "components": [
+      {
+        "path": "Nanbeige_Nanbeige4.3-33B-Q8_0.gguf",
+        "repo": "bartowski/Nanbeige_Nanbeige4.3-33B-GGUF",
+        "revision": "9beb68421fdf7be095093a6888325fa2c83ddd38",
+        "sha256": "8523452a975fa67d84a926c9a1bbdbb32b78b2a516dbf14d9360271fc53cd7f1",
+        "size": 35195128960
+      }
+    ],
+    "gated": false,
+    "licence": {
+      "name": "Apache 2.0",
+      "tier": "permissive"
+    },
+    "model": {
+      "engine": "gguf",
+      "spec": {
+        "architecture": "llama",
+        "context_length": 524288,
+        "description": "Nanbeige4.3-33B (Nanbeige LLM Lab, Apache-2.0, 2026-10-24): dense 33B reasoning and agent model with a 512K context; thinking on by default (enable_thinking, preserve_thinking in the chat template). Q8_0 community build (bartowski); no vendor GGUF exists and no model-specific quantisation measurement was found, so Q8_0 is the highest-precision build that fits the 60 GB budget (bf16 is 66 GB).",
+        "download_filename": "nanbeige4.3-33b.gguf",
+        "drafter_id": null,
+        "family": "nanbeige",
+        "hf_filename": "Nanbeige_Nanbeige4.3-33B-Q8_0.gguf",
+        "hf_repo": "bartowski/Nanbeige_Nanbeige4.3-33B-GGUF",
+        "id": "nanbeige4.3-33b",
+        "min_ram_gb": 44,
+        "mtp_default_draft_n": null,
+        "mtp_kind": "none",
+        "name": "Nanbeige 4.3 33B",
+        "parameters": "33B",
+        "promotable": true,
+        "quantization": "Q8_0",
+        "reasoning": {
+          "default_mode": "auto",
+          "supports_thinking": true,
+          "thinking_min_budget_tokens": 16384,
+          "thinking_safe_min_b": 0.0
+        },
+        "serving": {
+          "jinja_required": true,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "reasoning_default": true,
+          "temperature": 0.6000000238418579,
+          "top_k": 0,
+          "top_p": 0.949999988079071
+        },
+        "size_bytes": 35195128960,
+        "template_fix": {
+          "kind": "none"
+        }
+      }
+    }
+  },
+  {
+    "capabilities": [
+      "code",
+      "reasoning",
+      "tools"
+    ],
+    "capability_priors": {},
+    "components": [
+      {
+        "path": "K2-Horizon-MoVA-36B-A4B-Q8_0.gguf",
+        "repo": "IFM/K2-Horizon-MoVA-36B-A4B-GGUF",
+        "revision": "ee39be74ac2cfe841af7895b5a420a105ad1b9a8",
+        "sha256": "ccdf597eaeb0bf5c00eb97253c06f9424fb5599cc5991feea21f235fa0aaf982",
+        "size": 39831174496
+      }
+    ],
+    "gated": false,
+    "licence": {
+      "name": "Apache 2.0",
+      "tier": "permissive"
+    },
+    "model": {
+      "engine": "gguf",
+      "spec": {
+        "architecture": "k2horizon",
+        "context_length": 524288,
+        "description": "K2 Horizon MoVA 36B-A4B (IFM, Apache-2.0, 2026-09): sparse mixture of experts with mixture-of-values attention, 36B total and 4B active per token, 512K context, thinking depth per request (reasoning_effort). Q8_0 from the vendor's own GGUF repository; the vendor's BF16 versus quantised table gives an average of 85.3 for BF16 and 85.6 for Q8_0 over IFEval, GSM8K, MBPP, MMLU-Pro, GPQA-Diamond, BBH and AIME 26.",
+        "download_filename": "k2-horizon-mova-36b-a4b.gguf",
+        "drafter_id": null,
+        "family": "k2-horizon",
+        "hf_filename": "K2-Horizon-MoVA-36B-A4B-Q8_0.gguf",
+        "hf_repo": "IFM/K2-Horizon-MoVA-36B-A4B-GGUF",
+        "id": "k2-horizon-mova-36b-a4b",
+        "min_ram_gb": 48,
+        "moe": {
+          "experts_per_token": 8,
+          "num_experts": 100,
+          "params_per_expert_x10": null,
+          "shared_experts": 1
+        },
+        "mtp_default_draft_n": null,
+        "mtp_kind": "none",
+        "name": "K2 Horizon MoVA 36B-A4B (MoE)",
+        "parameters": "36B (MoE, 4B active)",
+        "promotable": true,
+        "quantization": "Q8_0",
+        "reasoning": {
+          "default_mode": "auto",
+          "supports_thinking": true,
+          "thinking_min_budget_tokens": 16384,
+          "thinking_safe_min_b": 0.0
+        },
+        "serving": {
+          "jinja_required": true,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "reasoning_default": true,
+          "temperature": 1.0,
+          "top_k": 0,
+          "top_p": 0.949999988079071
+        },
+        "size_bytes": 39831174496,
+        "template_fix": {
+          "kind": "none"
+        }
+      }
+    }
+  },
+  {
+    "capabilities": [
+      "code",
+      "reasoning",
+      "tools",
+      "vision"
+    ],
+    "capability_priors": {},
+    "components": [
+      {
+        "path": "MiMo-V2.6-Distill-Qwen-9B-bf16.gguf",
+        "repo": "bartowski/MiMo-V2.6-Distill-Qwen-9B-GGUF",
+        "revision": "4371da10c84fb26da3592d4cf312d24aa82b7b65",
+        "sha256": "5e4a50f5e41abb867585bfddd808997bc195bdd8f0df78210cd97ba406dc328e",
+        "size": 17920693440
+      },
+      {
+        "path": "mmproj-MiMo-V2.6-Distill-Qwen-9B-bf16.gguf",
+        "repo": "bartowski/MiMo-V2.6-Distill-Qwen-9B-GGUF",
+        "revision": "4371da10c84fb26da3592d4cf312d24aa82b7b65",
+        "sha256": "197656f5ea308d2e9e008c5c1cb239b0297d7d1c7b4c0769cee3b46c2b891714",
+        "size": 921704992
+      }
+    ],
+    "gated": false,
+    "licence": {
+      "name": "MIT",
+      "tier": "permissive"
+    },
+    "model": {
+      "engine": "gguf",
+      "spec": {
+        "architecture": "qwen35",
+        "context_length": 262144,
+        "description": "MiMo-V2.6-Distill-Qwen-9B (Xiaomi, MIT, 2026-09-21): 9B Qwen3.5-architecture reasoning model distilled from MiMo-V2.6 with a vision projector, 262K context. BF16 (no quantisation) with the BF16 projector, community conversion (bartowski); no vendor GGUF exists.",
+        "download_filename": "mimo-v2.6-distill-qwen-9b.gguf",
+        "drafter_id": null,
+        "family": "mimo",
+        "hf_filename": "MiMo-V2.6-Distill-Qwen-9B-bf16.gguf",
+        "hf_repo": "bartowski/MiMo-V2.6-Distill-Qwen-9B-GGUF",
+        "id": "mimo-v2.6-distill-qwen-9b",
+        "min_ram_gb": 22,
+        "mmproj": {
+          "filename": "mmproj-MiMo-V2.6-Distill-Qwen-9B-bf16.gguf"
+        },
+        "mtp_default_draft_n": null,
+        "mtp_kind": "none",
+        "name": "MiMo V2.6 Distill Qwen 9B",
+        "parameters": "9B",
+        "promotable": true,
+        "quantization": "BF16",
+        "reasoning": {
+          "default_mode": "auto",
+          "supports_thinking": true,
+          "thinking_min_budget_tokens": 8192,
+          "thinking_safe_min_b": 0.0
+        },
+        "serving": {
+          "jinja_required": true,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "reasoning_default": true,
+          "temperature": 0.6000000238418579,
+          "top_k": 20,
+          "top_p": 0.949999988079071
+        },
+        "size_bytes": 18842398432,
+        "template_fix": {
+          "kind": "none"
+        }
+      }
+    }
+  },
+  {
+    "capabilities": [
+      "vision"
+    ],
+    "capability_priors": {},
+    "components": [
+      {
+        "path": "PaddleOCR-VL-1.6-GGUF.gguf",
+        "repo": "PaddlePaddle/PaddleOCR-VL-1.6-GGUF",
+        "revision": "511b09642bb324401f15f97cc23bc67e8f0a291d",
+        "sha256": "f3ae46ec885050acf4b3d31944431e1fd90d50664fb09126af4a3c050ba14ee8",
+        "size": 935769056
+      },
+      {
+        "path": "PaddleOCR-VL-1.6-GGUF-mmproj.gguf",
+        "repo": "PaddlePaddle/PaddleOCR-VL-1.6-GGUF",
+        "revision": "511b09642bb324401f15f97cc23bc67e8f0a291d",
+        "sha256": "204d757d7610d9b3faab10d506d69e5b244e32bf765e2bab2d0167e65e0a058a",
+        "size": 881770560
+      }
+    ],
+    "gated": false,
+    "licence": {
+      "name": "Apache 2.0",
+      "tier": "permissive"
+    },
+    "model": {
+      "engine": "gguf",
+      "spec": {
+        "architecture": "paddleocr",
+        "context_length": 131072,
+        "description": "PaddleOCR-VL-1.6 (PaddlePaddle, Apache-2.0, 2026-05-27): 0.9B document-parsing vision-language model (text, tables, formulas, charts), image in and markup out. The vendor's own GGUF in BF16 with its projector, no quantisation.",
+        "download_filename": "paddleocr-vl-1.6.gguf",
+        "drafter_id": null,
+        "family": "paddleocr-vl",
+        "hardware_tiers": [
+          {
+            "label": "single-node",
+            "memory_gb_per_node": 2,
+            "nodes": 1
+          }
+        ],
+        "hf_filename": "PaddleOCR-VL-1.6-GGUF.gguf",
+        "hf_repo": "PaddlePaddle/PaddleOCR-VL-1.6-GGUF",
+        "id": "paddleocr-vl-1.6",
+        "min_ram_gb": 3,
+        "mmproj": {
+          "filename": "PaddleOCR-VL-1.6-GGUF-mmproj.gguf"
+        },
+        "mtp_default_draft_n": null,
+        "mtp_kind": "none",
+        "name": "PaddleOCR-VL 1.6",
+        "parameters": "0.9B",
+        "promotable": true,
+        "quantization": "BF16",
+        "reasoning": {
+          "default_mode": "never",
+          "supports_thinking": false,
+          "thinking_min_budget_tokens": 0,
+          "thinking_safe_min_b": 0.0
+        },
+        "serving": {
+          "jinja_required": true,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "reasoning_default": false,
+          "temperature": 0.0,
+          "top_k": 1,
+          "top_p": 1.0
+        },
+        "size_bytes": 1817539616,
+        "template_fix": {
+          "kind": "none"
+        }
+      }
+    }
+  },
+  {
+    "capabilities": [
+      "code",
+      "reasoning",
+      "tools",
+      "vision"
+    ],
+    "capability_priors": {},
+    "components": [
+      {
+        "path": "Inkling-2-Mini-Q8_0.gguf",
+        "repo": "ggml-org/Inkling-2-Mini-GGUF",
+        "revision": "0bdc580634ceac4c4d921f452777bf44228de9af",
+        "sha256": "d57542f8aea5d7639beba5fc4ae7f584754916f63ac5d5a69328c27f652f45da",
+        "size": 27820099264
+      },
+      {
+        "path": "mmproj-Inkling-2-Mini-BF16.gguf",
+        "repo": "ggml-org/Inkling-2-Mini-GGUF",
+        "revision": "0bdc580634ceac4c4d921f452777bf44228de9af",
+        "sha256": "e914997fe07fb2066bfdce855ec7275c15bc2b624e5423149f1027839593d9cb",
+        "size": 641805984
+      }
+    ],
+    "gated": false,
+    "licence": {
+      "name": "Apache 2.0",
+      "tier": "permissive"
+    },
+    "model": {
+      "engine": "gguf",
+      "spec": {
+        "architecture": "inkling2loop",
+        "context_length": 1048576,
+        "description": "Inkling 2 Mini (Thinking Machines, Apache-2.0, 2026-11): looped mixture of experts, 26.4B total and 3.4B active per token (5.4B effective, layers 6 to 17 run three passes), 128 experts with 8 active, 1M context, image input, reasoning depth per request (reasoning_effort). Q8_0 and BF16 projector from the llama.cpp project's own GGUF repository; the vendor ships no GGUF. The vendor checkpoint is NVFP4 and MXFP8 (about 20 GB); the repository's KL divergence against the BF16 upcast on wikitext-2 is 0.0030 with 97.6 percent same top token for Q8_0 (0.0029 for the NVFP4 file that keeps the vendor experts).",
+        "download_filename": "inkling-2-mini.gguf",
+        "drafter_id": null,
+        "family": "inkling",
+        "hf_filename": "Inkling-2-Mini-Q8_0.gguf",
+        "hf_repo": "ggml-org/Inkling-2-Mini-GGUF",
+        "id": "inkling-2-mini",
+        "min_ram_gb": 36,
+        "mmproj": {
+          "filename": "mmproj-Inkling-2-Mini-BF16.gguf"
+        },
+        "moe": {
+          "experts_per_token": 8,
+          "num_experts": 128,
+          "params_per_expert_x10": null,
+          "shared_experts": 0
+        },
+        "mtp_default_draft_n": null,
+        "mtp_kind": "none",
+        "name": "Inkling 2 Mini (MoE)",
+        "parameters": "26.4B (MoE, 3.4B active)",
+        "promotable": true,
+        "quantization": "Q8_0",
+        "reasoning": {
+          "default_mode": "auto",
+          "supports_thinking": true,
+          "thinking_min_budget_tokens": 16384,
+          "thinking_safe_min_b": 0.0
+        },
+        "serving": {
+          "jinja_required": true,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "reasoning_default": true,
+          "temperature": 1.0,
+          "top_k": 0,
+          "top_p": 1.0
+        },
+        "size_bytes": 28461905248,
+        "template_fix": {
+          "kind": "none"
+        }
+      }
+    }
+  },
+  {
+    "capabilities": [
+      "code",
+      "reasoning",
+      "tools",
+      "vision"
+    ],
+    "capability_priors": {},
+    "components": [
+      {
+        "path": "Q8_0/Inkling-2-Small-Q8_0-00001-of-00009.gguf",
+        "repo": "unsloth/Inkling-2-Small-GGUF",
+        "revision": "42593c63926d23380ea03d643ab2cde742427608",
+        "sha256": "bf9da0bd2bf24125b11bba3d529ceffa9973e5190322bf8724ae6acf171ecf3a",
+        "size": 11953184
+      },
+      {
+        "path": "Q8_0/Inkling-2-Small-Q8_0-00002-of-00009.gguf",
+        "repo": "unsloth/Inkling-2-Small-GGUF",
+        "revision": "42593c63926d23380ea03d643ab2cde742427608",
+        "sha256": "2d6245524272cceb6edcca54b3f556673f208596798406ad3130f33a285d33ee",
+        "size": 49500001664
+      },
+      {
+        "path": "Q8_0/Inkling-2-Small-Q8_0-00003-of-00009.gguf",
+        "repo": "unsloth/Inkling-2-Small-GGUF",
+        "revision": "42593c63926d23380ea03d643ab2cde742427608",
+        "sha256": "51014758ed9d150141bbcb1d599ba226aa1063f077062779dcff5dd6da6a7f4b",
+        "size": 49500001600
+      },
+      {
+        "path": "Q8_0/Inkling-2-Small-Q8_0-00004-of-00009.gguf",
+        "repo": "unsloth/Inkling-2-Small-GGUF",
+        "revision": "42593c63926d23380ea03d643ab2cde742427608",
+        "sha256": "01bccd2ebe70dc3efffbbf3230c80d77e2e8b79181ed6747d2aa5b5263eb982b",
+        "size": 49500001664
+      },
+      {
+        "path": "Q8_0/Inkling-2-Small-Q8_0-00005-of-00009.gguf",
+        "repo": "unsloth/Inkling-2-Small-GGUF",
+        "revision": "42593c63926d23380ea03d643ab2cde742427608",
+        "sha256": "b043600edc2f48ff6aa4fd8ae2968afad8d95bb7b5834c26e5c32e3555b6a0bf",
+        "size": 49500003520
+      },
+      {
+        "path": "Q8_0/Inkling-2-Small-Q8_0-00006-of-00009.gguf",
+        "repo": "unsloth/Inkling-2-Small-GGUF",
+        "revision": "42593c63926d23380ea03d643ab2cde742427608",
+        "sha256": "bf33b476646f9f885169e087300c3c88f20c43d500f93d73304dcec205639464",
+        "size": 49500003520
+      },
+      {
+        "path": "Q8_0/Inkling-2-Small-Q8_0-00007-of-00009.gguf",
+        "repo": "unsloth/Inkling-2-Small-GGUF",
+        "revision": "42593c63926d23380ea03d643ab2cde742427608",
+        "sha256": "13d24665e95cd79737c4efdf7b89ae9d99d1c9ef8298c17b4a5d503a3329852a",
+        "size": 49500008160
+      },
+      {
+        "path": "Q8_0/Inkling-2-Small-Q8_0-00008-of-00009.gguf",
+        "repo": "unsloth/Inkling-2-Small-GGUF",
+        "revision": "42593c63926d23380ea03d643ab2cde742427608",
+        "sha256": "9288d52d7102130d4e6f8b0aba15c84524cac7dd25a6ec3c0908e9428c80005e",
+        "size": 48219887872
+      },
+      {
+        "path": "Q8_0/Inkling-2-Small-Q8_0-00009-of-00009.gguf",
+        "repo": "unsloth/Inkling-2-Small-GGUF",
+        "revision": "42593c63926d23380ea03d643ab2cde742427608",
+        "sha256": "be23c336071f57a147d0e349f9d15c42384456b7ab8f3462e4e37774fb2d7332",
+        "size": 41278244320
+      },
+      {
+        "path": "mmproj-BF16.gguf",
+        "repo": "unsloth/Inkling-2-Small-GGUF",
+        "revision": "42593c63926d23380ea03d643ab2cde742427608",
+        "sha256": "1860fc73003c39c6eb22a73ec82ff5ade1403eb1a4815198f5604375dce9f40d",
+        "size": 660680928
+      }
+    ],
+    "gated": false,
+    "licence": {
+      "name": "Apache 2.0",
+      "tier": "permissive"
+    },
+    "model": {
+      "engine": "gguf",
+      "spec": {
+        "architecture": "inkling2",
+        "context_length": 1048576,
+        "description": "Inkling 2 Small (Thinking Machines, Apache-2.0, 2026-11): mixture of experts, 594B total and 17B active per token, 384 experts with 8 active, 48 layers, 1M context, image input, reasoning depth per request (reasoning_effort). Q8_0 from the Unsloth GGUF repository, nine files and a BF16 projector; the vendor ships no GGUF. The vendor trained and ships NVFP4 (394 GB); this Q8_0 keeps the original NVFP4 experts bit-exact in all layers and stores the other weights at 8 bit, with mean KL divergence 0.0027 and 98.1 percent same top token against the lossless conversion. Needs about 400 GB of memory.",
+        "download_filename": "inkling-2-small.gguf",
+        "drafter_id": null,
+        "family": "inkling",
+        "hf_filename": "Q8_0/Inkling-2-Small-Q8_0-00001-of-00009.gguf",
+        "hf_repo": "unsloth/Inkling-2-Small-GGUF",
+        "id": "inkling-2-small",
+        "min_ram_gb": 440,
+        "mmproj": {
+          "filename": "mmproj-BF16.gguf"
+        },
+        "moe": {
+          "experts_per_token": 8,
+          "num_experts": 384,
+          "params_per_expert_x10": null,
+          "shared_experts": 0
+        },
+        "mtp_default_draft_n": null,
+        "mtp_kind": "none",
+        "name": "Inkling 2 Small (MoE)",
+        "parameters": "594B (MoE, 17B active)",
+        "promotable": true,
+        "quantization": "Q8_0",
+        "reasoning": {
+          "default_mode": "auto",
+          "supports_thinking": true,
+          "thinking_min_budget_tokens": 16384,
+          "thinking_safe_min_b": 0.0
+        },
+        "serving": {
+          "jinja_required": true,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "reasoning_default": true,
+          "temperature": 1.0,
+          "top_k": 0,
+          "top_p": 1.0
+        },
+        "size_bytes": 387170786432,
+        "template_fix": {
+          "kind": "none"
+        }
+      }
+    }
+  },
+  {
+    "capabilities": [],
+    "capability_priors": {},
+    "components": [
+      {
+        "path": "Ergo-IQ2_XXS-Q2_K.gguf",
+        "repo": "antirez/ergo-gguf",
+        "revision": "6d4d3445d2d0a91250a5c898e1a4fbe05584ef16",
+        "sha256": "5458f08f965cbdb78a3b891db497e603f266ba306b818567966c8cf4b3c74e72",
+        "size": 368112467968
+      }
+    ],
+    "gated": false,
+    "licence": {
+      "conditions": "A licensee or affiliate that runs a Model as a Service business with aggregate gross revenue above US$20M over any 12 consecutive months must sign a separate agreement with Amazon before offering the model (or customised versions) as part of that business. The Acceptable Use Policy (Exhibit A of the licence) applies to every use. Licence text: https://huggingface.co/antirez/ergo-gguf/blob/6d4d3445d2d0a91250a5c898e1a4fbe05584ef16/LICENSE.md",
+      "id": "amazon-ergo-open-weights",
+      "name": "Amazon Ergo Open-Weights License",
+      "tier": "commercial_custom"
+    },
+    "model": {
+      "engine": "ds4",
+      "spec": {
+        "architecture": "ergo",
+        "context_length": 8192,
+        "description": "Amazon Ergo, a mixture-of-experts text model (trained context 1,048,576 tokens; served at 8,192), in antirez's IQ2_XXS/Q2_K quantisation for the ds4 engine. Served in process with the routed experts streamed from SSD: about 40 GiB resident plus an expert cache, one request at a time. Reasoning is on by default. Sampling defaults (temperature 1.0, top_p 0.99) are the values the model's reference GGUF, ggml-org/Ergo-GGUF, publishes as general.sampling.temp and general.sampling.top_p; no min_p is published, so it is off.",
+        "download_filename": "ergo-iq2-xxs-q2-k.gguf",
+        "drafter_id": null,
+        "family": "ergo",
+        "hf_filename": "Ergo-IQ2_XXS-Q2_K.gguf",
+        "hf_repo": "antirez/ergo-gguf",
+        "id": "amazon-ergo",
+        "min_ram_gb": 48,
+        "mtp_default_draft_n": null,
+        "mtp_kind": "none",
+        "name": "Amazon Ergo (IQ2_XXS/Q2_K)",
+        "parameters": "MoE",
+        "promotable": false,
+        "quantization": "IQ2_XXS/Q2_K",
+        "reasoning": {
+          "default_mode": "auto",
+          "supports_thinking": true,
+          "thinking_min_budget_tokens": 8192,
+          "thinking_safe_min_b": 0.0
+        },
+        "serving": {
+          "jinja_required": false,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "reasoning_default": true,
+          "temperature": 1.0,
+          "top_k": 0,
+          "top_p": 0.99
+        },
+        "size_bytes": 368112467968,
+        "template_fix": {
+          "kind": "none"
+        }
+      }
+    }
+  },
+  {
+    "capabilities": [
+      "code",
+      "reasoning",
+      "tools",
+      "vision"
+    ],
+    "capability_priors": {
+      "code": 7820,
+      "research": 8920
+    },
+    "components": [
+      {
+        "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+        "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+        "sha256": "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76",
+        "size": 23664328800
+      },
+      {
+        "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+        "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+        "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+        "size": 11520258240
+      },
+      {
+        "path": "mmproj-BF16.gguf",
+        "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+        "sha256": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e",
+        "size": 902822144
+      }
+    ],
+    "gated": false,
+    "licence": {
+      "name": "Apache 2.0",
+      "tier": "permissive"
+    },
+    "model": {
+      "engine": "gguf",
+      "spec": {
+        "architecture": "qwen4exp",
+        "context_length": 1048576,
+        "description": "Qwen4-35B-A3B (Qwen, Apache-2.0, 2026-12): 56.8B parameters in total (35B backbone, 20B n-gram embedding table, 2B MTP), 3B active per token, 40 layers, 256 experts with 8 routed and 1 shared, 1M context, image input, reasoning effort per request (xhigh, high, low, off). UD-Q4_K_M in two files; the second holds the per-layer n-gram table at IQ4_NL, so the separate engram folder is not needed. BF16 projector from the same repository.",
+        "download_filename": "qwen4-35b-a3b.gguf",
+        "drafter_id": null,
+        "family": "qwen4",
+        "hf_filename": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+        "hf_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "id": "qwen4-35b-a3b",
+        "min_ram_gb": 44,
+        "mmproj": {
+          "filename": "mmproj-BF16.gguf"
+        },
+        "moe": {
+          "experts_per_token": 8,
+          "num_experts": 256,
+          "params_per_expert_x10": null,
+          "shared_experts": 1
+        },
+        "mtp_default_draft_n": null,
+        "mtp_kind": "none",
+        "name": "Qwen4-35B-A3B (MoE)",
+        "parameters": "56.8B (MoE, 3B active)",
+        "promotable": true,
+        "quantization": "UD-Q4_K_M",
+        "reasoning": {
+          "default_mode": "always",
+          "supports_thinking": true,
+          "thinking_min_budget_tokens": 16384,
+          "thinking_safe_min_b": 0.0
+        },
+        "serving": {
+          "jinja_required": true,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "reasoning_default": true,
+          "temperature": 1.0,
+          "top_k": 20,
+          "top_p": 0.949999988079071
+        },
+        "size_bytes": 36087409184,
+        "template_fix": {
+          "kind": "none"
+        }
+      }
+    }
+  },
+  {
+    "capabilities": [
+      "code",
+      "reasoning",
+      "tools",
+      "vision"
+    ],
+    "capability_priors": {},
+    "components": [
+      {
+        "path": "Inkling-2-Mini-IQ4_NL.gguf",
+        "repo": "ggml-org/Inkling-2-Mini-GGUF",
+        "revision": "0bdc580634ceac4c4d921f452777bf44228de9af",
+        "sha256": "cbdf3fa9dc50a4124977980f37da4f1fa764b0cfe800d275cd43d26ce2a81af4",
+        "size": 17627940768
+      },
+      {
+        "path": "mmproj-Inkling-2-Mini-BF16.gguf",
+        "repo": "ggml-org/Inkling-2-Mini-GGUF",
+        "revision": "0bdc580634ceac4c4d921f452777bf44228de9af",
+        "sha256": "e914997fe07fb2066bfdce855ec7275c15bc2b624e5423149f1027839593d9cb",
+        "size": 641805984
+      }
+    ],
+    "gated": false,
+    "licence": {
+      "name": "Apache 2.0",
+      "tier": "permissive"
+    },
+    "model": {
+      "engine": "gguf",
+      "spec": {
+        "architecture": "inkling2loop",
+        "context_length": 1048576,
+        "description": "Inkling 2 Mini (Thinking Machines, Apache-2.0, 2026-11) in a 4-bit IQ4_NL quantisation for nodes with less memory: looped mixture of experts, 26.4B total and 3.4B active per token, 128 experts with 8 active, 1M context, image input, reasoning depth per request (reasoning_effort). From the llama.cpp project GGUF repository, with the BF16 projector; the Q8_0 entry inkling-2-mini is the higher-fidelity choice.",
+        "download_filename": "inkling-2-mini-q4.gguf",
+        "drafter_id": null,
+        "family": "inkling",
+        "hf_filename": "Inkling-2-Mini-IQ4_NL.gguf",
+        "hf_repo": "ggml-org/Inkling-2-Mini-GGUF",
+        "id": "inkling-2-mini-q4",
+        "min_ram_gb": 24,
+        "mmproj": {
+          "filename": "mmproj-Inkling-2-Mini-BF16.gguf"
+        },
+        "moe": {
+          "experts_per_token": 8,
+          "num_experts": 128,
+          "params_per_expert_x10": null,
+          "shared_experts": 0
+        },
+        "mtp_default_draft_n": null,
+        "mtp_kind": "none",
+        "name": "Inkling 2 Mini Q4 (MoE)",
+        "parameters": "26.4B (MoE, 3.4B active)",
+        "promotable": true,
+        "quantization": "IQ4_NL",
+        "reasoning": {
+          "default_mode": "auto",
+          "supports_thinking": true,
+          "thinking_min_budget_tokens": 16384,
+          "thinking_safe_min_b": 0.0
+        },
+        "serving": {
+          "jinja_required": true,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "reasoning_default": true,
+          "temperature": 1.0,
+          "top_k": 0,
+          "top_p": 1.0
+        },
+        "size_bytes": 18269746752,
+        "template_fix": {
+          "kind": "none"
+        }
+      }
+    }
   }
 ]

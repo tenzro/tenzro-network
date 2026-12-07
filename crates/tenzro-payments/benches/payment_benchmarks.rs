@@ -15,7 +15,7 @@ use tenzro_payments::types::{PaymentChallenge, PaymentCredential};
 struct NoneEnrolled;
 
 impl tenzro_payments::EnrolledKeys for NoneEnrolled {
-    fn enrolled_pq_key(&self, _p256_xy: &[u8]) -> tenzro_payments::Result<Option<Vec<u8>>> {
+    fn enrolled_slh_dsa_key(&self, _account_key: &[u8]) -> tenzro_payments::Result<Option<Vec<u8>>> {
         Ok(None)
     }
 }
@@ -26,9 +26,9 @@ fn keys() -> Arc<dyn tenzro_payments::EnrolledKeys> {
 
 const PAYEE: &str = "0909090909090909090909090909090909090909";
 
-fn signer() -> tenzro_crypto::composite::testing::TestHybridSigner {
+fn signer() -> tenzro_crypto::account_signature::testing::TestAccountSigner {
     static SEED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
-    tenzro_crypto::composite::testing::TestHybridSigner::hybrid(
+    tenzro_crypto::account_signature::testing::TestAccountSigner::new(
         SEED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     )
 }

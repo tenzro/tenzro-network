@@ -7935,7 +7935,7 @@ pub(crate) mod tests {
             &self,
             _domain: &[u8],
             _message: &[u8],
-        ) -> tenzro_consensus::Result<tenzro_consensus::CompositeSignature> {
+        ) -> tenzro_consensus::Result<tenzro_consensus::ValidatorSignature> {
             Err(tenzro_consensus::ConsensusError::HardwareKeyUnavailable(
                 "a public key only".into(),
             ))
@@ -8578,9 +8578,6 @@ pub(crate) mod tests {
             tenzro_crypto::pq::MlDsaSigningKey::generate()
                 .verifying_key_bytes()
                 .to_vec(),
-            tenzro_crypto::P256KeyPair::generate()
-                .public_key_sec1()
-                .to_vec(),
         )
         .expect("well-formed key")
     }
@@ -8655,9 +8652,9 @@ pub(crate) mod tests {
     /// A transfer signed by `seed` at `nonce` and `gas_price`, carrying a
     /// memo of `memo` bytes.
     fn sized_transfer(seed: u8, nonce: u64, gas_price: u64, memo: usize) -> SignedTransaction {
-        use tenzro_crypto::composite::HybridSigner as _;
+        use tenzro_crypto::account_signature::AccountSigner as _;
         use tenzro_types::transaction::{Transaction, TransactionType};
-        let signer = tenzro_crypto::composite::testing::TestHybridSigner::p256_only(seed);
+        let signer = tenzro_crypto::account_signature::testing::TestAccountSigner::new(seed);
         let mut tx = Transaction::new(
             tenzro_types::primitives::ChainId::from(1),
             Address::new([seed; 32]),
@@ -8670,11 +8667,11 @@ pub(crate) mod tests {
         tx.memo = (memo > 0).then(|| "m".repeat(memo));
         let sig = signer
             .sign(
-                tenzro_crypto::composite::SignatureContext::Transaction,
+                tenzro_crypto::account_signature::SignatureContext::Transaction,
                 tx.hash().as_bytes(),
             )
             .unwrap();
-        SignedTransaction::new(tx, signer.public_key().p256.clone(), sig)
+        SignedTransaction::new(tx, signer.public_key().ml_dsa.clone(), sig)
     }
 
     /// A transaction larger than any part, at the head of the pool (it pays
@@ -8683,7 +8680,7 @@ pub(crate) mod tests {
     /// pool. A part that fills still ends the cut.
     #[test]
     fn a_transaction_too_large_for_any_part_does_not_stop_the_cut() {
-        const BUDGET: usize = 4_000;
+        const BUDGET: usize = 100_000;
         let mempool = tenzro_consensus::mempool::Mempool::new(Arc::new(
             tenzro_consensus::ConsensusConfig::default(),
         ));
@@ -8730,7 +8727,7 @@ pub(crate) mod tests {
     #[test]
     fn the_pool_refuses_a_transaction_no_part_can_carry() {
         let config = tenzro_consensus::ConsensusConfig {
-            batch_max_bytes: 4_000,
+            batch_max_bytes: 20_000,
             ..tenzro_consensus::ConsensusConfig::default()
         };
         let carried = tenzro_consensus::batch::part_budget(config.batch_max_bytes);
@@ -8758,13 +8755,13 @@ pub(crate) mod tests {
     /// whole run is cut again in nonce order.
     #[test]
     fn a_later_nonce_is_not_cut_while_the_one_before_it_is_unordered() {
-        use tenzro_crypto::composite::HybridSigner as _;
+        use tenzro_crypto::account_signature::AccountSigner as _;
         use tenzro_types::transaction::{Transaction, TransactionType};
         let mempool = tenzro_consensus::mempool::Mempool::new(Arc::new(
             tenzro_consensus::ConsensusConfig::default(),
         ));
         mempool.set_state_reader(Arc::new(AtNonce(0))).unwrap();
-        let signer = tenzro_crypto::composite::testing::TestHybridSigner::p256_only(1);
+        let signer = tenzro_crypto::account_signature::testing::TestAccountSigner::new(1);
         let tx = |nonce: u64| {
             let tx = Transaction::new(
                 tenzro_types::primitives::ChainId::from(1),
@@ -8777,11 +8774,11 @@ pub(crate) mod tests {
             );
             let sig = signer
                 .sign(
-                    tenzro_crypto::composite::SignatureContext::Transaction,
+                    tenzro_crypto::account_signature::SignatureContext::Transaction,
                     tx.hash().as_bytes(),
                 )
                 .unwrap();
-            SignedTransaction::new(tx, signer.public_key().p256.clone(), sig)
+            SignedTransaction::new(tx, signer.public_key().ml_dsa.clone(), sig)
         };
         let cut = |in_flight: &HashMap<Hash, Instant>, ordered: &HashMap<Hash, u64>| {
             let mut out = Vec::new();
@@ -9163,7 +9160,6 @@ pub(crate) mod tests {
             handle.record_compact(&CompactCertificate {
                 checkpoint: cp,
                 slots: Vec::new(),
-                p256: Vec::new(),
                 proof: Vec::new(),
             });
         }
@@ -9294,7 +9290,7 @@ pub(crate) mod tests {
     fn consensus_records_stay_flat_over_years_once_a_chain_proof_covers_them() {
         use crate::proof_log::{ChainProof, ProofLog};
         use tenzro_consensus::{
-            CompositeSignature, Member, SessionCertificate, ValidatorPublicKey,
+            Member, SessionCertificate, ValidatorPublicKey, ValidatorSignature,
         };
         use tenzro_light::light_client::{EpochHandover, HandoverChainJournal};
 
@@ -9309,13 +9305,9 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut log = ProofLog::open(dir.path()).unwrap();
 
-        let key = ValidatorPublicKey {
-            ml_dsa: vec![5; 1952],
-            p256: vec![5; 65],
-        };
-        let signature = CompositeSignature {
+        let key = ValidatorPublicKey::new(vec![5; 1952]).expect("a well-formed key");
+        let signature = ValidatorSignature {
             ml_dsa: vec![7; 3309],
-            p256: vec![7; 64],
         };
         let members: Vec<Member> = (0..4u8)
             .map(|m| Member {
@@ -10359,9 +10351,6 @@ pub(crate) mod tests {
             tenzro_crypto::pq::MlDsaSigningKey::generate()
                 .verifying_key_bytes()
                 .to_vec(),
-            tenzro_crypto::P256KeyPair::generate()
-                .public_key_sec1()
-                .to_vec(),
         )
         .expect("well-formed key");
         let validators = vec![tenzro_consensus::validator::ValidatorInfo::new(
@@ -10428,9 +10417,6 @@ pub(crate) mod tests {
         let key = tenzro_consensus::ValidatorPublicKey::new(
             tenzro_crypto::pq::MlDsaSigningKey::generate()
                 .verifying_key_bytes()
-                .to_vec(),
-            tenzro_crypto::P256KeyPair::generate()
-                .public_key_sec1()
                 .to_vec(),
         )
         .expect("well-formed key");

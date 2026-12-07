@@ -663,6 +663,9 @@ pub struct ModelServeCmd {
     /// Announce the model; any caller may invoke it by paying your per-use
     /// price (free at 0), with no key, even on a node whose service-key gate
     /// is on. Overrides the node's visibility for this model.
+    ///
+    /// Refused for a model whose licence is non-commercial or research-only:
+    /// use --gated or --private for those.
     #[arg(long, conflicts_with_all = ["gated", "private"])]
     public: bool,
 

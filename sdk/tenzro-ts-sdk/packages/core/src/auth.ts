@@ -8,27 +8,30 @@ import type { DpopProver } from "./access";
 import { RpcClient } from "./rpc";
 import { TypedTxClient } from "./typed-tx";
 import {
-	compositeMessageRepresentative,
-	compositeSignatureJson,
-	type HybridSigner,
+	ML_DSA_65_PUBLIC_KEY_LEN,
+	SLH_DSA_PUBLIC_KEY_LEN,
+	type AccountSigner,
+	accountSignatureJson,
+	messageRepresentative,
 } from "./wallet";
 
 /** Signature context of a custody approval: the account-owner context. */
 const ACCOUNT_OWNER_CONTEXT = new TextEncoder().encode("tenzro/rpc/account-owner");
 
 /**
- * A machine root's approval of a custody challenge: its TPM or Secure
- * Enclave composite signature over `challenge_hex` under the account-owner
- * context.
+ * A machine root's approval of a custody challenge: its ML-DSA-65 account
+ * signature over `challenge_hex` under the account-owner context.
  */
 export interface MachineRootAuthorization {
 	challenge_id: string;
-	signature: ReturnType<typeof compositeSignatureJson>;
+	signature: ReturnType<typeof accountSignatureJson>;
 }
 
 /**
- * The root's approval an `authorize` callback returns: a passkey's custody
- * assertion for a human root, a hardware signature for a machine root.
+ * The root's approval an `authorize` callback returns: a human root's
+ * custody authorization (its ML-DSA-65 account signature, named by the
+ * credential id of the key in the account's keystore), or a machine root's
+ * account signature.
  */
 export type RootAuthorization = CustodyAuthorization | MachineRootAuthorization;
 
@@ -39,13 +42,34 @@ function hexBytes(field: string, value: string): Uint8Array {
 	return out;
 }
 
-async function signRootDigest(signer: HybridSigner, digestHex: string) {
-	const mPrime = await compositeMessageRepresentative(
+async function signRootDigest(signer: AccountSigner, digestHex: string) {
+	const mPrime = await messageRepresentative(
 		ACCOUNT_OWNER_CONTEXT,
 		hexBytes("challenge_hex", digestHex),
 	);
-	const [p256, pq] = await signer.signComposite(mPrime);
-	return compositeSignatureJson(p256, pq);
+	return accountSignatureJson(await signer.signAccount(mPrime));
+}
+
+/**
+ * A human root's authorization of `challenge` with the ML-DSA-65 key
+ * `signer` holds (its seed unwrapped on the person's device with their
+ * passkey), named by `credentialIdHex`, the credential id the account's
+ * keystore lists the key under. `anchor` is the account's first key, for an
+ * account with no keystore on chain yet.
+ */
+export async function rootCustodyAuthorization(
+	challenge: CustodyChallengeResponse,
+	signer: AccountSigner,
+	credentialIdHex: string,
+	anchor?: CustodyAuthorization["anchor"],
+): Promise<CustodyAuthorization> {
+	const out: CustodyAuthorization = {
+		challenge_id: challenge.challenge_id,
+		credential_id_hex: credentialIdHex,
+		signature: await signRootDigest(signer, challenge.challenge_hex),
+	};
+	if (anchor) out.anchor = anchor;
+	return out;
 }
 
 /**
@@ -53,9 +77,9 @@ async function signRootDigest(signer: HybridSigner, digestHex: string) {
  * a `RevokeIdentity` transaction carries it.
  */
 export interface RootApproval {
-	/** The root's P-256 key, `x || y` (64 bytes). */
+	/** The root's ML-DSA-65 key (1952 bytes). */
 	root_public_key: number[];
-	/** The composite signature over the challenge, in its JSON form. */
+	/** The account signature over the challenge, in its JSON form. */
 	signature: Record<string, unknown>;
 }
 
@@ -66,43 +90,21 @@ function hexOf(bytes: Uint8Array): string {
 	return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** A machine root's approval of `challenge` with its hardware `signer`. */
-export async function machineRootApproval(
+/** A root's approval of `challenge` with its ML-DSA-65 `signer`. */
+export async function rootApproval(
 	challenge: CustodyChallengeResponse,
-	signer: HybridSigner,
+	signer: AccountSigner,
 ): Promise<RootApproval> {
 	return {
-		root_public_key: Array.from(signer.p256PublicKey()),
+		root_public_key: Array.from(signer.mlDsaPublicKey()),
 		signature: (await signRootDigest(signer, challenge.challenge_hex)) as Record<string, unknown>,
 	};
 }
 
-/**
- * A passkey root's approval: its P-256 key (`x || y`) and its WebAuthn
- * assertion over the challenge's `webauthn_challenge`, as the authenticator
- * returned it.
- */
-export function passkeyRootApproval(
-	publicKey: Uint8Array,
-	assertion: { authenticatorData: Uint8Array; clientDataJSON: Uint8Array; signature: Uint8Array },
-): RootApproval {
-	return {
-		root_public_key: Array.from(publicKey),
-		signature: {
-			classical: {
-				form: "web_authn",
-				authenticator_data: hexOf(assertion.authenticatorData),
-				client_data_json: hexOf(assertion.clientDataJSON),
-				signature: hexOf(assertion.signature),
-			},
-		},
-	};
-}
-
-/** Approve `challenge` as a machine root with its hardware `signer`. */
+/** Approve `challenge` as a machine root with its `signer`. */
 export async function machineRootAuthorization(
 	challenge: CustodyChallengeResponse,
-	signer: HybridSigner,
+	signer: AccountSigner,
 ): Promise<MachineRootAuthorization> {
 	return {
 		challenge_id: challenge.challenge_id,
@@ -117,7 +119,7 @@ export async function machineRootAuthorization(
  */
 export async function machineRootStepUp(
 	stepUp: Record<string, unknown>,
-	signer: HybridSigner,
+	signer: AccountSigner,
 ): Promise<AgentStepUp> {
 	const s = (stepUp.step_up ?? stepUp) as Record<string, unknown>;
 	const field = (name: string): string => {
@@ -125,7 +127,7 @@ export async function machineRootStepUp(
 		if (typeof v !== "string") throw new Error(`step_up.${name} is missing`);
 		return v;
 	};
-	const key = signer.p256PublicKey();
+	const key = signer.mlDsaPublicKey();
 	return {
 		account: field("account"),
 		nonce: field("nonce"),
@@ -172,7 +174,7 @@ export function governanceBallotDigest(
  * account may submit it.
  */
 export async function machineRootBallot(
-	signer: HybridSigner,
+	signer: AccountSigner,
 	chainId: number | bigint,
 	proposalIdHex: string,
 	vote: boolean,
@@ -184,13 +186,12 @@ export async function machineRootBallot(
 	if (validator.length !== 32) throw new Error("validator is a 32-byte account");
 	const nonce = new Uint8Array(randomBytes(16));
 	const digest = governanceBallotDigest(chainId, validator, proposalId, vote, validator, nonce);
-	const mPrime = await compositeMessageRepresentative(ACCOUNT_OWNER_CONTEXT, digest);
-	const [p256, pq] = await signer.signComposite(mPrime);
+	const mPrime = await messageRepresentative(ACCOUNT_OWNER_CONTEXT, digest);
 	return {
 		account: Array.from(validator),
 		nonce: Array.from(nonce),
-		root_public_key: Array.from(signer.p256PublicKey()),
-		signature: compositeSignatureJson(p256, pq),
+		root_public_key: Array.from(signer.mlDsaPublicKey()),
+		signature: accountSignatureJson(await signer.signAccount(mPrime)),
 	};
 }
 
@@ -211,7 +212,7 @@ function hexField(field: string, value: string): string {
  * agents — onboard via the three RPCs exposed here. Each call provisions
  * a TDIP identity (+ permissionless wallet) and returns a JWT bound to a
  * holder-supplied DPoP `jkt` (RFC 7638 thumbprint of the holder's
- * Ed25519 public key).
+ * DPoP public key).
  *
  * Subsequent privileged calls (sign + send transaction, escrow create,
  * release/refund, etc.) authenticate by sending the JWT in the
@@ -225,22 +226,23 @@ export class AuthClient {
 
 	/**
 	 * Onboard a new **human** participant — provisions a TDIP `did:tenzro:human:*`
-	 * identity rooted in the caller's passkey, a permissionless wallet, and
-	 * returns an OAuth 2.1 access token.
+	 * identity rooted in the caller's ML-DSA-65 and SLH-DSA keys (seeds
+	 * unwrapped on the person's device with a passkey's PRF output), a
+	 * permissionless wallet, and returns an OAuth 2.1 access token.
 	 *
-	 * The node only onboards a caller that proves it holds the passkey. This
-	 * method requests the `enroll_passkey` custody challenge for exactly that
-	 * passkey and hands it to `authorize`, which has the authenticator sign
-	 * its `webauthn_challenge`. The SDK never sees the private key.
+	 * The node only onboards a caller that proves it holds the keys. This
+	 * method requests the `enroll_key` custody challenge for exactly that
+	 * ML-DSA-65 key and hands it to `authorize`, which signs it with both
+	 * keys. The SDK never sees a private key.
 	 *
 	 * @param displayName - human-readable label surfaced in approver UIs
-	 * @param credentialIdHex - the passkey's credential id
-	 * @param publicKeyHex - the passkey's P-256 public key, raw `x || y` or
-	 *   SEC1 uncompressed (`04 || x || y`)
-	 * @param authorize - signs the issued challenge on the caller's
-	 *   authenticator; its `credential_id_hex` must be `credentialIdHex`
+	 * @param credentialIdHex - the credential id of the passkey that unlocks the keys
+	 * @param publicKeyHex - the ML-DSA-65 public key (1952 bytes)
+	 * @param slhDsaPublicKeyHex - the SLH-DSA-SHAKE-192s public key (48 bytes)
+	 * @param authorize - signs the issued challenge with the enrolled keys;
+	 *   its `credential_id_hex` must be `credentialIdHex`
 	 * @param dpopJkt - optional RFC 7638 JWK thumbprint of the holder's
-	 *   Ed25519 public key. If supplied, the issued JWT is DPoP-bound to
+	 *   DPoP public key. If supplied, the issued JWT is DPoP-bound to
 	 *   that key and every subsequent privileged call must accompany the
 	 *   bearer with a fresh DPoP proof signed by the same key. Strongly
 	 *   recommended.
@@ -249,6 +251,7 @@ export class AuthClient {
 		displayName: string,
 		credentialIdHex: string,
 		publicKeyHex: string,
+		slhDsaPublicKeyHex: string,
 		authorize: (
 			challenge: CustodyChallengeResponse,
 		) => Promise<CustodyAuthorization>,
@@ -256,22 +259,23 @@ export class AuthClient {
 	): Promise<OnboardSession> {
 		const credentialId = hexField("credentialIdHex", credentialIdHex);
 		const publicKey = hexField("publicKeyHex", publicKeyHex);
-		let passkeyXy: string;
-		if (publicKey.length === 128) {
-			passkeyXy = publicKey;
-		} else if (publicKey.length === 130 && publicKey.startsWith("04")) {
-			passkeyXy = publicKey.slice(2);
-		} else {
+		const slhDsaPublicKey = hexField("slhDsaPublicKeyHex", slhDsaPublicKeyHex);
+		if (publicKey.length !== 2 * ML_DSA_65_PUBLIC_KEY_LEN) {
 			throw new Error(
-				`publicKeyHex must be a raw 64-byte or SEC1 65-byte P-256 key, got ${publicKey.length / 2} bytes`,
+				`publicKeyHex must be a ${ML_DSA_65_PUBLIC_KEY_LEN}-byte ML-DSA-65 key, got ${publicKey.length / 2} bytes`,
+			);
+		}
+		if (slhDsaPublicKey.length !== 2 * SLH_DSA_PUBLIC_KEY_LEN) {
+			throw new Error(
+				`slhDsaPublicKeyHex must be a ${SLH_DSA_PUBLIC_KEY_LEN}-byte SLH-DSA key, got ${slhDsaPublicKey.length / 2} bytes`,
 			);
 		}
 
-		// The challenge names the passkey being enrolled and binds its
+		// The challenge names the key being enrolled and binds its
 		// credential id, so it cannot enrol another credential.
 		const challengeParams: CustodyChallengeParams = {
-			account_address: passkeyXy,
-			operation: "enroll_passkey",
+			account_address: publicKey,
+			operation: "enroll_key",
 			target_hex: credentialId,
 		};
 		const challenge = await this.rpc.call<CustodyChallengeResponse>(
@@ -283,7 +287,8 @@ export class AuthClient {
 		const params: Record<string, unknown> = {
 			display_name: displayName,
 			credential_id: credentialId,
-			public_key: passkeyXy,
+			public_key: publicKey,
+			slh_dsa_public_key: slhDsaPublicKey,
 			authorization,
 		};
 		if (dpopJkt) params.dpop_jkt = dpopJkt;
@@ -296,7 +301,7 @@ export class AuthClient {
 	 * Secure Enclave; `devicePublicKeyHex` is its public half. The controller
 	 * approves the machine's terms, with its hardware key as the single
 	 * serving node, through a `delegate_agent` custody challenge on their
-	 * smart account; `authorize` signs it with a passkey enrolled there.
+	 * smart account; `authorize` signs it with a key enrolled there.
 	 */
 	async onboardDelegatedAgent(
 		accountAddress: string,
@@ -367,13 +372,13 @@ export class AuthClient {
 	}
 
 	/**
-	 * Delegate an agent with its root's approval: a human's passkey, or a machine's hardware key (machineRootAuthorization).
+	 * Delegate an agent with its root's approval: a human root's key ({@link rootCustodyAuthorization}), or a machine root's key (machineRootAuthorization).
 	 *
 	 * `terms` names the controller, the agent, its scope and limits, its
 	 * capabilities, its serving nodes as `[{machine_did, operator_did}]`,
 	 * `min_distinct_operators` and `expires_at_ms`. The node completes each
 	 * serving node's key and returns a challenge over the completed terms;
-	 * `authorize` signs it with a passkey enrolled on the controller's
+	 * `authorize` signs it with a key enrolled on the controller's
 	 * smart account. The serving nodes deliver the agent's access tokens; the
 	 * result says how each delivery went.
 	 */
@@ -401,7 +406,7 @@ export class AuthClient {
 	}
 
 	/**
-	 * Replace a delegated agent's terms with the controller's passkey. The
+	 * Replace a delegated agent's terms with the controller's key. The
 	 * agent's DID stays the same; with `rotateTokens` set, its live access
 	 * tokens are withdrawn and the result counts them.
 	 */
@@ -435,15 +440,14 @@ export class AuthClient {
 	}
 
 	/**
-	 * Revoke an identity with its root's approval (a passkey, or a machine's
-	 * hardware key): a root revokes itself, a delegated agent is revoked by
+	 * Revoke an identity with its root's approval (its ML-DSA-65 key): a root revokes itself, a delegated agent is revoked by
 	 * the controller its terms name, and a machine a root registered by that
 	 * root. `accountAddress` is the approving root's account and
 	 * `approverDid` the root (`did` itself by default).
 	 *
 	 * `approve` signs the `revoke_identity` challenge, which covers `did` and
 	 * `reason`, and returns the root's key and signature
-	 * ({@link passkeyRootApproval}, {@link machineRootApproval}). The SDK puts
+	 * ({@link rootApproval}). The SDK puts
 	 * the approval into a `RevokeIdentity` transaction, signs it with
 	 * `signer` (any account may send it; the approval authorises it) and
 	 * submits it with `tenzro_revokeIdentity`. Every validator re-verifies the
@@ -452,7 +456,7 @@ export class AuthClient {
 	 * revokes every agent it delegated.
 	 */
 	async revokeIdentity(
-		signer: HybridSigner,
+		signer: AccountSigner,
 		accountAddress: string,
 		did: string,
 		approve: (challenge: CustodyChallengeResponse) => Promise<RootApproval>,
@@ -582,7 +586,7 @@ export class AuthClient {
 	 *   and revocation by the AS)
 	 * @param childBearerDid - DID that will be the `sub` of the child JWT
 	 * @param childDpopJkt - RFC 7638 JWK thumbprint of the child holder's
-	 *   Ed25519 public key. The child token will be DPoP-bound to it.
+	 *   DPoP public key. The child token will be DPoP-bound to it.
 	 * @param requestedRar - typed scope envelope (RFC 9396) the child should
 	 *   carry. Must be a subset of the parent's `authorization_details`.
 	 * @param requestedAapCapabilities - AAP `aap_capabilities` claim list.
@@ -791,22 +795,15 @@ export interface AgentActRequest {
 
 /**
  * The root's approval of one held action (`agent_step_up`): `account`,
- * `nonce` and the root's P-256 key `root_public_key` (x||y) hex, and its
- * composite `signature` over the challenge digest under the account-owner
- * context: a passkey assertion (`web_authn` form) for a human root, or the
- * TPM or Secure Enclave signature (`raw` form, with `pq` when the machine
- * has an ML-DSA-65 key enrolled) for a machine root ({@link machineRootStepUp}).
+ * `nonce` and the root's ML-DSA-65 key `root_public_key` hex, and its
+ * account `signature` over the challenge digest under the account-owner
+ * context ({@link machineRootStepUp}).
  */
 export interface AgentStepUp {
 	account: string;
 	nonce: string;
 	root_public_key: string;
-	signature: {
-		classical:
-			| { form: "raw"; signature: string }
-			| { form: "web_authn"; authenticator_data: string; client_data_json: string; signature: string };
-		pq?: string;
-	};
+	signature: ReturnType<typeof accountSignatureJson>;
 }
 
 /** The payment an agent's `pay` action makes. */
@@ -996,7 +993,7 @@ export interface OAuthDiscovery {
 	response_types_supported: string[];
 	/**
 	 * DPoP signing algorithms accepted on proofs — currently `["EdDSA"]`
-	 * (Ed25519 per RFC 8037).
+	 * (DPoP, RFC 9449, fixes the algorithm: an external protocol format).
 	 */
 	dpop_signing_alg_values_supported: string[];
 	/**

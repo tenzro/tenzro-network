@@ -98,8 +98,7 @@ pub fn is_valid_agent_name(name: &str) -> bool {
 }
 
 use tenzro_types::did_derivation::{
-    delegated_machine_id, human_id as human_id_from_passkey,
-    machine_device_id as machine_id_from_device_key,
+    delegated_machine_id, human_id, machine_device_id as machine_id_from_device_key,
 };
 
 /// A parsed Tenzro DID
@@ -119,7 +118,7 @@ pub struct TenzroDid {
 
 impl TenzroDid {
     /// Tests only: a human DID with a random identifier. Every production
-    /// identity derives from its key ([`from_passkey`](Self::from_passkey)).
+    /// identity derives from its key ([`from_human_key`](Self::from_human_key)).
     #[cfg(test)]
     pub fn new_human() -> Self {
         Self {
@@ -129,30 +128,28 @@ impl TenzroDid {
         }
     }
 
-    /// Creates a human DID derived from the passkey credential public key.
+    /// The human DID derived from the person's ML-DSA-65 key.
     ///
-    /// Deterministic: the same passkey always produces the same DID, so an
-    /// identity survives being removed and re-enrolled unchanged — the identity
-    /// is the key. The machine counterpart is [`from_device_key`](Self::from_device_key).
-    pub fn from_passkey(passkey_public_key: &[u8]) -> Self {
+    /// Deterministic: the same key always produces the same DID, so an
+    /// identity survives being removed and re-enrolled unchanged. The machine
+    /// counterpart is [`from_device_key`](Self::from_device_key).
+    pub fn from_human_key(ml_dsa_key: &[u8]) -> Self {
         Self {
             did_type: DidType::Human,
-            id: human_id_from_passkey(passkey_public_key),
+            id: human_id(ml_dsa_key),
             controller_id: None,
         }
     }
-
-    /// Whether this DID is the one [`from_passkey`](Self::from_passkey) produces
-    /// for `passkey_public_key` — the check a relying party runs to confirm the
-    /// DID in front of it is the one that passkey derives.
-    pub fn matches_passkey(&self, passkey_public_key: &[u8]) -> bool {
+    /// Whether this DID is the one [`from_human_key`](Self::from_human_key)
+    /// produces for `ml_dsa_key`: the check a relying party runs to confirm
+    /// the DID in front of it is the one that key derives.
+    pub fn matches_human_key(&self, ml_dsa_key: &[u8]) -> bool {
         self.did_type == DidType::Human
             && self.controller_id.is_none()
-            && self.id == human_id_from_passkey(passkey_public_key)
+            && self.id == human_id(ml_dsa_key)
     }
-
     /// A machine DID delegated by `controller_id`, derived from the machine's
-    /// own device key. Two machines under one controller have two keys and
+    /// own ML-DSA-65 key. Two machines under one controller have two keys and
     /// therefore two DIDs; the same machine re-registering keeps its DID.
     pub fn delegated_machine(controller_id: &str, device_public_key: &[u8]) -> Result<Self> {
         if device_public_key.is_empty() {
@@ -165,8 +162,8 @@ impl TenzroDid {
         })
     }
 
-    /// The DID of the agent `agent_name` delegated by `controller_id` with a
-    /// passkey. The agent has no device key; its identifier derives from the
+    /// The DID of the agent `agent_name` delegated by `controller_id`. The
+    /// agent has no key of its own; its identifier derives from the
     /// controller and the name, so `(controller, name)` is unique.
     pub fn delegated_agent(controller_id: &str, agent_name: &str) -> Result<Self> {
         use sha2::{Digest, Sha256};
@@ -183,13 +180,13 @@ impl TenzroDid {
         Self::delegated_machine(controller_id, &name_hash)
     }
 
-    /// Creates an autonomous machine DID derived from the device public key
-    /// held in this machine's secure element (TPM 2.0, or the Secure Enclave
-    /// on Apple hardware).
+    /// Creates an autonomous machine DID derived from the machine's
+    /// ML-DSA-65 key, which its secure element (TPM 2.0, or the Secure Enclave
+    /// on Apple hardware) holds or seals.
     ///
     /// This is the only autonomous machine DID: its identifier is a function
-    /// of a key the machine holds (for a TPM-admitted machine, its attestation
-    /// key), so the same key re-derives the same DID, a verifier recomputes it
+    /// of a key the machine holds (for a TPM-admitted machine, the attestation
+    /// key whose quote is the evidence for its ML-DSA-65 key), so the same key re-derives the same DID, a verifier recomputes it
     /// from the key presented, and nobody can claim it without that key.
     ///
     /// # Errors
@@ -352,33 +349,33 @@ mod tests {
     }
 
     #[test]
-    fn passkey_did_is_the_same_every_time_for_one_key() {
-        // The identity is the passkey: enrol, remove, enrol again — the same
+    fn human_did_is_the_same_every_time_for_one_key() {
+        // The identity is the key: enrol, remove, enrol again — the same
         // credential key must resolve to the identical DID, never a fresh one.
         let pubkey = vec![0xA1u8; 64];
-        let a = TenzroDid::from_passkey(&pubkey);
-        let b = TenzroDid::from_passkey(&pubkey);
+        let a = TenzroDid::from_human_key(&pubkey);
+        let b = TenzroDid::from_human_key(&pubkey);
         assert_eq!(a, b);
         assert!(a.is_human());
         assert!(!a.has_controller());
-        assert!(a.matches_passkey(&pubkey));
+        assert!(a.matches_human_key(&pubkey));
     }
 
     #[test]
-    fn passkey_did_separates_distinct_keys() {
-        let a = TenzroDid::from_passkey(&[0x11u8; 64]);
-        let b = TenzroDid::from_passkey(&[0x22u8; 64]);
+    fn human_did_separates_distinct_keys() {
+        let a = TenzroDid::from_human_key(&[0x11u8; 64]);
+        let b = TenzroDid::from_human_key(&[0x22u8; 64]);
         assert_ne!(a, b);
-        assert!(!a.matches_passkey(&[0x22u8; 64]));
+        assert!(!a.matches_human_key(&[0x22u8; 64]));
     }
 
     #[test]
-    fn passkey_did_round_trips_through_parse() {
+    fn human_did_round_trips_through_parse() {
         let pubkey = vec![0x7Cu8; 64];
-        let did = TenzroDid::from_passkey(&pubkey);
+        let did = TenzroDid::from_human_key(&pubkey);
         let parsed = TenzroDid::parse(&did.to_string()).unwrap();
         assert_eq!(parsed, did);
-        assert!(parsed.matches_passkey(&pubkey));
+        assert!(parsed.matches_human_key(&pubkey));
     }
 
     #[test]

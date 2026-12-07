@@ -6,7 +6,7 @@
 //! - `exact-eip3009`, `permit2`, `erc7710`: an [`ExactSchemePayload`], the
 //!   EIP-3009 authorization `{from, to, value, validAfter, validBefore, nonce}`
 //!   and its signature.
-//! - `tenzro-hybrid`, `upto`, `batch-settlement`: the signed Tenzro
+//! - `tenzro-mldsa65`, `upto`, `batch-settlement`: the signed Tenzro
 //!   [`PaymentCredential`](crate::types::PaymentCredential), whose signature
 //!   covers the canonical payment authorization (or escrow voucher).
 
@@ -183,7 +183,7 @@ mod tests {
     #[test]
     fn a_non_exact_payload_is_not_read_as_one() {
         let req =
-            X402PaymentRequirement::new("tenzro-hybrid", "tenzro:1337", "1", "0xto", "TNZO", 60);
+            X402PaymentRequirement::new("tenzro-mldsa65", "tenzro:1337", "1", "0xto", "TNZO", 60);
         let p = X402PaymentPayload::new(req, serde_json::json!({ "credential_id": "c" }));
         assert!(p.exact_payload().is_err());
     }

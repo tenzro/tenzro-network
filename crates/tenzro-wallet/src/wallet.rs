@@ -1,18 +1,19 @@
 //! Identity-bound wallet types for Tenzro Network.
 //!
 //! Each wallet holds:
-//!   * the identity's classical public key (the private half lives in the
-//!     holder's hardware — a passkey for a human, a TPM 2.0 / Secure Enclave
-//!     for a machine — and never enters this process),
-//!   * the ML-DSA-65 verifying key the holder registered, when it has one.
+//!   * the identity's ML-DSA-65 public key, which names the account (the
+//!     seed stays with the holder — unlocked by a passkey for a human, sealed
+//!     to a TPM 2.0 / Secure Enclave for a machine — and never enters this
+//!     process),
+//!   * the SLH-DSA key the holder enrolled, when it has one.
 //!
 //! A wallet holds no secret of any kind. Every signature comes from a
-//! [`crate::signing::HybridSigner`] bound to the wallet, which reaches the
+//! [`crate::signing::AccountSigner`] bound to the wallet, which reaches the
 //! holder's hardware.
 
 use crate::error::{Result, WalletError};
 use serde::{Deserialize, Serialize};
-use tenzro_crypto::CompositePublicKey;
+use tenzro_crypto::AccountPublicKey;
 use tenzro_types::AssetId;
 use tenzro_types::primitives::{Address, Timestamp};
 use uuid::Uuid;
@@ -58,17 +59,16 @@ impl From<String> for WalletId {
 
 /// An identity-bound wallet.
 ///
-/// The classical key is held by the holder's secure element and never appears
-/// here; the wallet carries public keys only.
+/// The signing key stays with the holder and never appears here; the wallet carries public keys only.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Wallet {
     /// Unique wallet identifier.
     pub wallet_id: WalletId,
     /// Wallet's address on the network (derived from the identity public key).
     pub address: Address,
-    /// The holder's hardware public keys: the P-256 key that names the account
-    /// and, once enrolled, its hardware ML-DSA-65 key.
-    pub public_key: CompositePublicKey,
+    /// The holder's public keys: the ML-DSA-65 key that names the account
+    /// and, once enrolled, its SLH-DSA key.
+    pub public_key: AccountPublicKey,
     /// List of supported assets.
     pub supported_assets: Vec<AssetId>,
     /// Wallet creation timestamp.
@@ -94,9 +94,9 @@ impl std::fmt::Debug for Wallet {
 }
 
 impl Wallet {
-    /// Create a wallet for keys held in the holder's hardware. The address is
-    /// the account the P-256 key names ([`CompositePublicKey::account_slot`]).
-    pub fn new(wallet_id: WalletId, public_key: CompositePublicKey) -> Self {
+    /// Create a wallet for keys held by the identity holder. The address is
+    /// the account the ML-DSA-65 key names ([`AccountPublicKey::account_slot`]).
+    pub fn new(wallet_id: WalletId, public_key: AccountPublicKey) -> Self {
         let supported_assets = vec![
             AssetId::tnzo(),
             AssetId::from("USDT"),
@@ -164,13 +164,13 @@ impl Wallet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tenzro_crypto::HybridSigner;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::AccountSigner;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
 
     fn build_wallet() -> Wallet {
         Wallet::new(
             WalletId::new(),
-            TestHybridSigner::hybrid(7).public_key().clone(),
+            TestAccountSigner::new(7).public_key().clone(),
         )
     }
 
@@ -182,11 +182,12 @@ mod tests {
     }
 
     #[test]
-    fn a_wallet_is_named_by_its_p256_key() {
-        let signer = TestHybridSigner::hybrid(7);
+    fn a_wallet_is_named_by_its_ml_dsa_key() {
+        let signer = TestAccountSigner::new(7);
         let wallet = build_wallet();
         assert_eq!(wallet.address, signer.address());
-        assert_eq!(wallet.public_key.pq.as_ref().map(Vec::len), Some(1952));
+        assert_eq!(wallet.public_key.ml_dsa.len(), 1952);
+        assert!(wallet.public_key.slh_dsa.is_none());
     }
 
     #[test]

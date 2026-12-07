@@ -15,7 +15,7 @@ The protocol recognizes **three identity classes** under the `did:tenzro:` names
 ## Key Types
 
 - **TenzroIdentity** — Unified identity type for both human and machine identities with JSON serialization (`to_bytes()`/`from_bytes()`)
-- **TenzroDid** — DID parser/formatter supporting all three identity classes: `did:tenzro:human:{uuid}`, `did:tenzro:machine:{controller}:{uuid}` (delegated), `did:tenzro:machine:{uuid}` (autonomous). Constructors derive each DID from its key: `from_passkey()` (human), `delegated_machine(controller_id, device_public_key)` and `delegated_agent(controller_id, agent_name)` (delegated), `from_device_key()` (autonomous machine)
+- **TenzroDid** — DID parser/formatter supporting all three identity classes: `did:tenzro:human:{uuid}`, `did:tenzro:machine:{controller}:{uuid}` (delegated), `did:tenzro:machine:{uuid}` (autonomous). Constructors derive each DID from its key: `from_human_key()` (human, from its ML-DSA-65 key), `delegated_machine(controller_id, device_public_key)` and `delegated_agent(controller_id, agent_name)` (delegated), `from_device_key()` (autonomous machine)
 - **IdentityData** — Enum distinguishing Human (display_name, controlled_machines) from Machine (capabilities, controller_did, reputation, tenzro_agent_id). The two machine sub-classes (delegated vs autonomous) are distinguished by `controller_did: Option<String>` — `Some(human_did)` = delegated, `None` = autonomous.
 - **IdentityRegistry** — Thread-safe central store using DashMap with cascading revocation mirrored from consensus, and RocksDB write-through persistence via `KvStore`
 - **DelegationScope** — the resources and operation bounds of an owner-signed machine-access grant (max_transaction_value, allowed_operations, time_bound, machine resources). Agent authority is not a registry field: it is the agent's consensus Terms
@@ -50,10 +50,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Create registry
     let registry = Arc::new(IdentityRegistry::new());
 
-    // Register a human identity rooted in a passkey
+    // Register a human identity: its DID derives from the ML-DSA-65 key
+    // (with its SLH-DSA key) that the passkey unlocks
     let human = registry.register_human_via_binder(
-        credential_id,         // WebAuthn credential id
-        passkey_public_key,    // the passkey's public key; the DID derives from it
+        credential_id,         // WebAuthn credential id of the passkey that unlocks the keys
+        account_public_key,    // AccountPublicKey: ML-DSA-65 and SLH-DSA keys
         "Alice".to_string(),
     ).await?.identity;
 
@@ -83,7 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Dependencies
 
 - **tenzro-types** — Core types and primitives (KycTier, PaymentProtocolId, IdentityType, Address)
-- **tenzro-crypto** — Cryptographic operations (Ed25519, Secp256k1, signatures::verify)
+- **tenzro-crypto** — Cryptographic operations (ML-DSA-65 and SLH-DSA-SHAKE-192s account signatures, hybrid key agreement)
 - **tenzro-wallet** — hardware-rooted wallet provisioning
 - **tenzro-storage** — KvStore trait for RocksDB write-through persistence
 

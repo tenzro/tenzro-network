@@ -307,12 +307,14 @@ async fn held_quote(
     (epoch, round, mix): (u64, u64, [u8; 32]),
 ) -> Result<tenzro_tee::tpm_attest::TpmEvidence, String> {
     tokio::task::spawn_blocking(move || {
-        use tenzro_crypto::composite::HybridSigner;
-        let signer = tenzro_device_key::HardwareHybridSigner::open_or_create(
+        use tenzro_crypto::account_signature::AccountSigner;
+        let signer = tenzro_device_key::HardwareAccountSigner::open_or_create(
             tenzro_types::did_derivation::MACHINE_KEY_LABEL,
         )
         .map_err(|e| format!("the machine identity key: {e}"))?;
-        let key = [&[0x04u8][..], &signer.public_key().p256].concat();
+        // The quote is attestation evidence about the hardware P-256 key
+        // beside the identity key; it is not a signature of authority.
+        let key = [&[0x04u8][..], signer.external_public_key()].concat();
         tenzro_tee::holder_attest::possession(
             |request| {
                 signer

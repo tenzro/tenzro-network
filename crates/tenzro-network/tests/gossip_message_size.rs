@@ -18,8 +18,7 @@
 use tenzro_consensus::checkpoint::PublishedCertificate;
 use tenzro_finality::checkpoint::{Certificate, Checkpoint};
 use tenzro_finality::key::{
-    CompositeSignature, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, P256_PUBLIC_KEY_LEN,
-    P256_SIGNATURE_LEN, ValidatorPublicKey,
+    ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, ValidatorPublicKey, ValidatorSignature,
 };
 use tenzro_finality::session::SessionCertificate;
 use tenzro_iroh::gossip::MAX_GOSSIP_MESSAGE;
@@ -36,9 +35,9 @@ fn gossip_size(payload: MessagePayload) -> usize {
         .len()
 }
 
-/// `tx_type` in a transaction signed with a full-size composite signature.
+/// `tx_type` in a transaction signed with a full-size ML-DSA-65 signature.
 fn signed(tx_type: TransactionType) -> SignedTransaction {
-    use tenzro_types::account_signature::{ClassicalProof, CompositeSignature};
+    use tenzro_types::account_signature::AccountSignature;
     use tenzro_types::primitives::{Address, ChainId, Nonce};
     let tx = Transaction::new(
         ChainId::from(1337u64),
@@ -51,21 +50,15 @@ fn signed(tx_type: TransactionType) -> SignedTransaction {
     );
     SignedTransaction::new(
         tx,
-        vec![0u8; 64],
-        CompositeSignature {
-            classical: ClassicalProof::Raw {
-                signature: vec![0u8; 64],
-            },
-            pq: Some(vec![0u8; ML_DSA_65_SIGNATURE_LEN]),
-        },
+        vec![0u8; ML_DSA_65_PUBLIC_KEY_LEN],
+        AccountSignature::new(vec![0u8; ML_DSA_65_SIGNATURE_LEN]),
     )
 }
 
-/// A composite signature at its fixed size.
-fn composite_signature() -> CompositeSignature {
-    CompositeSignature {
+/// A validator's vote signature at its fixed size.
+fn vote_signature() -> ValidatorSignature {
+    ValidatorSignature {
         ml_dsa: vec![0u8; ML_DSA_65_SIGNATURE_LEN],
-        p256: vec![0u8; P256_SIGNATURE_LEN],
     }
 }
 
@@ -95,7 +88,7 @@ fn full_bundle_certificate(signers: usize) -> MessagePayload {
             checkpoint,
             signers: (0..signers as u16).collect(),
             sessions: vec![[0; 32]; signers],
-            signatures: vec![composite_signature(); signers],
+            signatures: vec![vote_signature(); signers],
         },
         sessions: vec![
             SessionCertificate {
@@ -105,9 +98,8 @@ fn full_bundle_certificate(signers: usize) -> MessagePayload {
                 validator: [0; 32],
                 session_key: ValidatorPublicKey {
                     ml_dsa: vec![0u8; ML_DSA_65_PUBLIC_KEY_LEN],
-                    p256: vec![0u8; P256_PUBLIC_KEY_LEN],
                 },
-                signature: composite_signature(),
+                signature: vote_signature(),
             };
             signers
         ],

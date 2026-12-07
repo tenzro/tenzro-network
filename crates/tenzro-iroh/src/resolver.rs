@@ -1303,7 +1303,6 @@ mod tests {
         store.offer(client_record).unwrap();
         let channel = PqChannel::new(store);
         channel.set_own_key(ChannelKeys {
-            p256: Arc::new(TestMachineKey::from_seed(70)),
             ml_dsa: Arc::new(TestMachinePq::generate()),
         });
         assert!(

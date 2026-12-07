@@ -40,8 +40,8 @@ fn bench_keystore_store_record(c: &mut Criterion) {
     let wallet_id = tenzro_wallet::WalletId::new();
     let record = WalletRecord {
         public_key: {
-            use tenzro_crypto::HybridSigner;
-            tenzro_crypto::composite::testing::TestHybridSigner::p256_only(1)
+            use tenzro_crypto::AccountSigner;
+            tenzro_crypto::account_signature::testing::TestAccountSigner::new(1)
                 .public_key()
                 .clone()
         },

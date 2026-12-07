@@ -323,6 +323,9 @@ impl ModelRuntime {
             LoadedEntry::Pipeline(_) => Err(session_err(format!(
                 "model {model_id} is served across a layer pipeline, which cannot export a session's cache"
             ))),
+            LoadedEntry::Ds4(_) => Err(session_err(format!(
+                "model {model_id} is served by the ds4 engine, which cannot export a session's cache"
+            ))),
         }
     }
 
@@ -731,7 +734,7 @@ impl SequenceEngine for ModelRuntime {
             LoadedEntry::Batched(engine) => {
                 return self.batched_turn(engine, model_id, session, messages, config);
             }
-            LoadedEntry::Hosted(..) | LoadedEntry::Pipeline(_) => {
+            LoadedEntry::Hosted(..) | LoadedEntry::Pipeline(_) | LoadedEntry::Ds4(_) => {
                 return Err(session_err(format!(
                     "model {model_id} cannot hold a session"
                 )));
@@ -933,7 +936,7 @@ impl SequenceEngine for ModelRuntime {
                     .insert(session.to_string(), Arc::new(std::sync::Mutex::new(s)));
                 return Ok(positions);
             }
-            LoadedEntry::Hosted(..) | LoadedEntry::Pipeline(_) => {
+            LoadedEntry::Hosted(..) | LoadedEntry::Pipeline(_) | LoadedEntry::Ds4(_) => {
                 return Err(session_err(format!(
                     "model {model_id} cannot hold a session"
                 )));

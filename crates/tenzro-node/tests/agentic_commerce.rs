@@ -12,8 +12,8 @@
 //! deterministic, and fast.
 
 use std::sync::Arc;
-use tenzro_crypto::composite::HybridSigner as _;
-use tenzro_crypto::composite::testing::TestHybridSigner;
+use tenzro_crypto::account_signature::AccountSigner as _;
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
 
 use tenzro_identity::{IdentityRegistry, WalletBinder};
 
@@ -38,14 +38,15 @@ fn fresh_identity_registry() -> IdentityRegistry {
 async fn identity_provision_and_wallet_bind() {
     let registry = fresh_identity_registry();
 
-    // The human's passkey P-256 public key.
-    let public_key = TestHybridSigner::p256_only(1).public_key().p256.to_vec();
+    // The human's account key: ML-DSA-65 with its SLH-DSA key.
+    let key = TestAccountSigner::with_slh_dsa(1).public_key().clone();
+    let public_key = key.ml_dsa.clone();
 
     let identity = registry
         .register_human_via_binder(
             // Stand-in for the credential id a WebAuthn ceremony returns.
             b"test-passkey-alice".to_vec(),
-            public_key.clone(),
+            key.clone(),
             "Alice (test)".to_string(),
         )
         .await
@@ -80,9 +81,8 @@ async fn identity_provision_and_wallet_bind() {
     );
 
     // The public key we registered must round-trip on the identity record.
-    assert_eq!(identity.public_keys.len(), 1);
-    assert_eq!(identity.public_keys[0].public_key, public_key);
-    assert_eq!(identity.public_keys[0].key_type, "P-256");
+    assert_eq!(identity.ml_dsa_key, public_key);
+    assert_eq!(Some(&identity.slh_dsa_key), key.slh_dsa.as_ref());
 
     // Resolve the DID through the registry and verify it matches.
     let resolved = registry.resolve(&did_string).expect("resolve DID");
@@ -94,20 +94,20 @@ async fn identity_provision_and_wallet_bind() {
 // 2. MPP challenge → credential → verify → settle
 // ---------------------------------------------------------------------------
 
-fn payer_signer() -> tenzro_crypto::composite::testing::TestHybridSigner {
+fn payer_signer() -> tenzro_crypto::account_signature::testing::TestAccountSigner {
     static SEED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0x40);
-    tenzro_crypto::composite::testing::TestHybridSigner::hybrid(
+    tenzro_crypto::account_signature::testing::TestAccountSigner::new(
         SEED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     )
 }
 
-/// Each payer's account has enrolled the ML-DSA-65 key its signer carries,
-/// as the chain state reader would report after an enrollment.
+/// No payer's account has enrolled an SLH-DSA key, as the chain state reader
+/// would report.
 struct EnrolledPayers;
 
 impl tenzro_payments::EnrolledKeys for EnrolledPayers {
-    fn enrolled_pq_key(&self, p256_xy: &[u8]) -> tenzro_payments::Result<Option<Vec<u8>>> {
-        Ok(tenzro_crypto::composite::testing::TestHybridSigner::hybrid_pq_key(p256_xy))
+    fn enrolled_slh_dsa_key(&self, _account_key: &[u8]) -> tenzro_payments::Result<Option<Vec<u8>>> {
+        Ok(None)
     }
 }
 
@@ -154,7 +154,7 @@ async fn mpp_payment_challenge_credential_settle() {
         tenzro_payments::SettlementLeg::Payer(p) => assert_eq!(
             p.address,
             tenzro_types::Address::new(
-                tenzro_crypto::composite::HybridSigner::public_key(&signer).account_slot()
+                tenzro_crypto::account_signature::AccountSigner::public_key(&signer).account_slot()
             )
         ),
         other => panic!("expected a payer leg, got {other:?}"),

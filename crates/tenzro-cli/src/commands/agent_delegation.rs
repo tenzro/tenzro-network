@@ -178,9 +178,9 @@ impl SignCmd {
             .and_then(serde_json::Value::as_str)
             .context("the challenge carries no challenge_hex")?;
         let digest = hex::decode(digest_hex.trim_start_matches("0x")).context("challenge_hex")?;
-        let (public_key, signature) = crate::keystore::sign_composite(
+        let (public_key, signature) = crate::keystore::sign_as_client(
             &self.key_namespace,
-            tenzro_crypto::composite::SignatureContext::AccountOwner,
+            tenzro_crypto::account_signature::SignatureContext::AccountOwner,
             &digest,
         )?;
         let out = if step_up.get("controller_operation").is_some() {
@@ -264,7 +264,7 @@ async fn post_bond(
 impl CreateAsMachineCmd {
     pub async fn execute(&self) -> Result<()> {
         use crate::rpc::RpcClient;
-        use tenzro_crypto::composite::SignatureContext;
+        use tenzro_crypto::account_signature::SignatureContext;
         let rpc = RpcClient::new(&self.rpc);
         let (account, _) = crate::keystore::client_account(&self.key_namespace)?;
         let signer = crate::keystore::client_signer(&self.key_namespace)?;
@@ -316,7 +316,7 @@ impl CreateAsMachineCmd {
             .as_str()
             .context("the challenge carries no challenge_hex")?;
         let digest = hex::decode(digest_hex.trim_start_matches("0x")).context("challenge_hex")?;
-        let (_, signature) = crate::keystore::sign_composite(
+        let (_, signature) = crate::keystore::sign_as_client(
             &self.key_namespace,
             SignatureContext::AccountOwner,
             &digest,

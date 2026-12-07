@@ -24,6 +24,7 @@
 //! the one a hand-built fixture with every field populated would miss.
 
 use tenzro_network::message::{MessagePayload, NetworkMessage, ProviderAnnouncementMessage};
+use tenzro_types::account_signature::AccountSignature;
 
 /// Round-trip a payload through the exact path gossip uses.
 fn round_trip(payload: MessagePayload, what: &str) {
@@ -77,7 +78,7 @@ fn a_populated_provider_announcement_survives_the_wire() {
     // Signed by a hybrid identity, so the session certificate's composite
     // signature (both legs) crosses the wire.
     let signer = tenzro_crypto::batch::ImmediateRecordSigner::new(std::sync::Arc::new(
-        tenzro_crypto::composite::testing::TestHybridSigner::hybrid(7),
+        tenzro_crypto::account_signature::testing::TestAccountSigner::new(7),
     ));
     tenzro_network::SignedAnnouncement::sign(&mut ann, "did:tenzro:machine:wire", &signer).unwrap();
 
@@ -258,11 +259,7 @@ fn every_transaction_variant_at_defaults() -> Vec<tenzro_types::transaction::Tra
                 resellers: Vec::new(),
                 binding: Default::default(),
                 public_key: Vec::new(),
-                signature: tenzro_types::account_signature::CompositeSignature::classical(
-                    tenzro_types::account_signature::ClassicalProof::Raw {
-                        signature: Vec::new(),
-                    },
-                ),
+                signature: AccountSignature::new(Vec::new()),
                 max_amount: 0,
                 asset: String::new(),
             },
@@ -278,11 +275,7 @@ fn every_transaction_variant_at_defaults() -> Vec<tenzro_types::transaction::Tra
         T::PostMeterBond {
             meter_public_key: Vec::new(),
             amount: 0,
-            consent: tenzro_types::account_signature::CompositeSignature::classical(
-                tenzro_types::account_signature::ClassicalProof::Raw {
-                    signature: Vec::new(),
-                },
-            ),
+            consent: AccountSignature::new(Vec::new()),
         },
         T::WithdrawMeterBond {
             meter_id: [0u8; 32],
@@ -297,11 +290,7 @@ fn every_transaction_variant_at_defaults() -> Vec<tenzro_types::transaction::Tra
                     measured_at_ms: 0,
                     commitments: Default::default(),
                     meter_key: String::new(),
-                    signature: tenzro_types::account_signature::CompositeSignature::classical(
-                        tenzro_types::account_signature::ClassicalProof::Raw {
-                            signature: Vec::new(),
-                        },
-                    ),
+                    signature: AccountSignature::new(Vec::new()),
                 },
             },
         },
@@ -309,12 +298,13 @@ fn every_transaction_variant_at_defaults() -> Vec<tenzro_types::transaction::Tra
         T::IncreaseValidatorStake { additional: 0 },
         T::RegisterValidator {
             ml_dsa_pubkey: Vec::new(),
-            p256_pubkey: Vec::new(),
+            slh_dsa_pubkey: Vec::new(),
             node_key: [0u8; 32],
-            proof_of_possession: Vec::new(),
             node_key_proof: Vec::new(),
             vrf_key: [0u8; 32],
             vrf_key_proof: Vec::new(),
+            proof_of_possession: Vec::new(),
+            slh_dsa_proof: Vec::new(),
             withdrawal_address: zero,
             self_stake: 0,
             metadata_uri: String::new(),
@@ -335,14 +325,10 @@ fn every_transaction_variant_at_defaults() -> Vec<tenzro_types::transaction::Tra
             key_type: String::new(),
             wallet_id: String::new(),
             wallet_address: zero,
-            pq_verifying_key: Vec::new(),
+            slh_dsa_verifying_key: Vec::new(),
             metadata: std::collections::BTreeMap::new(),
             proof: tenzro_types::identity::RegistrationProof::TpmQuote {
-                signature: tenzro_types::account_signature::CompositeSignature::classical(
-                    tenzro_types::account_signature::ClassicalProof::Raw {
-                        signature: Vec::new(),
-                    },
-                ),
+                signature: AccountSignature::new(Vec::new()),
             },
         },
         T::AttestZkProof { proof: Vec::new() },
@@ -404,13 +390,8 @@ fn every_transaction_variant_at_defaults() -> Vec<tenzro_types::transaction::Tra
             approval: tenzro_types::agent_terms::AgentTermsApproval {
                 account: Vec::new(),
                 nonce: [0u8; 16],
-                root_public_key: vec![4u8; 64],
-                signature: tenzro_types::account_signature::CompositeSignature::hybrid(
-                    tenzro_types::account_signature::ClassicalProof::Raw {
-                        signature: vec![5u8; 64],
-                    },
-                    vec![6u8; 3309],
-                ),
+                root_public_key: vec![4u8; 1952],
+                signature: tenzro_types::account_signature::AccountSignature::new(vec![6u8; 3309]),
             },
         },
         T::AgentAct {
@@ -539,8 +520,8 @@ fn every_transaction_variant_at_defaults() -> Vec<tenzro_types::transaction::Tra
             },
         },
         T::AccountKeys {
-            op: tenzro_types::account_signature::AccountKeysOp::EnrollPqKey {
-                ml_dsa_public_key: Vec::new(),
+            op: tenzro_types::account_signature::AccountKeysOp::EnrollSlhDsaKey {
+                slh_dsa_public_key: Vec::new(),
                 possession: Vec::new(),
             },
         },
@@ -565,12 +546,8 @@ fn every_transaction_variant_at_defaults() -> Vec<tenzro_types::transaction::Tra
                 approval: tenzro_types::agent_terms::AgentTermsApproval {
                     account: Vec::new(),
                     nonce: [0u8; 16],
-                    root_public_key: vec![4u8; 64],
-                    signature: tenzro_types::account_signature::CompositeSignature::classical(
-                        tenzro_types::account_signature::ClassicalProof::Raw {
-                            signature: vec![5u8; 64],
-                        },
-                    ),
+                    root_public_key: vec![4u8; 1952],
+                    signature: AccountSignature::new(vec![5u8; 3309]),
                 },
             },
         },
@@ -584,12 +561,8 @@ fn every_transaction_variant_at_defaults() -> Vec<tenzro_types::transaction::Tra
                 approval: tenzro_types::agent_terms::AgentTermsApproval {
                     account: Vec::new(),
                     nonce: [0u8; 16],
-                    root_public_key: vec![4u8; 64],
-                    signature: tenzro_types::account_signature::CompositeSignature::classical(
-                        tenzro_types::account_signature::ClassicalProof::Raw {
-                            signature: vec![5u8; 64],
-                        },
-                    ),
+                    root_public_key: vec![4u8; 1952],
+                    signature: AccountSignature::new(vec![5u8; 3309]),
                 },
             },
         },
@@ -611,8 +584,8 @@ fn every_transaction_variant_at_defaults() -> Vec<tenzro_types::transaction::Tra
         },
         T::RotateValidatorKey {
             ml_dsa_pubkey: Vec::new(),
-            p256_pubkey: Vec::new(),
             proof_of_possession: Vec::new(),
+            slh_dsa_signature: Vec::new(),
         },
         T::HardwareProof {
             op: tenzro_types::hardware_level::HardwareProofOp::Possession {
@@ -622,10 +595,10 @@ fn every_transaction_variant_at_defaults() -> Vec<tenzro_types::transaction::Tra
             },
         },
         T::RegisterValidatorMachine {
-            machine_p256: Vec::new(),
             machine_ml_dsa: Vec::new(),
-            p256_signature: Vec::new(),
+            machine_slh_dsa: Vec::new(),
             ml_dsa_signature: Vec::new(),
+            slh_dsa_signature: Vec::new(),
         },
         T::KeyRelease {
             op: tenzro_types::key_release::KeyReleaseOp::Revoke {
@@ -642,11 +615,7 @@ fn every_transaction_variant_at_defaults() -> Vec<tenzro_types::transaction::Tra
             op: tenzro_types::identity::AttachMachineAttestationOp {
                 did: String::new(),
                 attestation: String::new(),
-                signature: tenzro_types::account_signature::CompositeSignature::classical(
-                    tenzro_types::account_signature::ClassicalProof::Raw {
-                        signature: Vec::new(),
-                    },
-                ),
+                signature: AccountSignature::new(Vec::new()),
             },
         },
         T::SponsoredBond {
@@ -775,13 +744,8 @@ fn signed_default_transaction(
     // carries a correctly sized (unverified) leg.
     SignedTransaction::new(
         tx,
-        vec![0u8; 64],
-        tenzro_types::account_signature::CompositeSignature {
-            classical: tenzro_types::account_signature::ClassicalProof::Raw {
-                signature: vec![0u8; 64],
-            },
-            pq: Some(vec![0u8; 3309]),
-        },
+        vec![0u8; 1952],
+        tenzro_types::account_signature::AccountSignature::new(vec![0u8; 3309]),
     )
 }
 
@@ -1466,13 +1430,17 @@ fn every_op_variant_survives_gossip_block_and_json_rpc() {
             Hash::default(),
             Address::new([0u8; 32]),
         );
-        let block = Block::new(header, ok);
-        if let Err(e) = NetworkMessage::new(MessagePayload::Block(block))
-            .to_bytes()
-            .map_err(|e| e.to_string())
-            .and_then(|b| NetworkMessage::from_bytes(&b).map_err(|e| e.to_string()))
-        {
-            failures.push(format!("[{mode}] block of every op variant: {e}"));
+        // Every variant travels in a block. One block of them all is larger
+        // than a gossip frame, so they go in blocks of 64.
+        for part in ok.chunks(64) {
+            let block = Block::new(header.clone(), part.to_vec());
+            if let Err(e) = NetworkMessage::new(MessagePayload::Block(block))
+                .to_bytes()
+                .map_err(|e| e.to_string())
+                .and_then(|b| NetworkMessage::from_bytes(&b).map_err(|e| e.to_string()))
+            {
+                failures.push(format!("[{mode}] block of op variants: {e}"));
+            }
         }
     }
     assert!(
@@ -1575,13 +1543,13 @@ mod batched {
     use tenzro_crypto::batch::{
         BatchParams, BatchRecordSigner, BatchService, RecordSignature, RecordSigner,
     };
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
     use tenzro_network::{ProviderHeartbeatMessage, SignedAnnouncement};
 
     /// Signs through the batch service at once (a test has no ticker).
     struct Immediate(Arc<BatchService>);
     impl RecordSigner for Immediate {
-        fn identity(&self) -> &tenzro_crypto::composite::CompositePublicKey {
+        fn identity(&self) -> &tenzro_crypto::account_signature::AccountPublicKey {
             self.0.identity()
         }
         fn sign_record(&self, m: &[u8]) -> tenzro_crypto::Result<RecordSignature> {
@@ -1594,7 +1562,7 @@ mod batched {
     fn service(seed: u8) -> Arc<BatchService> {
         Arc::new(
             BatchService::new(
-                Arc::new(TestHybridSigner::hybrid(seed)),
+                Arc::new(TestAccountSigner::new(seed)),
                 BatchParams {
                     max_batch: 8,
                     flush_interval_ms: 1_000,

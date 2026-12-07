@@ -3,7 +3,7 @@
 //! The record the EVM `ZK_VERIFY` precompile reads is consensus state, written
 //! only by an `AttestZkProof` transaction that every validator re-verifies
 //! while executing the block. This module builds that transaction for a proof
-//! the node has itself verified, signs it with the node's hybrid signer and
+//! the node has itself verified, signs it with the node's account signer and
 //! hands it to the mempool.
 
 use std::sync::Arc;
@@ -18,7 +18,7 @@ use crate::node::TenzroNode;
 
 impl TenzroNode {
     /// Submit an `AttestZkProof` transaction for `envelope`, signed by this
-    /// node's hybrid signer. Returns the transaction hash.
+    /// node's account signer. Returns the transaction hash.
     ///
     /// Only a node that runs consensus holds the signer, so only validators
     /// submit attestations on their own account. Anyone else attests by
@@ -31,7 +31,7 @@ impl TenzroNode {
         let signer = self
             .identity_signer()
             .ok_or_else(|| {
-                NodeError::Config("no hybrid signer on this node; cannot attest".to_string())
+                NodeError::Config("no account signer on this node; cannot attest".to_string())
             })?
             .clone();
         let from_addr = Address::new(signer.public_key().account_slot());
@@ -60,13 +60,13 @@ impl TenzroNode {
             gas_price,
         );
         let tx_hash = tx.hash();
-        let composite = signer
+        let signature = signer
             .sign(
-                tenzro_crypto::composite::SignatureContext::Transaction,
+                tenzro_crypto::account_signature::SignatureContext::Transaction,
                 tx_hash.as_bytes(),
             )
             .map_err(|e| NodeError::Config(format!("attestation signing failed: {e}")))?;
-        let signed_tx = SignedTransaction::new(tx, signer.public_key().p256.clone(), composite);
+        let signed_tx = SignedTransaction::new(tx, signer.public_key().ml_dsa.clone(), signature);
         let hash_str = format!("{}", signed_tx.clone().hash());
         consensus
             .submit_transaction(signed_tx.clone())

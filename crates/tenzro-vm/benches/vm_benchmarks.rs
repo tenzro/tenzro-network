@@ -35,7 +35,7 @@ fn bench_evm_transfer(c: &mut Criterion) {
                     0,
                     VmType::Evm,
                     1337,
-                );
+                ).with_block_timestamp_ms(1_700_000_000_000);
 
                 black_box(runtime.execute_transaction(&tx, &mut state).await.unwrap());
             });
@@ -68,7 +68,7 @@ fn bench_evm_transfer(c: &mut Criterion) {
                     0,
                     VmType::Evm,
                     1337,
-                );
+                ).with_block_timestamp_ms(1_700_000_000_000);
 
                 black_box(runtime.execute_transaction(&tx, &mut state).await.unwrap());
             });
@@ -164,8 +164,8 @@ fn bench_gas_estimation(c: &mut Criterion) {
 /// with N threads.
 fn bench_block_stm(c: &mut Criterion) {
     use criterion::BatchSize;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
-    use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
+    use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
     use tenzro_vm::ledger::{BlockFees, execute_in_block};
     use tenzro_vm::parallel::execute_block;
     use tenzro_vm::state_adapter::StateAdapter;
@@ -183,14 +183,14 @@ fn bench_block_stm(c: &mut Criterion) {
 
     struct Account {
         address: Vec<u8>,
-        keys: Option<TestHybridSigner>,
+        keys: Option<TestAccountSigner>,
     }
 
     fn accounts(signed: bool) -> Vec<Account> {
         (0..N)
             .map(|i| {
                 if signed {
-                    let signer = TestHybridSigner::random();
+                    let signer = TestAccountSigner::random();
                     Account {
                         address: signer.address().as_bytes().to_vec(),
                         keys: Some(signer),
@@ -221,13 +221,13 @@ fn bench_block_stm(c: &mut Criterion) {
                     0,
                     VmType::Tenzro,
                     VmConfig::default().chain_id,
-                );
+                ).with_block_timestamp_ms(1_700_000_000_000);
                 if let Some(signer) = &sender.keys {
                     let mut digest = [0u8; 32];
                     digest[..8].copy_from_slice(&(i as u64).to_le_bytes());
                     let sig = signer.sign(SignatureContext::Transaction, &digest).unwrap();
                     tx.signature = Some(sig);
-                    tx.public_key = Some(signer.public_key().p256.clone());
+                    tx.public_key = Some(signer.public_key().ml_dsa.clone());
                     tx.signing_digest = Some(digest.to_vec());
                 }
                 tx

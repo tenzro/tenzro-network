@@ -67,7 +67,7 @@ async fn node(lookup: &MemoryLookup) -> Node {
         dir.path(),
         "stable",
         "0.2.1".parse().unwrap(),
-        vec![key(1).public_sec1()],
+        vec![key(1).public_key()],
     ));
     tokio::spawn(update_notice::serve_inbound(
         hub.clone(),
@@ -158,7 +158,7 @@ async fn a_notice_published_at_one_node_reaches_a_node_that_only_knows_the_relay
         c.dir.path(),
         "stable",
         "0.2.1".parse().unwrap(),
-        vec![key(1).public_sec1()],
+        vec![key(1).public_key()],
     );
     assert_eq!(again.current(now_ms()).unwrap().0.version, "0.2.2");
 

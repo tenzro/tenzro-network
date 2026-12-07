@@ -951,7 +951,7 @@ mod tests {
             .unwrap();
         let stored = crate::native::agent_terms::StoredAgentTerms {
             terms,
-            root: tenzro_types::agent_terms::RootKind::Passkey,
+            root: tenzro_types::agent_terms::RootKind::Human,
             version: 1,
             approval_digest: String::new(),
             updated_at_ms: 0,

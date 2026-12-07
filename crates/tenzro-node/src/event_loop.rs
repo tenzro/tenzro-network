@@ -132,9 +132,8 @@ pub type AnnounceSigner = crate::batch_signing::RuntimeSigner;
 impl AnnounceIdentity {
     /// Announce as the machine whose identity key `signer` signs for.
     pub fn new(signer: Arc<dyn tenzro_crypto::batch::RecordSigner>) -> Self {
-        let sec1 = [&[0x04u8][..], &signer.identity().p256].concat();
         Self {
-            machine_did: tenzro_types::did_derivation::machine_did(&sec1),
+            machine_did: tenzro_types::did_derivation::machine_did(&signer.identity().ml_dsa),
             signer: AnnounceSigner::new(signer),
         }
     }
@@ -155,7 +154,7 @@ impl AnnounceIdentity {
 fn announcer_key_in(
     registry: Option<&IdentityRegistry>,
     machine_did: &str,
-) -> std::result::Result<tenzro_crypto::composite::CompositePublicKey, String> {
+) -> std::result::Result<tenzro_crypto::account_signature::AccountPublicKey, String> {
     let registry = registry.ok_or("no identity registry to resolve announcers")?;
     let identity = registry
         .resolve(machine_did)
@@ -165,7 +164,8 @@ fn announcer_key_in(
     if registry.is_revoked(machine_did) {
         return Err(format!("{machine_did} is revoked"));
     }
-    tenzro_identity::identity_key(&identity)
+    identity
+        .account_key()
         .ok_or_else(|| format!("{machine_did} has no registered hardware key"))
 }
 
@@ -240,7 +240,8 @@ fn payee_bound_in(
     {
         return Ok(());
     }
-    if tenzro_identity::identity_key(&machine)
+    if machine
+        .account_key()
         .is_some_and(|key| Address::new(key.account_slot()) == payee)
     {
         return Ok(());
@@ -378,14 +379,14 @@ impl WarnLimiter {
     }
 }
 
-/// Whether `tx` carries an ML-DSA-65 signature for an account with no
-/// ML-DSA-65 key enrolled in `state`, and is not the transaction enrolling
-/// one: the refusal a node behind the enrolling block gives.
+/// Whether `tx` carries an SLH-DSA leg for an account with no SLH-DSA key
+/// enrolled in `state`, and is not the transaction enrolling one: the
+/// refusal a node behind the enrolling block gives.
 fn no_key_enrolled(tx: &SignedTransaction, state: &dyn tenzro_vm::traits::VmState) -> bool {
     !tx.transaction.tx_type.is_external()
-        && tx.signature.pq.is_some()
+        && tx.signature.slh_dsa.is_some()
         && !matches!(tx.transaction.tx_type, TransactionType::AccountKeys { .. })
-        && tenzro_vm::account_keys::enrolled_pq_key(state, &tx.public_key).is_none()
+        && tenzro_vm::account_keys::enrolled_slh_dsa_key(state, &tx.public_key).is_none()
 }
 
 fn log_refused_transaction(tx_hash: &Hash, e: &tenzro_vm::VmError) {
@@ -635,7 +636,7 @@ impl Ingress {
         // Basic validation; an external wallet transaction carries its
         // signature inside its raw bytes.
         let external = tx.transaction.tx_type.is_external();
-        if !external && !tx.signature.has_classical_leg() && tx.signature.pq.is_none() {
+        if !external && !tx.signature.has_ml_dsa_leg() {
             return Err(NodeError::InvalidTransaction("Empty signature".to_string()));
         }
         if !external && tx.public_key.is_empty() {
@@ -1269,6 +1270,8 @@ pub struct EventLoop {
     /// Read live per tick rather than captured at startup, so a change takes
     /// effect on the next heartbeat instead of at the next restart.
     node_visibility: Option<Arc<parking_lot::RwLock<tenzro_types::Visibility>>>,
+    /// Whether a model's licence lets it be announced as public.
+    public_guard: Option<crate::visibility_rpc::PublicGuard>,
     /// Shared reference to the node's provider pricing for heartbeat announcements
     provider_pricing: Option<Arc<parking_lot::RwLock<crate::node::ProviderPricing>>>,
     /// Shared reference to the node's provider schedule for heartbeat announcements
@@ -1470,7 +1473,6 @@ impl GroupCaps<'_> {
         for entry in active {
             let Ok(key) = tenzro_consensus::ValidatorPublicKey::new(
                 entry.ml_dsa_pubkey.clone(),
-                entry.p256_pubkey.clone(),
             ) else {
                 continue;
             };
@@ -1576,6 +1578,7 @@ impl EventLoop {
             network_models: None,
             served_models: None,
             node_visibility: None,
+            public_guard: None,
             provider_pricing: None,
             provider_schedule: None,
             model_services: None,
@@ -1706,6 +1709,18 @@ impl EventLoop {
         self
     }
 
+    /// Wires the licence check that keeps a non-commercial or research-only
+    /// model from being announced as public.
+    pub fn with_public_guard(mut self, guard: crate::visibility_rpc::PublicGuard) -> Self {
+        self.public_guard = Some(guard);
+        self
+    }
+
+    /// Whether `model_id` may be announced as public. Without a guard, yes.
+    fn may_be_public(&self, model_id: &str) -> bool {
+        self.public_guard.as_ref().is_none_or(|g| g(model_id))
+    }
+
     /// The node's visibility right now.
     fn node_visibility(&self) -> tenzro_types::Visibility {
         self.node_visibility
@@ -1719,7 +1734,11 @@ impl EventLoop {
     fn announced_models(&self) -> (Vec<String>, Vec<String>) {
         self.served_models
             .as_ref()
-            .map(|served| crate::visibility_rpc::announced_models(served, self.node_visibility()))
+            .map(|served| {
+                let open: crate::visibility_rpc::PublicGuard = Arc::new(|_| true);
+                let guard = self.public_guard.as_ref().unwrap_or(&open);
+                crate::visibility_rpc::announced_models(served, self.node_visibility(), guard)
+            })
             .unwrap_or_default()
     }
 
@@ -1898,7 +1917,7 @@ impl EventLoop {
     fn announcer_key(
         &self,
         machine_did: &str,
-    ) -> std::result::Result<tenzro_crypto::composite::CompositePublicKey, String> {
+    ) -> std::result::Result<tenzro_crypto::account_signature::AccountPublicKey, String> {
         announcer_key_in(self.identity_registry.as_deref(), machine_did)
     }
 
@@ -2927,7 +2946,11 @@ impl EventLoop {
                             // heartbeat, no TTL refresh on remote nodes, no
                             // discovery.
                             .filter(|e| {
-                                tenzro_types::Visibility::resolve(*e.value(), node_visibility)
+                                crate::visibility_rpc::resolve_for_licence(
+                                    *e.value(),
+                                    node_visibility,
+                                    self.may_be_public(e.key()),
+                                )
                                     .is_announced()
                             })
                             .map(|e| e.key().clone())
@@ -2948,7 +2971,11 @@ impl EventLoop {
                             };
                             let model_id = entry.key().clone();
                             let visibility =
-                                tenzro_types::Visibility::resolve(*entry.value(), node_visibility);
+                                crate::visibility_rpc::resolve_for_licence(
+                                    *entry.value(),
+                                    node_visibility,
+                                    self.may_be_public(&model_id),
+                                );
                             if !visibility.is_announced() {
                                 // Made private between gathering and sending.
                                 continue;
@@ -4712,19 +4739,17 @@ impl EventLoop {
                 .copied()
                 .unwrap_or_else(|| Self::consensus_voting_power(entry.self_stake));
             let seated = live_set.get_by_address(&entry.address);
-            // A seat matches when its power, its composite key and its node
+            // A seat matches when its power, its consensus key and its node
             // key all agree with the registry.
             if seated.is_some_and(|v| {
                 v.stake == power
                     && v.public_key.ml_dsa == entry.ml_dsa_pubkey
-                    && v.public_key.p256 == entry.p256_pubkey
                     && v.node_key == entry.node_key
             }) {
                 continue;
             }
             let key = match tenzro_consensus::ValidatorPublicKey::new(
                 entry.ml_dsa_pubkey.clone(),
-                entry.p256_pubkey.clone(),
             ) {
                 Ok(key) => key,
                 Err(e) => {
@@ -5671,6 +5696,13 @@ impl EventLoop {
                 .filter(|h| !pending_again.contains(h))
                 .collect();
             consensus.mempool().remove_transactions(&done);
+            // What no block can take any more leaves too. A node that
+            // orders no blocks drops nothing by selecting, and would keep a
+            // transaction no validator took, and its nonce, until restart.
+            let swept = consensus.mempool().remove_unrunnable();
+            if swept > 0 {
+                debug!(swept, height = %block_height, "transactions no block can take left the mempool");
+            }
         }
         let persisted_at = Instant::now();
         debug!(
@@ -6322,7 +6354,6 @@ struct ParsedValidatorRegister {
     from: tenzro_types::primitives::Address,
     self_stake: u128,
     node_key: [u8; 32],
-    p256_pubkey: Vec<u8>,
     ml_dsa_pubkey: Vec<u8>,
     withdrawal_address: tenzro_types::primitives::Address,
     metadata_uri: String,
@@ -6332,20 +6363,21 @@ struct ParsedValidatorRegister {
 ///
 /// Layout (mirror of the inline emit in
 /// `tenzro_vm::native::execute_validator_register`):
-/// `from(32) || stake_le(16) || node_key(32) || p256_pubkey(65) ||
+/// `from(32) || stake_le(16) || node_key(32) || slh_dsa_pubkey(48) ||
 ///  ml_dsa_pubkey_len_le(4) || ml_dsa_pubkey || withdrawal(32) ||
 ///  metadata_uri_len_le(4) || metadata_uri`.
 fn decode_validator_register_log(data: &[u8]) -> Option<ParsedValidatorRegister> {
-    // 32 from + 16 stake + 32 node key + 65 p256 + 4 ml_dsa_len = 149 bytes minimum
-    const HEAD: usize = 149;
+    // 32 from + 16 stake + 32 node key + 48 slh_dsa + 4 ml_dsa_len = 132 bytes minimum
+    const HEAD: usize = 132;
     if data.len() < HEAD {
         return None;
     }
     let from = tenzro_types::primitives::Address::from_bytes(&data[0..32])?;
     let self_stake = u128::from_le_bytes(data[32..48].try_into().ok()?);
     let node_key: [u8; 32] = data[48..80].try_into().ok()?;
-    let p256_pubkey = data[80..145].to_vec();
-    let pq_len = u32::from_le_bytes(data[145..HEAD].try_into().ok()?) as usize;
+    // The SLH-DSA key (80..128) stays in chain state; the registry mirror
+    // holds the consensus key.
+    let pq_len = u32::from_le_bytes(data[128..HEAD].try_into().ok()?) as usize;
     let after_pq = HEAD.checked_add(pq_len)?;
     // Need the ML-DSA key + 32 withdrawal + 4 uri_len after that
     if data.len() < after_pq + 32 + 4 {
@@ -6371,7 +6403,6 @@ fn decode_validator_register_log(data: &[u8]) -> Option<ParsedValidatorRegister>
         from,
         self_stake,
         node_key,
-        p256_pubkey,
         ml_dsa_pubkey,
         withdrawal_address,
         metadata_uri,
@@ -6441,53 +6472,32 @@ pub(crate) fn block_protocol_version(
     named.map_or(parent, |v| v.max(parent))
 }
 
-/// Verifies the P-256 leg of a transaction's signature when its key names
-/// the `from` account. It reads no state. A key that does not name the
-/// account must be a passkey of the account's keystore: that, and the
-/// passkey's assertion for the relying party the keystore records for it,
-/// are checked against state at admission by [`verify_transaction_sender`]
-/// and at execution by the VM, as is the ML-DSA-65 leg against the key
-/// enrolled for the P-256 key ([`verify_transaction_pq_leg`]).
+/// Verifies the ML-DSA-65 signature of a transaction under the key it
+/// carries. It reads no state. Whether that key acts for the `from` account
+/// (it names the account, or the account's keystore links it) is checked
+/// against state at admission by [`verify_transaction_sender`] and at
+/// execution by the VM, as is the SLH-DSA leg of an account that enrolled
+/// one ([`verify_transaction_pq_leg`]).
 ///
 /// The message is `Transaction::hash()` under the transaction signature
 /// context, so a signature minted for another protocol does not verify here.
 pub(crate) fn verify_transaction_signature(signed_tx: &SignedTransaction) -> Result<()> {
-    use tenzro_crypto::composite::{SignatureContext, verify_classical_component};
+    use tenzro_crypto::account_signature::{SignatureContext, verify_ml_dsa_component};
 
     if signed_tx.transaction.tx_type.is_external() {
         return verify_external_transaction(signed_tx);
     }
-
-    let classical = signed_tx.signature.has_classical_leg();
-    if !classical && signed_tx.signature.pq.is_none() {
+    if !signed_tx.signature.has_ml_dsa_leg() {
         return Err(NodeError::InvalidTransaction(
             "transaction signature is empty".to_string(),
         ));
     }
-    if !tenzro_crypto::controls_account(
-        &signed_tx.public_key,
-        signed_tx.transaction.from.as_bytes(),
-    ) {
-        // A passkey of the sender's keystore: its assertion is checked
-        // against state, so it must be there.
-        if !classical {
-            return Err(NodeError::InvalidTransaction(
-                "a passkey signature has no assertion".to_string(),
-            ));
-        }
-        return Ok(());
-    }
-    if !classical {
-        // The account's retirement of its P-256 leg, and its ML-DSA-65 leg,
-        // are checked against state.
-        return Ok(());
-    }
     let tx_hash = signed_tx.transaction.hash();
-    verify_classical_component(
+    verify_ml_dsa_component(
         &signed_tx.public_key,
         SignatureContext::Transaction,
         tx_hash.as_bytes(),
-        &signed_tx.signature.classical,
+        &signed_tx.signature.ml_dsa,
     )
     .map_err(|e| NodeError::InvalidTransaction(format!("transaction signature: {e}")))
 }
@@ -6501,7 +6511,7 @@ pub(crate) fn verify_external_transaction(signed_tx: &SignedTransaction) -> Resu
 
     let tx = &signed_tx.transaction;
     let refuse = |m: String| NodeError::InvalidTransaction(format!("external transaction: {m}"));
-    if signed_tx.signature.has_classical_leg() || !signed_tx.public_key.is_empty() {
+    if signed_tx.signature.has_ml_dsa_leg() || !signed_tx.public_key.is_empty() {
         return Err(refuse(
             "the signature belongs inside the raw bytes".to_string(),
         ));
@@ -6793,7 +6803,6 @@ pub(crate) fn apply_validator_logs<'a>(
                 if let Err(e) = registry.register_candidate(
                     from_addr,
                     parsed.ml_dsa_pubkey,
-                    parsed.p256_pubkey,
                     parsed.node_key,
                     parsed.withdrawal_address,
                     parsed.self_stake,
@@ -6844,7 +6853,7 @@ pub(crate) fn apply_validator_logs<'a>(
             }
 
             t if t == tenzro_vm::native::VALIDATOR_KEY_ROTATION_TOPIC => {
-                let Some((account, ml_dsa, ecdsa)) =
+                let Some((account, ml_dsa)) =
                     tenzro_vm::native::decode_validator_key_rotation_log(data)
                 else {
                     warn!("Malformed ValidatorKeyRotation log payload, skipping");
@@ -6853,9 +6862,7 @@ pub(crate) fn apply_validator_logs<'a>(
                 let Some(addr) = tenzro_types::primitives::Address::from_bytes(account) else {
                     continue;
                 };
-                if let Err(e) =
-                    registry.request_key_rotation(&addr, ml_dsa.to_vec(), ecdsa.to_vec())
-                {
+                if let Err(e) = registry.request_key_rotation(&addr, ml_dsa.to_vec()) {
                     warn!(address = %addr, error = %e, "ValidatorRegistry rejected a key rotation");
                 }
             }
@@ -6894,8 +6901,8 @@ pub(crate) fn apply_validator_logs<'a>(
             }
 
             b"CheckpointEquivocation" => {
-                // Layout: epoch_be(8) || index_be(8) || p256(65) || ml_dsa
-                if data.len() < 16 + 65 {
+                // Layout: epoch_be(8) || index_be(8) || ml_dsa
+                if data.len() < 16 {
                     warn!(
                         len = data.len(),
                         "Malformed CheckpointEquivocation log; skipping"
@@ -6904,9 +6911,9 @@ pub(crate) fn apply_validator_logs<'a>(
                 }
                 let epoch = u64::from_be_bytes(data[..8].try_into().expect("8 bytes"));
                 let index = u64::from_be_bytes(data[8..16].try_into().expect("8 bytes"));
-                let (p256, ml_dsa) = data[16..].split_at(65);
+                let ml_dsa = &data[16..];
                 let deferred = seat_held.take();
-                let Some(entry) = registry.find_by_key(ml_dsa, p256) else {
+                let Some(entry) = registry.find_by_key(ml_dsa) else {
                     warn!(
                         epoch,
                         index, "Checkpoint equivocation by a key the registry does not hold"
@@ -6983,9 +6990,10 @@ pub(crate) fn fee_payer_in_force(
 /// stand, once the rule is live: the memo must be a well-formed consent (it
 /// is never read as a plain memo then), the transaction's type must be one
 /// that may name a payer, the payer another account whose key names it, and
-/// both legs of its signature must verify over the transaction's consent
-/// digest under the fee-payer context, the ML-DSA-65 leg against the key the
-/// payer enrolled. Signature checks only: nothing of the payer's runs.
+/// its ML-DSA-65 signature must verify over the transaction's consent digest
+/// under the fee-payer context, with the SLH-DSA leg against the key the
+/// payer enrolled when it enrolled one. Signature checks only: nothing of
+/// the payer's runs.
 fn verify_fee_payer(
     signed_tx: &SignedTransaction,
     state: &dyn tenzro_vm::traits::VmState,
@@ -6997,17 +7005,21 @@ fn verify_fee_payer(
     let refuse = |e: tenzro_crypto::fee_payer::FeePayerError| {
         NodeError::InvalidTransaction(format!("fee payer: {e}"))
     };
-    let consent = tenzro_crypto::fee_payer::verify_classical(tx)
+    let consent = tenzro_crypto::fee_payer::verify_ml_dsa(tx)
         .unwrap_or(Err(tenzro_crypto::fee_payer::FeePayerError::Malformed(
             "the memo names no payer",
         )))
         .map_err(refuse)?;
     // Held to the rule a transaction signature of the payer's account is
-    // held to: the ML-DSA-65 leg is required, against the key it enrolled.
-    let (expected, _) = tenzro_vm::account_keys::pq_key_for(state, &consent.public_key, None);
-    let policy = tenzro_crypto::composite::PqPolicy::Required;
+    // held to: the SLH-DSA leg against the key it enrolled, if any.
+    let expected = tenzro_vm::account_keys::slh_dsa_key_for(state, &consent.public_key, None);
+    let policy = tenzro_vm::account_keys::policy_for(
+        state,
+        consent.fee_payer.as_bytes(),
+        tenzro_crypto::account_signature::SlhDsaPolicy::WhenPresent,
+    );
 
-    tenzro_crypto::fee_payer::verify_pq_leg(
+    tenzro_crypto::fee_payer::verify_slh_dsa_leg(
         expected.as_deref(),
         &tenzro_crypto::fee_payer::consent_digest(tx, &consent.fee_payer),
         &consent.signature,
@@ -7016,39 +7028,41 @@ fn verify_fee_payer(
     .map_err(refuse)
 }
 
-/// Verifies the ML-DSA-65 leg of a transaction against the key its account
-/// has enrolled in `state`, or, for the enrolment of an account with none,
-/// against the key it enrols. The leg is required: a transaction without it
-/// is refused at admission, and so is any other transaction from an account
-/// with no key enrolled.
+/// Verifies the SLH-DSA leg of a transaction against the key its signing
+/// key has enrolled in `state`, or, for the enrolment of a key with none,
+/// against the key it enrols. An account that enrolled none carries no
+/// SLH-DSA leg; an account that requires the leg is refused without it.
 pub(crate) fn verify_transaction_pq_leg(
     signed_tx: &SignedTransaction,
     state: &dyn tenzro_vm::traits::VmState,
 ) -> Result<()> {
-    use tenzro_crypto::composite::{SignatureContext, verify_pq_component};
+    use tenzro_crypto::account_signature::{SignatureContext, verify_slh_dsa_component};
 
     if signed_tx.transaction.tx_type.is_external() {
         return Ok(());
     }
     verify_fee_payer(signed_tx, state)?;
-    if !signed_tx.signature.has_classical_leg()
-        && !tenzro_vm::account_keys::p256_retired(state, &signed_tx.public_key)
-    {
+    if !signed_tx.signature.has_ml_dsa_leg() {
         return Err(NodeError::InvalidTransaction(
-            "transaction signature: no P-256 leg, and the account has not retired it".to_string(),
+            "transaction signature: no ML-DSA-65 signature".to_string(),
         ));
     }
     let op = match &signed_tx.transaction.tx_type {
         TransactionType::AccountKeys { op } => Some(op),
         _ => None,
     };
-    let (expected, policy) = tenzro_vm::account_keys::pq_key_for(state, &signed_tx.public_key, op);
+    let expected = tenzro_vm::account_keys::slh_dsa_key_for(state, &signed_tx.public_key, op);
+    let policy = tenzro_vm::account_keys::policy_for(
+        state,
+        signed_tx.transaction.from.as_bytes(),
+        tenzro_crypto::account_signature::SlhDsaPolicy::WhenPresent,
+    );
     let tx_hash = signed_tx.transaction.hash();
-    verify_pq_component(
+    verify_slh_dsa_component(
         expected.as_deref(),
         SignatureContext::Transaction,
         tx_hash.as_bytes(),
-        signed_tx.signature.pq.as_deref(),
+        signed_tx.signature.slh_dsa.as_deref(),
         policy,
     )
     .map(|_| ())
@@ -7814,9 +7828,10 @@ pub(crate) fn convert_transaction(signed_tx: &SignedTransaction) -> VmTransactio
         // `ValidatorUpdateMetadataPayload` in `tenzro-vm/src/native/mod.rs`.
         TransactionType::RegisterValidator {
             ml_dsa_pubkey,
-            p256_pubkey,
+            slh_dsa_pubkey,
             node_key,
             proof_of_possession,
+            slh_dsa_proof,
             node_key_proof,
             vrf_key,
             vrf_key_proof,
@@ -7827,9 +7842,10 @@ pub(crate) fn convert_transaction(signed_tx: &SignedTransaction) -> VmTransactio
             #[derive(serde::Serialize)]
             struct ValidatorRegisterPayload<'a> {
                 ml_dsa_pubkey: &'a [u8],
-                p256_pubkey: &'a [u8],
+                slh_dsa_pubkey: &'a [u8],
                 node_key: &'a [u8; 32],
                 proof_of_possession: &'a [u8],
+                slh_dsa_proof: &'a [u8],
                 node_key_proof: &'a [u8],
                 vrf_key: &'a [u8; 32],
                 vrf_key_proof: &'a [u8],
@@ -7839,9 +7855,10 @@ pub(crate) fn convert_transaction(signed_tx: &SignedTransaction) -> VmTransactio
             }
             let payload = ValidatorRegisterPayload {
                 ml_dsa_pubkey,
-                p256_pubkey,
+                slh_dsa_pubkey,
                 node_key,
                 proof_of_possession,
+                slh_dsa_proof,
                 node_key_proof,
                 vrf_key,
                 vrf_key_proof,
@@ -7879,13 +7896,13 @@ pub(crate) fn convert_transaction(signed_tx: &SignedTransaction) -> VmTransactio
         }
         TransactionType::RotateValidatorKey {
             ml_dsa_pubkey,
-            p256_pubkey,
             proof_of_possession,
+            slh_dsa_signature,
         } => {
             let payload = serde_json::json!({
                 "ml_dsa_pubkey": ml_dsa_pubkey,
-                "p256_pubkey": p256_pubkey,
                 "proof_of_possession": proof_of_possession,
+                "slh_dsa_signature": slh_dsa_signature,
             });
             let mut data = SELECTOR_VALIDATOR_ROTATE_KEY.to_vec();
             data.extend_from_slice(
@@ -7894,19 +7911,19 @@ pub(crate) fn convert_transaction(signed_tx: &SignedTransaction) -> VmTransactio
             (0, data, VmType::Tenzro)
         }
         TransactionType::RegisterValidatorMachine {
-            machine_p256,
             machine_ml_dsa,
-            p256_signature,
+            machine_slh_dsa,
             ml_dsa_signature,
+            slh_dsa_signature,
         } => {
             use tenzro_vm::native::validator_machine::{MachineRegistration, ValidatorMachine};
             let payload = MachineRegistration {
                 machine: ValidatorMachine {
-                    p256: machine_p256.clone(),
                     ml_dsa: machine_ml_dsa.clone(),
+                    slh_dsa: machine_slh_dsa.clone(),
                 },
-                p256_signature: p256_signature.clone(),
                 ml_dsa_signature: ml_dsa_signature.clone(),
+                slh_dsa_signature: slh_dsa_signature.clone(),
             };
             let mut data = tenzro_vm::native::SELECTOR_VALIDATOR_MACHINE.to_vec();
             data.extend_from_slice(
@@ -7947,7 +7964,7 @@ pub(crate) fn convert_transaction(signed_tx: &SignedTransaction) -> VmTransactio
             key_type,
             wallet_id,
             wallet_address,
-            pq_verifying_key,
+            slh_dsa_verifying_key,
             metadata,
             proof,
         } => {
@@ -7962,7 +7979,7 @@ pub(crate) fn convert_transaction(signed_tx: &SignedTransaction) -> VmTransactio
                 key_type: key_type.clone(),
                 wallet_id: wallet_id.clone(),
                 wallet_address: *wallet_address,
-                pq_verifying_key: pq_verifying_key.clone(),
+                slh_dsa_verifying_key: slh_dsa_verifying_key.clone(),
                 metadata: metadata.clone(),
                 proof: proof.clone(),
             };
@@ -8137,7 +8154,7 @@ pub(crate) fn convert_transaction(signed_tx: &SignedTransaction) -> VmTransactio
     // so the VM runtime can perform cryptographic verification
     // Any signature goes to the VM, which refuses one it cannot verify; only
     // a transaction carrying none is left unsigned.
-    if signed_tx.signature.has_classical_leg() || signed_tx.signature.pq.is_some() {
+    if signed_tx.signature.has_ml_dsa_leg() {
         vm_tx.signature = Some(signed_tx.signature.clone());
     }
     if !signed_tx.public_key.is_empty() {
@@ -8152,7 +8169,7 @@ pub(crate) fn convert_transaction(signed_tx: &SignedTransaction) -> VmTransactio
     vm_tx.valid_until_ms = Some(signed_tx.transaction.valid_until.0);
     // What the memo says about a fee payer, as far as it can be checked
     // without state; the VM reads it only once the fee payer rule is live.
-    vm_tx.fee_payer = tenzro_crypto::fee_payer::verify_classical(tx).map(|checked| match checked {
+    vm_tx.fee_payer = tenzro_crypto::fee_payer::verify_ml_dsa(tx).map(|checked| match checked {
         Ok(consent) => tenzro_vm::VmFeePayer::Consented {
             digest: tenzro_crypto::fee_payer::consent_digest(tx, &consent.fee_payer).to_vec(),
             account: consent.fee_payer.as_bytes().to_vec(),
@@ -8184,7 +8201,9 @@ mod payee_binding_tests {
             status: IdentityStatus::Active,
             wallet_address: Address::new([wallet; 32]),
             wallet_id: String::new(),
-            pq_verifying_key: Vec::new(),
+            ml_dsa_key: Vec::new(),
+            slh_dsa_key: Vec::new(),
+            key_rotation: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             metadata: Default::default(),
@@ -8293,9 +8312,6 @@ mod epoch_staging_reconcile_tests {
             tenzro_crypto::pq::MlDsaSigningKey::generate()
                 .verifying_key_bytes()
                 .to_vec(),
-            tenzro_crypto::P256KeyPair::generate()
-                .public_key_sec1()
-                .to_vec(),
         )
         .expect("well-formed key");
         (Address::new([seed; 32]), key, [seed; 32])
@@ -8334,7 +8350,6 @@ mod epoch_staging_reconcile_tests {
             .seed_genesis_active(
                 seated_addr,
                 seated_key.ml_dsa.clone(),
-                seated_key.p256.clone(),
                 seated_endpoint,
                 seated_addr,
                 10_000_000 * ONE_TNZO,
@@ -8345,7 +8360,6 @@ mod epoch_staging_reconcile_tests {
             .seed_genesis_active(
                 missing_addr,
                 missing_key.ml_dsa.clone(),
-                missing_key.p256.clone(),
                 missing_endpoint,
                 missing_addr,
                 10_000 * ONE_TNZO,
@@ -8400,7 +8414,6 @@ mod epoch_staging_reconcile_tests {
             .seed_genesis_active(
                 addr,
                 key.ml_dsa.clone(),
-                key.p256.clone(),
                 endpoint,
                 addr,
                 10_000_000 * ONE_TNZO,
@@ -8446,7 +8459,6 @@ mod epoch_staging_reconcile_tests {
                 .seed_genesis_active(
                     seated_addr,
                     seated_key.ml_dsa.clone(),
-                    seated_key.p256.clone(),
                     seated_endpoint,
                     seated_addr,
                     10_000 * ONE_TNZO,
@@ -8461,7 +8473,6 @@ mod epoch_staging_reconcile_tests {
                     .seed_genesis_active(
                         *addr,
                         key.ml_dsa.clone(),
-                        key.p256.clone(),
                         *endpoint,
                         *addr,
                         10_000 * ONE_TNZO,
@@ -8574,10 +8585,10 @@ fn supply_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
-    use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
+    use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
     use tenzro_types::account_signature::{
-        AccountKeysOp, ClassicalProof, CompositeSignature, pq_enrollment_message,
+        AccountKeysOp, AccountSignature, slh_dsa_enrollment_message,
     };
     use tenzro_types::primitives::{Address, ChainId, Nonce};
     use tenzro_types::transaction::Transaction;
@@ -8605,7 +8616,7 @@ mod tests {
     /// signature.
     #[tokio::test]
     async fn ingress_refuses_an_unfunded_sender_before_checking_its_signature() {
-        let sender: [u8; 32] = TestHybridSigner::hybrid(1)
+        let sender: [u8; 32] = TestAccountSigner::new(1)
             .address()
             .as_bytes()
             .try_into()
@@ -8649,13 +8660,13 @@ mod tests {
 
     fn create_test_transaction(nonce: u64) -> SignedTransaction {
         signed(
-            &TestHybridSigner::hybrid(1),
+            &TestAccountSigner::new(1),
             TransactionType::Transfer { amount: 1000 },
             nonce,
         )
     }
 
-    fn unsigned(signer: &TestHybridSigner, tx_type: TransactionType, nonce: u64) -> Transaction {
+    fn unsigned(signer: &TestAccountSigner, tx_type: TransactionType, nonce: u64) -> Transaction {
         Transaction::new(
             ChainId::from(1),
             signer.address(),
@@ -8668,15 +8679,15 @@ mod tests {
     }
 
     /// A machine with a TPM: one hardware key per label, opened by label.
-    fn machine_keys(seed: u8) -> HashMap<&'static str, Arc<TestHybridSigner>> {
+    fn machine_keys(seed: u8) -> HashMap<&'static str, Arc<TestAccountSigner>> {
         HashMap::from([
             (
                 tenzro_types::did_derivation::MACHINE_KEY_LABEL,
-                Arc::new(TestHybridSigner::hybrid(seed)),
+                Arc::new(TestAccountSigner::with_slh_dsa(seed)),
             ),
             (
                 tenzro_types::did_derivation::MACHINE_WALLET_KEY_LABEL,
-                Arc::new(TestHybridSigner::hybrid(seed + 1)),
+                Arc::new(TestAccountSigner::with_slh_dsa(seed + 1)),
             ),
         ])
     }
@@ -8686,19 +8697,17 @@ mod tests {
     /// that key.
     async fn register_machine(
         registry: &IdentityRegistry,
-        keys: &HashMap<&'static str, Arc<TestHybridSigner>>,
+        keys: &HashMap<&'static str, Arc<TestAccountSigner>>,
     ) -> String {
         let identity = keys[tenzro_types::did_derivation::MACHINE_KEY_LABEL].public_key();
-        let sec1 = [&[0x04u8][..], &identity.p256].concat();
-        let did = tenzro_types::did_derivation::machine_did(&sec1);
+        let did = tenzro_types::did_derivation::machine_did(&identity.ml_dsa);
         registry
             .register_autonomous_machine_with_binding(
                 tenzro_identity::TenzroDid::parse(&did).unwrap(),
                 tenzro_identity::WalletBinding {
                     wallet_id: "machine".into(),
                     address: Address::new(identity.account_slot()),
-                    public_key: sec1,
-                    pq_verifying_key: identity.pq.clone().unwrap_or_default(),
+                    public_key: identity.clone(),
                 },
                 Vec::new(),
                 HashMap::new(),
@@ -8710,13 +8719,22 @@ mod tests {
 
     /// The identity the node holding `keys` announces as, built as the node
     /// builds it.
-    fn announcer(keys: &HashMap<&'static str, Arc<TestHybridSigner>>) -> AnnounceIdentity {
+    fn announcer(keys: &HashMap<&'static str, Arc<TestAccountSigner>>) -> AnnounceIdentity {
         let key = keys
             .get(crate::node::SESSION_KEY_LABEL)
             .expect("the machine key")
-            .clone() as Arc<dyn HybridSigner>;
+            .clone() as Arc<dyn AccountSigner>;
         let session = tenzro_crypto::batch::ImmediateRecordSigner::new(key);
         AnnounceIdentity::new(Arc::new(session))
+    }
+
+    /// The date a record carries: the batch that signs it is dated now, and a
+    /// record dated before its batch is the rule, a later one is refused.
+    fn announced_at_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
     }
 
     #[tokio::test]
@@ -8727,6 +8745,7 @@ mod tests {
         let did = register_machine(&registry, &a).await;
 
         let mut ann = tenzro_network::ModelRegistrationMessage {
+            timestamp: announced_at_ms(),
             model_id: "qwen3-0.6b".into(),
             ..Default::default()
         };
@@ -8765,7 +8784,7 @@ mod tests {
         register_machine(&registry, &victim).await;
         register_machine(&registry, &attacker).await;
         // `register_machine` registers each machine with this wallet.
-        let wallet = |keys: &HashMap<&'static str, Arc<TestHybridSigner>>| {
+        let wallet = |keys: &HashMap<&'static str, Arc<TestAccountSigner>>| {
             let key = keys[tenzro_types::did_derivation::MACHINE_KEY_LABEL].public_key();
             format!("0x{}", hex::encode(key.account_slot()))
         };
@@ -8776,6 +8795,7 @@ mod tests {
 
         for (account, taken) in [(wallet(&attacker), true), (wallet(&victim), false)] {
             let mut model = tenzro_network::ModelRegistrationMessage {
+                timestamp: announced_at_ms(),
                 model_id: "qwen3-0.6b".into(),
                 provider: account.clone(),
                 ..Default::default()
@@ -8794,6 +8814,7 @@ mod tests {
             );
 
             let mut provider = tenzro_network::ProviderAnnouncementMessage {
+                timestamp: announced_at_ms(),
                 provider_address: account.clone(),
                 ..Default::default()
             };
@@ -8820,7 +8841,7 @@ mod tests {
 
     /// The wallet `register_machine` registers the machine of `keys` with,
     /// as an announcement names it.
-    fn registered_wallet(keys: &HashMap<&'static str, Arc<TestHybridSigner>>) -> String {
+    fn registered_wallet(keys: &HashMap<&'static str, Arc<TestAccountSigner>>) -> String {
         let key = keys[tenzro_types::did_derivation::MACHINE_KEY_LABEL].public_key();
         format!("0x{}", hex::encode(key.account_slot()))
     }
@@ -8828,7 +8849,7 @@ mod tests {
     /// A fresh model announcement of `model` naming `account`, signed by the
     /// machine of `keys`.
     fn model_announcement(
-        keys: &HashMap<&'static str, Arc<TestHybridSigner>>,
+        keys: &HashMap<&'static str, Arc<TestAccountSigner>>,
         model: &str,
         account: &str,
     ) -> tenzro_network::ModelRegistrationMessage {
@@ -9001,6 +9022,7 @@ mod tests {
 
         let identity = announcer(&a);
         let mut ann = tenzro_network::ModelRegistrationMessage {
+            timestamp: announced_at_ms(),
             model_id: "qwen3-0.6b".into(),
             ..Default::default()
         };
@@ -9035,6 +9057,7 @@ mod tests {
         let identity = announcer(&a);
         assert_eq!(did, identity.machine_did());
         let mut ann = tenzro_network::ModelRegistrationMessage {
+            timestamp: announced_at_ms(),
             model_id: "qwen3-0.6b".into(),
             ..Default::default()
         };
@@ -9325,14 +9348,7 @@ mod tests {
         );
         assert_eq!(pending(), 1, "nonce 0 is taken by the waiting transaction");
 
-        // The refusal reloads the state from storage, which holds no
-        // enrolment: the sender's key is enrolled again.
-        let signer = TestHybridSigner::hybrid(1);
-        enroll(
-            &mut *event_loop.state_adapter.lock().await,
-            &signer,
-            &signer,
-        );
+        // The refusal reloads the state from storage.
         let executed = block_now(1, genesis, vec![tx.clone()]);
         event_loop
             .handle_block_finalized_inner(executed, BlockSource::Ordered)
@@ -9353,15 +9369,10 @@ mod tests {
     /// An event loop whose genesis funds one sender, and that sender's
     /// transfers at a nonce, priced over the base fee.
     async fn funded_sender() -> (EventLoop, Hash, impl Fn(u64) -> SignedTransaction) {
-        let signer = TestHybridSigner::hybrid(1);
+        let signer = TestAccountSigner::new(1);
         let address: [u8; 32] = signer.address().as_bytes().try_into().unwrap();
         let funded = [(address, 1_000_000)];
         let (event_loop, genesis) = event_loop_with_genesis(&funded).await;
-        enroll(
-            &mut *event_loop.state_adapter.lock().await,
-            &signer,
-            &signer,
-        );
         let price =
             tenzro_vm::ledger::block_base_fee(&*event_loop.state_adapter.lock().await).max(1) * 2;
         let transfer = move |nonce: u64| {
@@ -9377,13 +9388,13 @@ mod tests {
             let sig = signer
                 .sign(SignatureContext::Transaction, tx.hash().as_bytes())
                 .unwrap();
-            SignedTransaction::new(tx, signer.public_key().p256.clone(), sig)
+            SignedTransaction::new(tx, signer.public_key().ml_dsa.clone(), sig)
         };
         (event_loop, genesis, transfer)
     }
 
     fn signed(
-        signer: &TestHybridSigner,
+        signer: &TestAccountSigner,
         tx_type: TransactionType,
         nonce: u64,
     ) -> SignedTransaction {
@@ -9391,25 +9402,23 @@ mod tests {
         let sig = signer
             .sign(SignatureContext::Transaction, tx.hash().as_bytes())
             .unwrap();
-        SignedTransaction::new(tx, signer.public_key().p256.clone(), sig)
+        SignedTransaction::new(tx, signer.public_key().ml_dsa.clone(), sig)
     }
 
     fn unsigned_signed_tx(tx: Transaction) -> SignedTransaction {
         SignedTransaction::new(
             tx,
             Vec::new(),
-            CompositeSignature::classical(ClassicalProof::Raw {
-                signature: Vec::new(),
-            }),
+            AccountSignature::new(Vec::new()),
         )
     }
 
-    /// `holder` enrolls `signer`'s ML-DSA-65 key for its own account.
-    fn enroll(state: &mut dyn VmState, holder: &TestHybridSigner, pq: &TestHybridSigner) {
-        let key = pq.public_key().pq.clone().unwrap();
-        tenzro_vm::account_keys::set_enrolled_pq_key(
+    /// `signer` enrolls its SLH-DSA key for its own account.
+    fn enroll(state: &mut dyn VmState, signer: &TestAccountSigner) {
+        let key = signer.public_key().slh_dsa.clone().expect("an SLH-DSA signer");
+        tenzro_vm::account_keys::set_enrolled_slh_dsa_key(
             state,
-            &holder.public_key().p256,
+            &signer.public_key().ml_dsa,
             key,
             &mut Vec::new(),
         );
@@ -9448,7 +9457,7 @@ mod tests {
             )))
             .unwrap();
         mempool.set_state_reader(chain.clone()).unwrap();
-        let signer = TestHybridSigner::hybrid(7);
+        let signer = TestAccountSigner::new(7);
         let sign = |nonce: u64, price: u64| {
             crate::node::sign_validator_transaction(
                 &signer,
@@ -9474,7 +9483,7 @@ mod tests {
 
     #[test]
     fn a_validator_transaction_is_from_the_account_its_keys_control() {
-        let signer = TestHybridSigner::hybrid(3);
+        let signer = TestAccountSigner::new(3);
         let tx = crate::node::sign_validator_transaction(
             &signer,
             1,
@@ -9494,7 +9503,7 @@ mod tests {
     }
 
     #[test]
-    fn the_p256_leg_verifies() {
+    fn the_ml_dsa_signature_verifies() {
         verify_transaction_signature(&create_test_transaction(0)).unwrap();
     }
 
@@ -9502,26 +9511,26 @@ mod tests {
     /// authorize a transaction.
     #[test]
     fn a_signature_from_another_context_is_refused() {
-        let signer = TestHybridSigner::hybrid(4);
+        let signer = TestAccountSigner::new(4);
         let tx = unsigned(&signer, TransactionType::Transfer { amount: 1 }, 0);
         let sig = signer
             .sign(SignatureContext::AgentMessage, tx.hash().as_bytes())
             .unwrap();
-        let tx = SignedTransaction::new(tx, signer.public_key().p256.clone(), sig);
+        let tx = SignedTransaction::new(tx, signer.public_key().ml_dsa.clone(), sig);
         assert!(verify_transaction_signature(&tx).is_err());
     }
 
     /// A key that does not name the `from` account cannot spend it.
     #[test]
-    fn a_foreign_p256_key_cannot_spend_an_account() {
-        let victim = TestHybridSigner::p256_only(5);
-        let attacker = TestHybridSigner::p256_only(6);
+    fn a_foreign_ml_dsa_key_cannot_spend_an_account() {
+        let victim = TestAccountSigner::new(5);
+        let attacker = TestAccountSigner::new(6);
         let mut tx = unsigned(&attacker, TransactionType::Transfer { amount: 1 }, 0);
         tx.from = victim.address();
         let sig = attacker
             .sign(SignatureContext::Transaction, tx.hash().as_bytes())
             .unwrap();
-        let tx = SignedTransaction::new(tx, attacker.public_key().p256.clone(), sig);
+        let tx = SignedTransaction::new(tx, attacker.public_key().ml_dsa.clone(), sig);
         assert!(verify_transaction_sender(&tx, &tenzro_vm::StateAdapter::new()).is_err());
     }
 
@@ -9532,16 +9541,14 @@ mod tests {
     #[tokio::test]
     async fn a_block_transaction_with_no_signature_does_not_execute() {
         use tenzro_vm::traits::VmState as _;
-        let victim = TestHybridSigner::p256_only(12);
-        let other = TestHybridSigner::p256_only(13);
+        let victim = TestAccountSigner::new(12);
+        let other = TestAccountSigner::new(13);
         let mut tx = unsigned(&other, TransactionType::Transfer { amount: 1 }, 0);
         tx.from = victim.address();
         let tx = SignedTransaction::new(
             tx,
-            other.public_key().p256.clone(),
-            CompositeSignature::classical(ClassicalProof::Raw {
-                signature: Vec::new(),
-            }),
+            other.public_key().ml_dsa.clone(),
+            AccountSignature::new(Vec::new()),
         );
         if verify_transaction_signature(&tx).is_err() {
             return;
@@ -9568,16 +9575,14 @@ mod tests {
     /// account its key does not name, must not pass them.
     #[test]
     fn the_rpc_submission_checks_refuse_a_transaction_with_no_signature() {
-        let victim = TestHybridSigner::p256_only(12);
-        let other = TestHybridSigner::p256_only(13);
+        let victim = TestAccountSigner::new(12);
+        let other = TestAccountSigner::new(13);
         let mut tx = unsigned(&other, TransactionType::Transfer { amount: 1 }, 0);
         tx.from = victim.address();
         let tx = SignedTransaction::new(
             tx,
-            other.public_key().p256.clone(),
-            CompositeSignature::classical(ClassicalProof::Raw {
-                signature: Vec::new(),
-            }),
+            other.public_key().ml_dsa.clone(),
+            AccountSignature::new(Vec::new()),
         );
         let state = tenzro_vm::StateAdapter::new();
         assert!(
@@ -9610,44 +9615,40 @@ mod tests {
         assert_eq!(block_protocol_version(1, 150, Some(&unparsed)), 1);
     }
 
-    /// Once an account retires its P-256 leg, admission and execution take
-    /// its ML-DSA-65 leg alone; before that, admission refuses it.
+    /// Admission refuses a transaction that carries no ML-DSA-65 signature.
     #[test]
-    fn admission_takes_the_ml_dsa_leg_alone_once_p256_is_retired() {
-        let owner = TestHybridSigner::hybrid(14);
+    fn admission_refuses_a_transaction_without_an_ml_dsa_signature() {
+        let owner = TestAccountSigner::new(14);
+        let state = tenzro_vm::StateAdapter::new();
+        let tx = unsigned(&owner, TransactionType::Transfer { amount: 1 }, 0);
+        let none = SignedTransaction::new(
+            tx,
+            owner.public_key().ml_dsa.clone(),
+            AccountSignature::new(Vec::new()),
+        );
+        assert!(verify_transaction_signature(&none).is_err());
+        let err = verify_transaction_pq_leg(&none, &state).unwrap_err();
+        assert!(err.to_string().contains("no ML-DSA-65 signature"), "{err}");
+    }
+
+    /// Once an account has an SLH-DSA key enrolled, admission refuses a
+    /// transaction without that leg and one whose SLH-DSA leg is from
+    /// another key.
+    #[test]
+    fn admission_refuses_a_stripped_or_grafted_slh_dsa_leg_once_enrolled() {
+        let owner = TestAccountSigner::with_slh_dsa(8);
+        let other = TestAccountSigner::with_slh_dsa(9);
         let mut state = tenzro_vm::StateAdapter::new();
-        enroll(&mut state, &owner, &owner);
+
         let tx = unsigned(&owner, TransactionType::Transfer { amount: 1 }, 0);
         let mut sig = owner
             .sign(SignatureContext::Transaction, tx.hash().as_bytes())
             .unwrap();
-        sig.classical = ClassicalProof::Raw {
-            signature: Vec::new(),
-        };
-        let pq_only = SignedTransaction::new(tx, owner.public_key().p256.clone(), sig);
-        verify_transaction_signature(&pq_only).unwrap();
-        assert!(verify_transaction_pq_leg(&pq_only, &state).is_err());
-        tenzro_vm::account_keys::retire_p256(&mut state, &owner.public_key().p256, &mut Vec::new());
-        verify_transaction_pq_leg(&pq_only, &state).unwrap();
-        assert!(convert_transaction(&pq_only).signature.is_some());
-    }
-
-    /// Once an account has an ML-DSA-65 key enrolled, admission refuses a
-    /// transaction signed with its P-256 key alone (a stolen P-256 key), and
-    /// one whose ML-DSA-65 leg is from another key.
-    #[test]
-    fn admission_refuses_a_stripped_or_grafted_pq_leg_once_enrolled() {
-        let owner = TestHybridSigner::hybrid(8);
-        let p256_alone = TestHybridSigner::p256_only(8);
-        let other_pq = TestHybridSigner::hybrid(9);
-        let mut state = tenzro_vm::StateAdapter::new();
-
-        let stripped = signed(&p256_alone, TransactionType::Transfer { amount: 1 }, 0);
+        sig.slh_dsa = None;
+        let stripped = SignedTransaction::new(tx.clone(), owner.public_key().ml_dsa.clone(), sig);
         verify_transaction_signature(&stripped).unwrap();
-        // Before enrolling, a classical-only transaction is refused too.
-        assert!(verify_transaction_pq_leg(&stripped, &state).is_err());
 
-        enroll(&mut state, &owner, &owner);
+        enroll(&mut state, &owner);
         verify_transaction_pq_leg(
             &signed(&owner, TransactionType::Transfer { amount: 1 }, 0),
             &state,
@@ -9655,15 +9656,14 @@ mod tests {
         .unwrap();
         assert!(verify_transaction_pq_leg(&stripped, &state).is_err());
 
-        let tx = unsigned(&owner, TransactionType::Transfer { amount: 1 }, 0);
         let mut sig = owner
             .sign(SignatureContext::Transaction, tx.hash().as_bytes())
             .unwrap();
-        sig.pq = other_pq
+        sig.slh_dsa = other
             .sign(SignatureContext::Transaction, tx.hash().as_bytes())
             .unwrap()
-            .pq;
-        let grafted = SignedTransaction::new(tx, owner.public_key().p256.clone(), sig);
+            .slh_dsa;
+        let grafted = SignedTransaction::new(tx, owner.public_key().ml_dsa.clone(), sig);
         verify_transaction_signature(&grafted).unwrap();
         assert!(verify_transaction_pq_leg(&grafted, &state).is_err());
     }
@@ -9677,14 +9677,14 @@ mod tests {
     #[test]
     fn a_fee_payer_memo_is_checked_only_once_the_rule_is_live() {
         use tenzro_crypto::fee_payer::{FeePayerConsent, MEMO_PREFIX, consent_digest};
-        let sender = TestHybridSigner::hybrid(40);
-        let payer = TestHybridSigner::hybrid(41);
+        let sender = TestAccountSigner::with_slh_dsa(40);
+        let payer = TestAccountSigner::with_slh_dsa(41);
         let mut state = tenzro_vm::StateAdapter::new();
-        enroll(&mut state, &sender, &sender);
-        enroll(&mut state, &payer, &payer);
-        let consent = |who: &TestHybridSigner, tx: &Transaction| FeePayerConsent {
+        enroll(&mut state, &sender);
+        enroll(&mut state, &payer);
+        let consent = |who: &TestAccountSigner, tx: &Transaction| FeePayerConsent {
             fee_payer: who.address(),
-            public_key: who.public_key().p256.clone(),
+            public_key: who.public_key().ml_dsa.clone(),
             signature: who
                 .sign(
                     SignatureContext::FeePayer,
@@ -9698,7 +9698,7 @@ mod tests {
             let sig = sender
                 .sign(SignatureContext::Transaction, tx.hash().as_bytes())
                 .unwrap();
-            SignedTransaction::new(tx, sender.public_key().p256.clone(), sig)
+            SignedTransaction::new(tx, sender.public_key().ml_dsa.clone(), sig)
         };
         let body = unsigned(&sender, TransactionType::Transfer { amount: 1 }, 0);
         // `unsigned` stamps the time it runs at; the consent is over the
@@ -9709,22 +9709,22 @@ mod tests {
             let sig = sender
                 .sign(SignatureContext::Transaction, tx.hash().as_bytes())
                 .unwrap();
-            SignedTransaction::new(tx, sender.public_key().p256.clone(), sig)
+            SignedTransaction::new(tx, sender.public_key().ml_dsa.clone(), sig)
         };
-        let good = signed_with(consent(&payer, &body).to_memo().unwrap());
-        let mut classical = consent(&payer, &body);
-        classical.signature.pq = None;
+        let good = signed_with(consent(&payer, &body).to_memo());
+        let mut ml_dsa_only = consent(&payer, &body);
+        ml_dsa_only.signature.slh_dsa = None;
         let mut other_nonce = body.clone();
         other_nonce.nonce = Nonce::from(1);
         let bad = [
             // Not a consent at all.
             with_memo(format!("{MEMO_PREFIX}not-a-consent")),
-            // The P-256 leg alone, for a payer with an ML-DSA-65 key enrolled.
-            signed_with(classical.to_memo().unwrap()),
+            // The ML-DSA-65 leg alone, for a payer with an SLH-DSA key enrolled.
+            signed_with(ml_dsa_only.to_memo()),
             // A consent the payer gave for the sender's next transaction.
-            signed_with(consent(&payer, &other_nonce).to_memo().unwrap()),
+            signed_with(consent(&payer, &other_nonce).to_memo()),
             // The sender naming itself.
-            signed_with(consent(&sender, &body).to_memo().unwrap()),
+            signed_with(consent(&sender, &body).to_memo()),
         ];
         let admitted = |tx: &SignedTransaction, state: &tenzro_vm::StateAdapter| {
             verify_transaction_signature(tx)
@@ -9763,89 +9763,96 @@ mod tests {
         ));
     }
 
-    /// The ML-DSA-65 leg is mandatory by default: a classical-only
-    /// transaction is refused, a hybrid-signed one is refused until the
-    /// account enrolls its key, and once the key is enrolled the hybrid
-    /// transaction is accepted and the classical-only one is not.
+    /// A P-256 signature is not a transaction signature: a transaction
+    /// signed by a device's external P-256 key alone is refused. An account
+    /// enrolls its SLH-DSA key, and from then a transaction without that
+    /// leg is refused.
     #[test]
     fn a_classical_only_transaction_is_refused_and_an_enrolled_account_works_end_to_end() {
-        let owner = TestHybridSigner::hybrid(30);
-        let p256_alone = TestHybridSigner::p256_only(30);
+        let owner = TestAccountSigner::with_slh_dsa(30);
         let mut state = tenzro_vm::StateAdapter::new();
         let transfer = || TransactionType::Transfer { amount: 1 };
 
-        let classical = signed(&p256_alone, transfer(), 0);
-        verify_transaction_signature(&classical).unwrap();
-        let err = verify_transaction_pq_leg(&classical, &state).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("requires the hardware ML-DSA-65 leg"),
-            "{err}"
+        let tx = unsigned(&owner, transfer(), 0);
+        let p256 = owner.sign_external(tx.hash().as_bytes()).unwrap();
+        let classical = SignedTransaction::new(
+            tx,
+            owner.external_public_key().to_vec(),
+            AccountSignature::new(p256),
         );
+        assert!(verify_transaction_signature(&classical).is_err());
 
-        // A fresh account's transfer carries the leg but has no key to check
-        // it against: it enrols first.
-        assert!(verify_transaction_pq_leg(&signed(&owner, transfer(), 0), &state).is_err());
-
-        let key = owner.public_key().pq.clone().unwrap();
-        let msg = pq_enrollment_message(&owner.public_key().account_slot(), &key);
+        // A fresh account has no SLH-DSA key to check a leg against: it
+        // enrols its key with a transaction carrying that key's leg.
+        let key = owner.public_key().slh_dsa.clone().unwrap();
+        let msg = slh_dsa_enrollment_message(&owner.public_key().account_slot(), &key);
         let possession = owner
-            .sign(SignatureContext::PqKeyEnrollment, &msg)
+            .sign(SignatureContext::SlhDsaKeyEnrollment, &msg)
             .unwrap()
-            .pq
+            .slh_dsa
             .unwrap();
         let enrol = TransactionType::AccountKeys {
-            op: AccountKeysOp::EnrollPqKey {
-                ml_dsa_public_key: key,
+            op: AccountKeysOp::EnrollSlhDsaKey {
+                slh_dsa_public_key: key,
                 possession,
             },
         };
         verify_transaction_pq_leg(&signed(&owner, enrol, 0), &state).unwrap();
-        enroll(&mut state, &owner, &owner);
+        enroll(&mut state, &owner);
 
         verify_transaction_pq_leg(&signed(&owner, transfer(), 1), &state).unwrap();
-        assert!(verify_transaction_pq_leg(&signed(&p256_alone, transfer(), 1), &state).is_err());
+        let tx = unsigned(&owner, transfer(), 1);
+        let mut sig = owner
+            .sign(SignatureContext::Transaction, tx.hash().as_bytes())
+            .unwrap();
+        sig.slh_dsa = None;
+        let without_leg = SignedTransaction::new(tx, owner.public_key().ml_dsa.clone(), sig);
+        assert!(verify_transaction_pq_leg(&without_leg, &state).is_err());
     }
 
     /// An enrollment carries the leg of the key it enrolls when none is
     /// enrolled, and of the enrolled key when it replaces one.
     #[test]
     fn admission_checks_an_enrollment_against_the_right_key() {
-        let owner = TestHybridSigner::hybrid(10);
-        let next = TestHybridSigner::hybrid(11);
-        let enroll_op = |pq: &TestHybridSigner| {
-            let key = pq.public_key().pq.clone().unwrap();
-            let msg = pq_enrollment_message(&owner.public_key().account_slot(), &key);
-            let possession = pq
-                .sign(SignatureContext::PqKeyEnrollment, &msg)
+        let owner = TestAccountSigner::with_slh_dsa(10);
+        let next = TestAccountSigner::with_slh_dsa(11);
+        let enroll_op = |slh: &TestAccountSigner| {
+            let key = slh.public_key().slh_dsa.clone().unwrap();
+            let msg = slh_dsa_enrollment_message(&owner.public_key().account_slot(), &key);
+            let possession = slh
+                .sign(SignatureContext::SlhDsaKeyEnrollment, &msg)
                 .unwrap()
-                .pq
+                .slh_dsa
                 .unwrap();
             TransactionType::AccountKeys {
-                op: AccountKeysOp::EnrollPqKey {
-                    ml_dsa_public_key: key,
+                op: AccountKeysOp::EnrollSlhDsaKey {
+                    slh_dsa_public_key: key,
                     possession,
                 },
             }
         };
         let mut state = tenzro_vm::StateAdapter::new();
         verify_transaction_pq_leg(&signed(&owner, enroll_op(&owner), 0), &state).unwrap();
-        let p256_alone = TestHybridSigner::p256_only(10);
-        assert!(
-            verify_transaction_pq_leg(&signed(&p256_alone, enroll_op(&owner), 0), &state).is_err()
-        );
+        // The enrolment without the leg of the key it enrols is refused.
+        let tx = unsigned(&owner, enroll_op(&owner), 0);
+        let mut sig = owner
+            .sign(SignatureContext::Transaction, tx.hash().as_bytes())
+            .unwrap();
+        sig.slh_dsa = None;
+        let ml_dsa_alone = SignedTransaction::new(tx, owner.public_key().ml_dsa.clone(), sig);
+        assert!(verify_transaction_pq_leg(&ml_dsa_alone, &state).is_err());
 
-        enroll(&mut state, &owner, &owner);
+        enroll(&mut state, &owner);
         // A rotation signed by the new key alone is refused; it needs the old one.
         let tx = unsigned(&owner, enroll_op(&next), 1);
         let mut sig = owner
             .sign(SignatureContext::Transaction, tx.hash().as_bytes())
             .unwrap();
-        sig.pq = next
+        sig.slh_dsa = next
             .sign(SignatureContext::Transaction, tx.hash().as_bytes())
             .unwrap()
-            .pq;
-        let by_new_key = SignedTransaction::new(tx, owner.public_key().p256.clone(), sig);
+            .slh_dsa;
+        let by_new_key = SignedTransaction::new(tx, owner.public_key().ml_dsa.clone(), sig);
         assert!(verify_transaction_pq_leg(&by_new_key, &state).is_err());
         verify_transaction_pq_leg(&signed(&owner, enroll_op(&next), 1), &state).unwrap();
     }
@@ -10129,8 +10136,8 @@ mod tests {
         assert_eq!(limiter.due(t0 + KEY_WARN_EVERY * 2), Some(0));
     }
 
-    /// Ingress refuses a transaction signed with an ML-DSA-65 key its state
-    /// holds no enrolment for, and reports it by where the node stands: its
+    /// Ingress refuses a transaction carrying an SLH-DSA leg its state holds
+    /// no enrolled key for, and reports it by where the node stands: its
     /// own executed tip against the head block sync heard. Quietly while it
     /// is catching up, loudly at the head.
     #[tokio::test]
@@ -10151,7 +10158,14 @@ mod tests {
             gpu_revocation: Default::default(),
             key_warns: Default::default(),
         };
-        let tx = create_test_transaction(0);
+        // A sender whose account has an SLH-DSA key it has not enrolled yet:
+        // its transaction carries the leg, and this node's state holds no key
+        // to check it against.
+        let tx = signed(
+            &TestAccountSigner::with_slh_dsa(1),
+            TransactionType::Transfer { amount: 1000 },
+            0,
+        );
         {
             let mut funded = StateAdapter::with_storage(storage.clone());
             funded.set_balance(tx.transaction.from.as_bytes(), 1_000_000_000_000_000_000);
@@ -11366,7 +11380,7 @@ mod heartbeat_budget_tests {
 #[cfg(test)]
 mod announced_tests {
     use super::*;
-    use tenzro_types::account_signature::{ClassicalProof, CompositeSignature};
+    use tenzro_types::account_signature::AccountSignature;
     use tenzro_types::primitives::{Address, ChainId, Nonce};
     use tenzro_types::transaction::Transaction;
 
@@ -11383,9 +11397,7 @@ mod announced_tests {
         SignedTransaction::new(
             tx,
             Vec::new(),
-            CompositeSignature::classical(ClassicalProof::Raw {
-                signature: Vec::new(),
-            }),
+            AccountSignature::new(Vec::new()),
         )
     }
 

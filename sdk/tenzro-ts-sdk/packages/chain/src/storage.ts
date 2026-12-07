@@ -1,5 +1,5 @@
 import { RpcClient, withRequestEnvelope } from "@tenzro/core";
-import type { HybridSigner } from "@tenzro/core";
+import type { AccountSigner } from "@tenzro/core";
 
 /** Result of {@link StorageClient.storeObject}. */
 export interface StoredObject {
@@ -98,7 +98,7 @@ export class StorageClient {
     dataShards: number,
     parityShards: number,
     ownerDid: string,
-    signer: HybridSigner,
+    signer: AccountSigner,
     placement?: Placement,
     options: { class?: "hot" | "warm" | "cold" } = {},
   ): Promise<StoredObject> {
@@ -125,7 +125,7 @@ export class StorageClient {
   async retrieveObject(
     objectId: string,
     readerDid: string,
-    signer: HybridSigner,
+    signer: AccountSigner,
     voucher?: Record<string, unknown>,
   ): Promise<Uint8Array> {
     const params = await withRequestEnvelope(signer, readerDid, "tenzro_storageRetrieveObject", {

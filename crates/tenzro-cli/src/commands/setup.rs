@@ -1362,7 +1362,7 @@ impl SetupCmd {
         wiz_kv("Data directory", &data_dir.display().to_string());
         wiz_kv(
             "Validator pubkey",
-            &format!("0x{}", hex::encode(&pubkeys.ed25519)),
+            &format!("0x{}", hex::encode(&pubkeys.ml_dsa_65)),
         );
         wiz_kv("Validator account", &account);
         wiz_kv(
@@ -2091,13 +2091,13 @@ fn validator_pubkeys(data_dir: &Path) -> Result<tenzro_keygen::ValidatorPubkeys>
 /// The ledger account of this machine's hardware wallet key (TPM or Secure
 /// Enclave P-256).
 fn machine_wallet_account() -> Result<[u8; 32]> {
-    use tenzro_crypto::HybridSigner as _;
-    let signer = tenzro_device_key::HardwareHybridSigner::open_or_create(
+    use tenzro_crypto::AccountSigner as _;
+    let signer = tenzro_device_key::HardwareAccountSigner::open_or_create(
         tenzro_types::did_derivation::MACHINE_WALLET_KEY_LABEL,
     )
     .map_err(|e| anyhow!("this machine's wallet key: {}", e))?;
-    Ok(tenzro_crypto::composite::account_slot(
-        &signer.public_key().p256,
+    Ok(tenzro_crypto::account_signature::account_slot(
+        &signer.public_key().ml_dsa,
     ))
 }
 

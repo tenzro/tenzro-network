@@ -67,9 +67,8 @@ function plainPayload(r) {
 }
 
 const signer = {
-	p256PublicKey: () => new Uint8Array(64).fill(7),
-	mlDsaPublicKey: () => null,
-	signComposite: async () => [new Uint8Array(64).fill(1), null],
+	mlDsaPublicKey: () => new Uint8Array(1952).fill(7),
+	signAccount: async () => ({ mlDsa: new Uint8Array(3309).fill(1) }),
 };
 
 test("a rental is a stream escrow to the bonded address, expiring a term and one epoch on", () => {

@@ -3,7 +3,7 @@
 //! The client pins the mailbox's operator key, as the recipient's DID
 //! document names it beside the mailbox's address, and checks every receipt
 //! and every collected message against it. Signatures come from a
-//! [`HybridSigner`] over the caller's hardware or passkey; the client holds
+//! [`AccountSigner`] over the caller's ML-DSA-65 key; the client holds
 //! no key.
 //!
 //! A sealed message must already be padded to one of the mailbox's size
@@ -17,7 +17,7 @@ use base64::Engine as _;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tenzro_crypto::{CompositePublicKey, HybridSigner, SignatureContext};
+use tenzro_crypto::{AccountPublicKey, AccountSigner, SignatureContext};
 use tenzro_types::payment_authorization::{EscrowVoucher, escrow_voucher_preimage};
 
 use crate::discovery::{MailboxEntry, acceptable_base, operator_key_digest};
@@ -26,8 +26,7 @@ use crate::prekeys::Prekey;
 use crate::service::MailboxInfo;
 use crate::wire::{
     Action, Auth, Capability, Deposit, DepositPolicy, PrekeyFetch, Receipt, SenderProof,
-    TAG_PREFIX, auth_preimage, deposit_binding, fetch_binding, prekeys_digest, sender_preimage,
-    tag_key_bytes,
+    auth_preimage, deposit_binding, fetch_binding, prekeys_digest, sender_preimage,
 };
 
 /// The smallest of `classes` that holds `len` bytes.
@@ -38,7 +37,7 @@ pub fn size_class_for(len: usize, classes: &[u64]) -> Option<u64> {
 /// A payer's signed voucher on `escrow_id` for `cumulative_amount` in total,
 /// bound to `binding`.
 pub fn sign_voucher(
-    payer: &dyn HybridSigner,
+    payer: &dyn AccountSigner,
     chain_id: u64,
     escrow_id: [u8; 32],
     cumulative_amount: u128,
@@ -49,7 +48,7 @@ pub fn sign_voucher(
         escrow_id,
         cumulative_amount,
         binding,
-        public_key: payer.public_key().p256.clone(),
+        public_key: payer.public_key().ml_dsa.clone(),
         signature: payer
             .sign(SignatureContext::EscrowVoucher, &message)
             .map_err(|e| MailboxError::Signing(e.to_string()))?,
@@ -89,7 +88,7 @@ pub struct Terms {
 pub struct MailboxClient {
     http: reqwest::Client,
     base: String,
-    operator: CompositePublicKey,
+    operator: AccountPublicKey,
     terms: Terms,
 }
 
@@ -106,7 +105,7 @@ pub struct DepositRequest<'a> {
     /// How long the mailbox keeps it, in seconds.
     pub lifetime_s: u64,
     /// The depositor's DID and the key that proves it.
-    pub sender: Option<(&'a str, &'a dyn HybridSigner)>,
+    pub sender: Option<(&'a str, &'a dyn AccountSigner)>,
     /// The recipient's leave to deposit.
     pub capability: Option<Capability>,
 }
@@ -120,15 +119,6 @@ pub struct Collected {
     pub sealed: Vec<u8>,
 }
 
-/// The key a request for `recipient` names: for a tag, the whole composite
-/// key its tag is the digest of; for a DID, the P-256 key.
-fn request_key(signer: &dyn HybridSigner, recipient: &str) -> Vec<u8> {
-    if recipient.starts_with(TAG_PREFIX) {
-        tag_key_bytes(signer.public_key())
-    } else {
-        signer.public_key().p256.clone()
-    }
-}
 
 fn http_client() -> Result<reqwest::Client, MailboxError> {
     reqwest::Client::builder()
@@ -207,7 +197,7 @@ impl MailboxClient {
     /// `/mailbox/v1`), whose receipts `operator` signs, paid within `terms`.
     pub fn new(
         base: impl Into<String>,
-        operator: CompositePublicKey,
+        operator: AccountPublicKey,
         terms: Terms,
     ) -> Result<Self, MailboxError> {
         let base = base.into().trim_end_matches('/').to_string();
@@ -275,7 +265,7 @@ impl MailboxClient {
     /// `signer`.
     pub fn auth(
         &self,
-        signer: &dyn HybridSigner,
+        signer: &dyn AccountSigner,
         action: Action,
         did: &str,
         subject: &str,
@@ -283,7 +273,7 @@ impl MailboxClient {
         let timestamp_ms = now_ms();
         let nonce: [u8; 16] = rand::random();
         let message = auth_preimage(
-            &self.operator.p256,
+            &self.operator.ml_dsa,
             action,
             did,
             subject,
@@ -294,7 +284,7 @@ impl MailboxClient {
             did: did.to_string(),
             timestamp_ms,
             nonce,
-            public_key: request_key(signer, did),
+            public_key: signer.public_key().ml_dsa.clone(),
             signature: signer
                 .sign(SignatureContext::Mailbox, &message)
                 .map_err(|e| MailboxError::Signing(e.to_string()))?,
@@ -307,7 +297,7 @@ impl MailboxClient {
     /// prices, size classes and lifetime are within the client's terms.
     pub async fn deposit(
         &self,
-        payer: &dyn HybridSigner,
+        payer: &dyn AccountSigner,
         request: DepositRequest<'_>,
     ) -> Result<Receipt, MailboxError> {
         let DepositRequest {
@@ -337,11 +327,11 @@ impl MailboxClient {
         let sender = match sender {
             Some((did, signer)) => Some(SenderProof {
                 did: did.to_string(),
-                public_key: signer.public_key().p256.clone(),
+                public_key: signer.public_key().ml_dsa.clone(),
                 signature: signer
                     .sign(
                         SignatureContext::Mailbox,
-                        &sender_preimage(&self.operator.p256, did, &escrow_id, &binding),
+                        &sender_preimage(&self.operator.ml_dsa, did, &escrow_id, &binding),
                     )
                     .map_err(|e| MailboxError::Signing(e.to_string()))?,
             }),
@@ -370,7 +360,7 @@ impl MailboxClient {
     /// The receipts of the messages held for `did`, each verified.
     pub async fn list(
         &self,
-        signer: &dyn HybridSigner,
+        signer: &dyn AccountSigner,
         did: &str,
     ) -> Result<Vec<Receipt>, MailboxError> {
         let body = json!({ "auth": self.auth(signer, Action::List, did, "")? });
@@ -386,7 +376,7 @@ impl MailboxClient {
     /// The message `id` held for `did`, checked against its receipt.
     pub async fn collect(
         &self,
-        signer: &dyn HybridSigner,
+        signer: &dyn AccountSigner,
         did: &str,
         id: &str,
     ) -> Result<Collected, MailboxError> {
@@ -409,7 +399,7 @@ impl MailboxClient {
     /// Confirms `did` read the message `id`, which drops it.
     pub async fn ack(
         &self,
-        signer: &dyn HybridSigner,
+        signer: &dyn AccountSigner,
         did: &str,
         id: &str,
     ) -> Result<(), MailboxError> {
@@ -421,7 +411,7 @@ impl MailboxClient {
     /// starts.
     pub async fn set_policy(
         &self,
-        signer: &dyn HybridSigner,
+        signer: &dyn AccountSigner,
         did: &str,
         policy: &DepositPolicy,
     ) -> Result<u64, MailboxError> {
@@ -439,19 +429,19 @@ impl MailboxClient {
     /// `epoch`, for `depositor_did` or any holder, until `expires_at_ms`.
     pub fn capability(
         &self,
-        signer: &dyn HybridSigner,
+        signer: &dyn AccountSigner,
         did: &str,
         depositor_did: Option<&str>,
         epoch: u64,
         expires_at_ms: u64,
     ) -> Result<Capability, MailboxError> {
         let mut capability = Capability {
-            operator_key: self.operator.p256.clone(),
+            operator_key: self.operator.ml_dsa.clone(),
             recipient_did: did.to_string(),
             policy_epoch: epoch,
             depositor_did: depositor_did.map(str::to_string),
             expires_at_ms,
-            public_key: request_key(signer, did),
+            public_key: signer.public_key().ml_dsa.clone(),
             signature: Default::default(),
         };
         capability.signature = signer
@@ -463,7 +453,7 @@ impl MailboxClient {
     /// Uploads `did`'s key packages, and returns how many the mailbox holds.
     pub async fn upload_prekeys(
         &self,
-        signer: &dyn HybridSigner,
+        signer: &dyn AccountSigner,
         did: &str,
         packages: &[Vec<u8>],
         last_resort: Option<&[u8]>,
@@ -486,7 +476,7 @@ impl MailboxClient {
     /// mailbox's chain or price is not within the client's terms.
     pub async fn fetch_prekey(
         &self,
-        payer: &dyn HybridSigner,
+        payer: &dyn AccountSigner,
         escrow_id: [u8; 32],
         cumulative_amount: u128,
         recipient_did: &str,
@@ -498,7 +488,7 @@ impl MailboxClient {
         }
         let chain_id = self.terms.chain_id;
         let nonce: [u8; 16] = rand::random();
-        let binding = fetch_binding(&self.operator.p256, recipient_did, &nonce);
+        let binding = fetch_binding(&self.operator.ml_dsa, recipient_did, &nonce);
         let fetch = PrekeyFetch {
             recipient_did: recipient_did.to_string(),
             nonce,

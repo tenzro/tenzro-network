@@ -26,7 +26,7 @@ TABLES = (("ADMIN_METHODS", "admin"), ("OWNER_METHODS", "owner"), ("OPEN_METHODS
 
 ACCESS_DOC = {
     "admin": "Operator only: the node's access policy admits the operator DID or a policy admin.",
-    "owner": "Needs the owner's proof (signature, passkey assertion or DPoP-bound token) in ``params``.",
+    "owner": "Needs the owner's proof (account signature or DPoP-bound token) in ``params``.",
     "open": "Open to any caller the node's access policy admits.",
 }
 

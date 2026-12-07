@@ -214,23 +214,21 @@ mod tests {
     use super::*;
     use tenzro_types::agent_terms::{AgentTermsApproval, TermsScope};
 
-    fn xy(key: &tenzro_crypto::composite::testing::TestHybridSigner) -> Vec<u8> {
-        use tenzro_crypto::composite::HybridSigner as _;
-        key.public_key().p256.clone()
+    fn xy(key: &tenzro_crypto::account_signature::testing::TestAccountSigner) -> Vec<u8> {
+        use tenzro_crypto::account_signature::AccountSigner as _;
+        key.public_key().ml_dsa.clone()
     }
 
-    fn human_did(key: &tenzro_crypto::composite::testing::TestHybridSigner) -> String {
+    fn human_did(key: &tenzro_crypto::account_signature::testing::TestAccountSigner) -> String {
         format!(
             "did:tenzro:human:{}",
             tenzro_types::did_derivation::human_id(&xy(key))
         )
     }
 
-    /// Registers `did` and enrolls the ML-DSA-65 key of the controller's
-    /// passkey.
+    /// Registers `did`.
     fn register(state: &mut dyn VmState, did: &str) {
         state.set_storage(&SYSTEM_ADDRESS, &identity_storage_key(did), b"{}".to_vec());
-        super::super::agent_terms::tests::enroll(state, &passkey());
     }
 
     fn op(did: &str, approver: &str, approval: AgentTermsApproval) -> IdentityRevocationOp {
@@ -245,7 +243,7 @@ mod tests {
     fn approved_by(
         did: &str,
         approver: &str,
-        signer: &tenzro_crypto::composite::testing::TestHybridSigner,
+        signer: &tenzro_crypto::account_signature::testing::TestAccountSigner,
     ) -> IdentityRevocationOp {
         let target = tenzro_types::identity::revocation_target(did, "key lost");
         op(
@@ -285,7 +283,7 @@ mod tests {
         let mut state = crate::StateAdapter::new();
         let did = human_did(&passkey());
         register(&mut state, &did);
-        let stranger = tenzro_crypto::composite::testing::TestHybridSigner::hybrid(0x42);
+        let stranger = tenzro_crypto::account_signature::testing::TestAccountSigner::new(0x42);
 
         // The stranger signs with its own key while claiming to be the root.
         assert!(apply(&mut state, &approved_by(&did, &did, &stranger), 1).is_err());
@@ -361,7 +359,7 @@ mod tests {
     #[test]
     fn a_delegated_agent_cannot_be_revoked_by_another_root_or_itself() {
         let mut a = Agent::new(TermsScope::default());
-        let other = tenzro_crypto::composite::testing::TestHybridSigner::hybrid(0x43);
+        let other = tenzro_crypto::account_signature::testing::TestAccountSigner::new(0x43);
         let other_did = human_did(&other);
         register(&mut a.state, &other_did);
         assert!(apply(&mut a.state, &approved_by(&a.did, &other_did, &other), 1).is_err());
@@ -380,7 +378,7 @@ mod tests {
         let machine = format!("did:tenzro:machine:{root_id}:{}", "ab".repeat(32));
         assert!(read_agent_terms(&a.state, &machine).is_none());
 
-        let other = tenzro_crypto::composite::testing::TestHybridSigner::hybrid(0x44);
+        let other = tenzro_crypto::account_signature::testing::TestAccountSigner::new(0x44);
         let other_did = human_did(&other);
         register(&mut a.state, &other_did);
         assert!(apply(&mut a.state, &approved_by(&machine, &other_did, &other), 1).is_err());
@@ -434,28 +432,23 @@ mod tests {
 
     #[test]
     fn an_autonomous_machine_revokes_itself_with_its_hardware_key() {
-        use tenzro_crypto::composite::HybridSigner;
+        use tenzro_crypto::account_signature::AccountSigner;
         let mut state = crate::StateAdapter::new();
-        let signer = tenzro_crypto::composite::testing::TestHybridSigner::hybrid(5);
-        super::super::agent_terms::tests::enroll(&mut state, &signer);
-        let p256 = signer.public_key().p256.clone();
-        let did = tenzro_types::did_derivation::machine_did(&p256);
+        let signer = tenzro_crypto::account_signature::testing::TestAccountSigner::new(5);
+        let key = signer.public_key().ml_dsa.clone();
+        let did = tenzro_types::did_derivation::machine_did(&key);
         let record = tenzro_types::identity::RegisterIdentityPayload {
             did: did.clone(),
             identity_type: "machine".into(),
             display_name: String::new(),
-            controller_pubkey: p256.clone(),
-            key_type: "P-256".into(),
+            controller_pubkey: key.clone(),
+            key_type: "ML-DSA-65".into(),
             wallet_id: String::new(),
             wallet_address: tenzro_types::primitives::Address::default(),
-            pq_verifying_key: signer.public_key().pq.clone().unwrap(),
+            slh_dsa_verifying_key: signer.public_key().slh_dsa.clone().unwrap_or_default(),
             metadata: Default::default(),
             proof: tenzro_types::identity::RegistrationProof::TpmQuote {
-                signature: tenzro_types::account_signature::CompositeSignature::classical(
-                    tenzro_types::account_signature::ClassicalProof::Raw {
-                        signature: Vec::new(),
-                    },
-                ),
+                signature: tenzro_crypto::AccountSignature::new(Vec::new()),
             },
         };
         state.set_storage(

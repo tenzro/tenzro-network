@@ -90,8 +90,9 @@ impl MachineRootKind {
     }
 }
 
-/// Label of this machine's enclave key. The same key signs for the machine
-/// and receives secrets sealed to it.
+/// Label of this machine's enclave key: the P-256 key that anchors the
+/// machine in its hardware and receives secrets sealed to it. It is not the
+/// machine's authority key.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 const MACHINE_KEY_LABEL: &str = "tenzro-machine-key";
 
@@ -112,10 +113,13 @@ pub fn available() -> bool {
 /// This machine's enclave signing public key (raw `x || y`), creating the key
 /// on first use.
 ///
-/// This is the machine's identity: a machine DID is derived from it, so the
-/// identifier is a function of a key only this enclave holds, not of a stored
-/// random value. The key is never gated behind user presence, because a
-/// headless node has nobody to answer a Touch ID prompt.
+/// This is the machine's hardware anchor: an identifier that is a function
+/// of a key only this enclave holds, not of a stored random value. It is
+/// evidence of which machine this is, never Tenzro authority: the machine
+/// signs with the ML-DSA-65 key derived from its enclave root
+/// (`tenzro_device_key::signer::HardwareAccountSigner`). The key is never
+/// gated behind user presence, because a headless node has nobody to answer
+/// a Touch ID prompt.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn machine_identity_key() -> Result<[u8; 64]> {
     open_or_create(&Enclave)
