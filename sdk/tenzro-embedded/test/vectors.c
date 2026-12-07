@@ -12,7 +12,7 @@
 #include "tenzro/update.h"
 
 #define MAX_FIELDS 15
-#define MAX_LINE 32768
+#define MAX_LINE 262144
 
 static size_t unhex(const char *hex, uint8_t *out, size_t capacity)
 {
@@ -66,23 +66,13 @@ static int check_representative(char *f[MAX_FIELDS])
 {
     static uint8_t message[MAX_LINE / 2];
     uint8_t want[TZ_REPRESENTATIVE_MAX], got[TZ_REPRESENTATIVE_MAX];
-    uint8_t want_digest[32], got_digest[32];
     size_t message_len = unhex(f[2], message, sizeof(message));
     size_t want_len = unhex(f[3], want, sizeof(want));
     size_t got_len = 0;
 
-    if (unhex(f[4], want_digest, sizeof(want_digest)) != 32) {
-        return 1;
-    }
-    if (tz_message_representative(f[1], message, message_len, got, sizeof(got),
-                                  &got_len) != TZ_OK ||
-        got_len != want_len || memcmp(want, got, want_len) != 0) {
-        return 1;
-    }
-    if (tz_signing_digest(f[1], message, message_len, got_digest) != TZ_OK) {
-        return 1;
-    }
-    return memcmp(want_digest, got_digest, 32) != 0;
+    return tz_message_representative(f[1], message, message_len, got, sizeof(got),
+                                     &got_len) != TZ_OK ||
+           got_len != want_len || memcmp(want, got, want_len) != 0;
 }
 
 static int check_reading(char *f[MAX_FIELDS])
@@ -103,29 +93,25 @@ static int check_reading(char *f[MAX_FIELDS])
 static int check_evidence(char *f[MAX_FIELDS])
 {
     static uint8_t ml_dsa[TZ_MLDSA65_SIGNATURE_LEN];
-    static char got[TZ_READING_EVIDENCE_MAX_HYBRID];
-    uint8_t payload[32], p256[64];
+    static char got[TZ_READING_EVIDENCE_MAX];
+    uint8_t payload[32];
     uint64_t measured_at_ms = strtoull(f[3], NULL, 10);
-    size_t ml_dsa_len = unhex(f[5], ml_dsa, sizeof(ml_dsa));
     size_t got_len = 0;
-    size_t capacity = ml_dsa_len != 0 ? TZ_READING_EVIDENCE_MAX_HYBRID : TZ_READING_EVIDENCE_MAX;
 
     if (unhex(f[2], payload, sizeof(payload)) != 32 ||
-        unhex(f[4], p256, sizeof(p256)) != 64) {
+        unhex(f[4], ml_dsa, sizeof(ml_dsa)) != TZ_MLDSA65_SIGNATURE_LEN) {
         return 1;
     }
-    if (tz_sensor_reading_evidence(f[1], payload, measured_at_ms, p256,
-                                   ml_dsa_len != 0 ? ml_dsa : NULL, ml_dsa_len,
-                                   got, capacity, &got_len) != TZ_OK) {
+    if (tz_sensor_reading_evidence(f[1], payload, measured_at_ms, ml_dsa, got,
+                                   sizeof(got), &got_len) != TZ_OK) {
         return 1;
     }
-    if (got_len != strlen(f[6]) || strcmp(got, f[6]) != 0) {
+    if (got_len != strlen(f[5]) || strcmp(got, f[5]) != 0) {
         return 1;
     }
     /* One byte short of the text and its NUL is refused, and nothing longer is written. */
-    return tz_sensor_reading_evidence(f[1], payload, measured_at_ms, p256,
-                                      ml_dsa_len != 0 ? ml_dsa : NULL, ml_dsa_len,
-                                      got, got_len, &got_len) != TZ_ERR_SPACE;
+    return tz_sensor_reading_evidence(f[1], payload, measured_at_ms, ml_dsa, got,
+                                      got_len, &got_len) != TZ_ERR_SPACE;
 }
 
 static int check_transaction(char *f[MAX_FIELDS])
@@ -159,13 +145,12 @@ static int check_transaction(char *f[MAX_FIELDS])
 static int check_request(char *f[MAX_FIELDS])
 {
     static uint8_t ml_dsa[TZ_MLDSA65_SIGNATURE_LEN];
-    static char got[TZ_TRANSFER_REQUEST_MAX_HYBRID];
+    static uint8_t public_key[TZ_MLDSA65_PUBLIC_KEY_LEN];
+    static char got[TZ_TRANSFER_REQUEST_MAX];
     tz_tx_header h;
-    uint8_t amount[16], public_key[64], p256[64];
+    uint8_t amount[16];
     uint64_t id = strtoull(f[1], NULL, 10);
-    size_t ml_dsa_len = unhex(f[13], ml_dsa, sizeof(ml_dsa));
     size_t got_len = 0;
-    size_t capacity = ml_dsa_len != 0 ? TZ_TRANSFER_REQUEST_MAX_HYBRID : TZ_TRANSFER_REQUEST_MAX;
 
     h.chain_id = strtoull(f[2], NULL, 10);
     h.nonce = strtoull(f[5], NULL, 10);
@@ -174,33 +159,34 @@ static int check_request(char *f[MAX_FIELDS])
     h.timestamp_ms = strtoll(f[8], NULL, 10);
     h.valid_until_ms = strtoll(f[9], NULL, 10);
     if (unhex(f[3], h.from, 32) != 32 || unhex(f[4], h.to, 32) != 32 ||
-        unhex(f[10], amount, 16) != 16 || unhex(f[11], public_key, 64) != 64 ||
-        unhex(f[12], p256, 64) != 64) {
+        unhex(f[10], amount, 16) != 16 ||
+        unhex(f[11], public_key, sizeof(public_key)) != TZ_MLDSA65_PUBLIC_KEY_LEN ||
+        unhex(f[12], ml_dsa, sizeof(ml_dsa)) != TZ_MLDSA65_SIGNATURE_LEN) {
         return 1;
     }
-    if (tz_transfer_request(id, &h, amount, public_key, p256,
-                            ml_dsa_len != 0 ? ml_dsa : NULL, ml_dsa_len,
-                            got, capacity, &got_len) != TZ_OK ||
-        got_len != strlen(f[14]) || strcmp(got, f[14]) != 0) {
+    if (tz_transfer_request(id, &h, amount, public_key, ml_dsa, got, sizeof(got),
+                            &got_len) != TZ_OK ||
+        got_len != strlen(f[13]) || strcmp(got, f[13]) != 0) {
         return 1;
     }
     /* A buffer without room for the NUL is refused. */
-    if (tz_transfer_request(id, &h, amount, public_key, p256,
-                            ml_dsa_len != 0 ? ml_dsa : NULL, ml_dsa_len,
-                            got, got_len, &got_len) != TZ_ERR_SPACE) {
+    if (tz_transfer_request(id, &h, amount, public_key, ml_dsa, got, got_len,
+                            &got_len) != TZ_ERR_SPACE) {
         return 1;
     }
     /* A time before 1970 cannot be submitted. */
     h.timestamp_ms = -1;
-    return tz_transfer_request(id, &h, amount, public_key, p256, NULL, 0, got,
-                               capacity, &got_len) != TZ_ERR_ARGUMENT;
+    return tz_transfer_request(id, &h, amount, public_key, ml_dsa, got,
+                               sizeof(got), &got_len) != TZ_ERR_ARGUMENT;
 }
 
 static int check_account(char *f[MAX_FIELDS])
 {
-    uint8_t public_key[64], want[32], got[32];
+    static uint8_t public_key[TZ_MLDSA65_PUBLIC_KEY_LEN];
+    uint8_t want[32], got[32];
 
-    if (unhex(f[1], public_key, 64) != 64 || unhex(f[2], want, 32) != 32) {
+    if (unhex(f[1], public_key, sizeof(public_key)) != TZ_MLDSA65_PUBLIC_KEY_LEN ||
+        unhex(f[2], want, 32) != 32) {
         return 1;
     }
     return tz_account_slot(public_key, got) != TZ_OK || memcmp(got, want, 32) != 0;
@@ -208,11 +194,11 @@ static int check_account(char *f[MAX_FIELDS])
 
 static int check_enrolment(char *f[MAX_FIELDS])
 {
-    char got[TZ_ENROLMENT_COMMAND_MAX];
-    uint8_t public_key[64];
+    static char got[TZ_ENROLMENT_COMMAND_MAX];
+    static uint8_t public_key[TZ_MLDSA65_PUBLIC_KEY_LEN];
     size_t len = 0;
 
-    if (unhex(f[4], public_key, 64) != 64 ||
+    if (unhex(f[4], public_key, sizeof(public_key)) != TZ_MLDSA65_PUBLIC_KEY_LEN ||
         tz_enrolment_command(f[1], f[2], f[3], public_key, got, sizeof(got), &len) != TZ_OK ||
         len != strlen(f[5]) || strcmp(got, f[5]) != 0) {
         return 1;
@@ -335,11 +321,15 @@ static tz_status status_named(const char *name)
     return TZ_ERR_RESPONSE;
 }
 
+/* Set by the `absent` argument: the binary is linked with port/pq_verify_absent.c. */
+static int verifiers_absent;
+
 /*
- * Whether byte `at` of an envelope lies in the signature of an entry the release key did not
- * make: the verifier skips such an entry, so changing it must not change the answer.
+ * Whether byte `at` of an envelope lies in the signature of an entry neither release key
+ * made: the verifier skips such an entry, so changing it must not change the answer.
  */
-static int in_other_signature(const char *env, size_t at, const char *release_keyid)
+static int in_other_signature(const char *env, size_t at, const char *ml_dsa_keyid,
+                              const char *slh_dsa_keyid)
 {
     const char *sig = NULL, *p;
 
@@ -353,58 +343,100 @@ static int in_other_signature(const char *env, size_t at, const char *release_ke
     /* The entry's keyid sits before its sig. */
     for (p = sig; p > env && strncmp(p, "\"keyid\":\"", 9) != 0; p--) {
     }
-    return strncmp(p + 9, release_keyid, 64) != 0;
+    return strncmp(p + 9, ml_dsa_keyid, 64) != 0 && strncmp(p + 9, slh_dsa_keyid, 64) != 0;
 }
 
+/* The id an envelope lists a key under, as lower-case hex. */
+static void keyid_of(const char *scheme, const uint8_t *key, size_t key_len, char out[65])
+{
+    static uint8_t named[32 + TZ_ML_DSA_65_KEY_LEN];
+    uint8_t digest[32];
+    size_t n = strlen(scheme), i;
+
+    memcpy(named, scheme, n);
+    named[n] = '\n';
+    memcpy(named + n + 1, key, key_len);
+    SHA256(named, n + 1 + key_len, digest);
+    for (i = 0; i < 32; i++) {
+        snprintf(out + 2 * i, 3, "%02x", digest[i]);
+    }
+}
+
+/* update|ml_dsa_key|slh_dsa_key|platform|installed_version|envelope|status|version|release|path|length|sha256 */
 static int check_update(char *f[MAX_FIELDS])
 {
     static uint8_t scratch[TZ_UPDATE_SCRATCH_MAX];
+    static uint8_t ml_dsa[TZ_ML_DSA_65_KEY_LEN];
     tz_update_target t;
-    uint8_t release_key[65], sha[32];
-    uint64_t installed = strtoull(f[3], NULL, 10);
-    tz_status want = status_named(f[5]), got;
-    size_t len = strlen(f[4]);
+    tz_update_release_keys keys, missing;
+    uint8_t slh_dsa[TZ_SLH_DSA_KEY_LEN], sha[32];
+    uint64_t installed = strtoull(f[4], NULL, 10);
+    tz_status want = status_named(f[6]), got;
+    char *env = f[5];
+    size_t len = strlen(env);
 
-    if (unhex(f[1], release_key, 65) != 65) {
+    if (unhex(f[1], ml_dsa, sizeof(ml_dsa)) != TZ_ML_DSA_65_KEY_LEN ||
+        unhex(f[2], slh_dsa, sizeof(slh_dsa)) != TZ_SLH_DSA_KEY_LEN) {
         return 1;
     }
-    got = tz_update_target_of(f[4], len, release_key, f[2], installed, scratch, sizeof(scratch), &t);
+    keys.ml_dsa = ml_dsa;
+    keys.slh_dsa = slh_dsa;
+    got = tz_update_target_of(env, len, &keys, f[3], installed, scratch, sizeof(scratch), &t);
+    if (verifiers_absent) {
+        /* With no verifier nothing is taken: what would be taken is refused for its signatures. */
+        if (got == TZ_OK || (want == TZ_OK && got != TZ_ERR_SIGNATURE)) {
+            fprintf(stderr, "update without verifiers: %d\n", (int)got);
+            return 1;
+        }
+        return 0;
+    }
     if (got != want) {
         fprintf(stderr, "update: %d, wanted %d\n", (int)got, (int)want);
+        return 1;
+    }
+    /* A device with one of the two keys missing takes nothing. */
+    missing = keys;
+    missing.ml_dsa = NULL;
+    if (tz_update_target_of(env, len, &missing, f[3], installed, scratch, sizeof(scratch), &t) != TZ_ERR_ARGUMENT) {
+        return 1;
+    }
+    missing = keys;
+    missing.slh_dsa = NULL;
+    if (tz_update_target_of(env, len, &missing, f[3], installed, scratch, sizeof(scratch), &t) != TZ_ERR_ARGUMENT) {
         return 1;
     }
     if (want != TZ_OK) {
         return 0;
     }
-    if (unhex(f[10], sha, 32) != 32 || t.version != strtoull(f[6], NULL, 10) ||
-        strcmp(t.release, f[7]) != 0 || strcmp(t.path, f[8]) != 0 ||
-        t.length != strtoull(f[9], NULL, 10) || memcmp(t.sha256, sha, 32) != 0) {
+    if (unhex(f[11], sha, 32) != 32 || t.version != strtoull(f[7], NULL, 10) ||
+        strcmp(t.release, f[8]) != 0 || strcmp(t.path, f[9]) != 0 ||
+        t.length != strtoull(f[10], NULL, 10) || memcmp(t.sha256, sha, 32) != 0) {
         return 1;
     }
-    /* Any byte of the envelope changed, the release key's signature fails or the envelope no longer reads. */
+    /* Any byte of the envelope changed, a release key's signature fails or the envelope no longer reads. */
     {
         size_t i;
-        uint8_t digest[32];
-        char keyid[65];
-        for (i = 0; i < 32; i++) {
-            snprintf(keyid + 2 * i, 3, "%02x", SHA256(release_key, 65, digest)[i]);
-        }
+        char ml_dsa_keyid[65], slh_dsa_keyid[65];
+
+        keyid_of("ML-DSA-65", ml_dsa, sizeof(ml_dsa), ml_dsa_keyid);
+        keyid_of("SLH-DSA-SHAKE-192s", slh_dsa, sizeof(slh_dsa), slh_dsa_keyid);
         for (i = 0; i < len; i += 7) {
-            char saved = f[4][i];
-            if (in_other_signature(f[4], i, keyid)) {
+            char saved = env[i];
+            if (in_other_signature(env, i, ml_dsa_keyid, slh_dsa_keyid)) {
                 continue;
             }
-            f[4][i] = (char)(saved == 'A' ? 'B' : 'A');
-            got = tz_update_target_of(f[4], len, release_key, f[2], installed, scratch, sizeof(scratch), &t);
-            f[4][i] = saved;
+            env[i] = (char)(saved == 'A' ? 'B' : 'A');
+            got = tz_update_target_of(env, len, &keys, f[3], installed, scratch, sizeof(scratch), &t);
+            env[i] = saved;
             if (got == TZ_OK) {
                 fprintf(stderr, "update: a changed byte %u was taken\n", (unsigned)i);
                 return 1;
             }
         }
     }
-    /* Too little scratch for the document is refused, not overrun. */
-    return tz_update_target_of(f[4], len, release_key, f[2], installed, scratch, 64, &t) != TZ_ERR_RESPONSE;
+    /* Too little scratch for the document, or for a signature after it, is refused, not overrun. */
+    return tz_update_target_of(env, len, &keys, f[3], installed, scratch, 64, &t) != TZ_ERR_RESPONSE ||
+           tz_update_target_of(env, len, &keys, f[3], installed, scratch, TZ_UPDATE_DOCUMENT_MAX, &t) != TZ_ERR_RESPONSE;
 }
 
 static int check_refusals(void)
@@ -425,13 +457,13 @@ static int check_refusals(void)
         return 1;
     }
     {
-        char text[TZ_READING_EVIDENCE_MAX];
-        uint8_t signature[64] = {0};
-        if (tz_sensor_reading_evidence("did:\"x", digest, 0, signature, NULL, 0, text, sizeof(text), &len) != TZ_ERR_ARGUMENT ||
-            tz_sensor_reading_evidence("did:\\x", digest, 0, signature, NULL, 0, text, sizeof(text), &len) != TZ_ERR_ARGUMENT ||
-            tz_sensor_reading_evidence("did:\nx", digest, 0, signature, NULL, 0, text, sizeof(text), &len) != TZ_ERR_ARGUMENT ||
-            tz_sensor_reading_evidence("did:x", digest, 0, signature, digest, 0, text, sizeof(text), &len) != TZ_ERR_ARGUMENT ||
-            tz_sensor_reading_evidence(long_did, digest, 0, signature, NULL, 0, text, sizeof(text), &len) != TZ_ERR_ARGUMENT) {
+        static char text[TZ_READING_EVIDENCE_MAX];
+        static uint8_t signature[TZ_MLDSA65_SIGNATURE_LEN];
+        if (tz_sensor_reading_evidence("did:\"x", digest, 0, signature, text, sizeof(text), &len) != TZ_ERR_ARGUMENT ||
+            tz_sensor_reading_evidence("did:\\x", digest, 0, signature, text, sizeof(text), &len) != TZ_ERR_ARGUMENT ||
+            tz_sensor_reading_evidence("did:\nx", digest, 0, signature, text, sizeof(text), &len) != TZ_ERR_ARGUMENT ||
+            tz_sensor_reading_evidence("did:x", digest, 0, NULL, text, sizeof(text), &len) != TZ_ERR_ARGUMENT ||
+            tz_sensor_reading_evidence(long_did, digest, 0, signature, text, sizeof(text), &len) != TZ_ERR_ARGUMENT) {
             return 1;
         }
     }
@@ -443,12 +475,18 @@ static int check_refusals(void)
 
 int main(int argc, char **argv)
 {
-    char line[MAX_LINE];
+    static char line[MAX_LINE];
     int checked = 0, failed = 0;
     FILE *in;
 
-    if (argc != 2 || (in = fopen(argv[1], "r")) == NULL) {
-        fprintf(stderr, "usage: vectors <composite.txt>\n");
+    if (argc == 3 && strcmp(argv[2], "absent") == 0) {
+        verifiers_absent = 1;
+    } else if (argc != 2) {
+        fprintf(stderr, "usage: vectors <composite.txt> [absent]\n");
+        return 2;
+    }
+    if ((in = fopen(argv[1], "r")) == NULL) {
+        fprintf(stderr, "usage: vectors <composite.txt> [absent]\n");
         return 2;
     }
     while (fgets(line, sizeof(line), in) != NULL) {
@@ -464,19 +502,19 @@ int main(int argc, char **argv)
             bad = check_voucher(fields);
         } else if (n == 5 && strcmp(fields[0], "reading") == 0) {
             bad = check_reading(fields);
-        } else if (n == 15 && strcmp(fields[0], "request") == 0) {
+        } else if (n == 14 && strcmp(fields[0], "request") == 0) {
             bad = check_request(fields);
         } else if (n == 13 && strcmp(fields[0], "transaction") == 0) {
             bad = check_transaction(fields);
-        } else if (n == 7 && strcmp(fields[0], "evidence") == 0) {
+        } else if (n == 6 && strcmp(fields[0], "evidence") == 0) {
             bad = check_evidence(fields);
-        } else if (n == 5 && strcmp(fields[0], "representative") == 0) {
+        } else if (n == 4 && strcmp(fields[0], "representative") == 0) {
             bad = check_representative(fields);
         } else if (n == 3 && strcmp(fields[0], "account") == 0) {
             bad = check_account(fields);
         } else if (n == 6 && strcmp(fields[0], "enrolment") == 0) {
             bad = check_enrolment(fields);
-        } else if (n == 11 && strcmp(fields[0], "update") == 0) {
+        } else if (n == 12 && strcmp(fields[0], "update") == 0) {
             bad = check_update(fields);
         } else {
             fprintf(stderr, "unknown vector line: %s\n", fields[0]);

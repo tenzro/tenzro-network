@@ -62,6 +62,11 @@
 //!    node's hardware root holds; no token-signing secret exists anywhere.
 //!    A token issued by node A is honoured by node A only; its public key
 //!    ([`AuthEngine::public_jwk`]) lets any party check where it came from.
+//!    ES256 here and in DPoP proofs is the format JWS (RFC 7515) and DPoP
+//!    (RFC 9449) fix: an external format, not Tenzro authority. A token
+//!    signs the holder in to this node; it is never a signature the chain
+//!    accepts for an account or identity, which is ML-DSA-65 alone. The
+//!    WebAuthn attestation this crate reads is evidence about a device.
 //! 2. **DPoP binds the token to a key.** Every issued JWT carries a `cnf`
 //!    (confirmation) claim with the SHA-256 thumbprint of the holder's
 //!    public key. Every protected request must carry a fresh `DPoP`

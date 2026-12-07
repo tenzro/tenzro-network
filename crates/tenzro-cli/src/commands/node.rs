@@ -1075,7 +1075,7 @@ pub struct StorageStoreCmd {
 /// over every field beside it: the proof a storage request is the DID's
 /// own, which the node checks before storing or reading an object.
 fn did_signed_request(
-    signer: &impl tenzro_crypto::composite::HybridSigner,
+    signer: &impl tenzro_crypto::account_signature::AccountSigner,
     did: &str,
     method: &str,
     mut request: serde_json::Value,
@@ -2267,8 +2267,8 @@ mod storage_request_tests {
             Some(std::path::Path::new("v.json"))
         );
     }
-    use tenzro_crypto::composite::HybridSigner as _;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::account_signature::AccountSigner as _;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
     use tenzro_identity::envelope::{
         TenzroDidEnvelope, params_hash, request_binding, verify_envelope_with_key,
     };
@@ -2278,7 +2278,7 @@ mod storage_request_tests {
     /// store or a read without one.
     #[test]
     fn a_storage_request_carries_its_dids_envelope() {
-        let owner = TestHybridSigner::p256_only(0x51);
+        let owner = TestAccountSigner::new(0x51);
         let request = did_signed_request(
             &owner,
             "did:tenzro:human:owner",
@@ -2291,7 +2291,7 @@ mod storage_request_tests {
         assert_eq!(env.did, "did:tenzro:human:owner");
         assert_eq!(env.method, "tenzro_storageStoreObject");
         assert_eq!(env.params_hash, params_hash(&request_binding(&request)));
-        verify_envelope_with_key(&env, &owner.public_key().p256).expect("the owner's key");
+        verify_envelope_with_key(&env, &owner.public_key().ml_dsa).expect("the owner's key");
         let mut swapped = request.clone();
         swapped["object_id"] = serde_json::json!("other");
         assert_ne!(env.params_hash, params_hash(&request_binding(&swapped)));

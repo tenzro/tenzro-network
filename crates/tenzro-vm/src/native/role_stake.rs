@@ -65,9 +65,10 @@ pub const MAX_RPC_PROVIDER_LEN: usize = 128;
 
 /// Refuse a capacity `role` does not declare for `account`: a wallet
 /// provider must declare the domain its passkeys are bound to; an attestor
-/// may declare a bridge signing key, proven by that key's signature over the
-/// account with both its secp256k1 key and its ML-DSA-65 key; no other role
-/// declares either.
+/// may declare a bridge signing key, proven by its ML-DSA-65 key's and its
+/// SLH-DSA-SHAKE-192s key's signatures over the account, both required,
+/// and by the secp256k1 key the external chains know it by (their format,
+/// not Tenzro authority); no other role declares either.
 fn check_capacity(role: NetworkRole, capacity: &StakeCapacity, account: &[u8]) -> Result<()> {
     match (role, capacity) {
         (NetworkRole::WalletProvider, StakeCapacity::Domain(d))
@@ -87,6 +88,8 @@ fn check_capacity(role: NetworkRole, capacity: &StakeCapacity, account: &[u8]) -
                 proof,
                 pq_public_key,
                 pq_proof,
+                slh_dsa_public_key,
+                slh_dsa_proof,
             },
         ) => {
             let label = rpc_provider.trim();
@@ -118,6 +121,17 @@ fn check_capacity(role: NetworkRole, capacity: &StakeCapacity, account: &[u8]) -
             .map_err(|_| {
                 refuse(
                     "a bridge signer declares an ML-DSA-65 key and proves it with that key's signature over this account",
+                )
+            })?;
+            tenzro_crypto::slh_dsa::slh_dsa_verify(
+                slh_dsa_public_key,
+                tenzro_types::token::BRIDGE_SIGNER_SLH_DSA_CONTEXT,
+                &digest,
+                slh_dsa_proof,
+            )
+            .map_err(|_| {
+                refuse(
+                    "a bridge signer declares an SLH-DSA-SHAKE-192s key and proves it with that key's signature over this account",
                 )
             })?;
             Ok(())
@@ -229,7 +243,7 @@ pub struct SlaSubject {
     /// the key registered on chain for the bonded machine DID, or for the
     /// identity of the account that holds the storage stake. `None` while
     /// that identity is not registered: the subject cannot be probed.
-    pub identity: Option<tenzro_crypto::CompositePublicKey>,
+    pub identity: Option<tenzro_crypto::AccountPublicKey>,
 }
 
 /// Resolve an SLA subject: a compute bond under `subject`, or the bonded
@@ -692,6 +706,17 @@ impl NativeExecutor {
                     )?;
                 }
                 check_capacity(role, &capacity, &tx.from)?;
+                // A bridge signer registration is a root object: the bonding
+                // account signs it with its SLH-DSA key beside its ML-DSA-65
+                // one. Admission verified the leg against the key the account
+                // enrolled; a transaction without it registers no signer.
+                if matches!(capacity, StakeCapacity::BridgeSigner { .. })
+                    && !tx.signature.as_ref().is_some_and(|s| s.slh_dsa.is_some())
+                {
+                    return Err(refuse(
+                        "a bridge signer is registered by a transaction that carries the account's SLH-DSA signature",
+                    ));
+                }
                 // The domain checks behind a wallet provider's standing were
                 // made against the domain it declared, so the domain is fixed
                 // for as long as any of the stake is bonded or unbonding.
@@ -1227,6 +1252,88 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, VmError::InsufficientBalance { .. }), "{err}");
         assert!(read_role_stake(&state, &WHO, NetworkRole::Rpc).is_none());
+    }
+
+    /// A bridge signer registers with a proof by each of its keys over its
+    /// bonding account: the secp256k1 key external chains know it by, its
+    /// ML-DSA-65 key and its SLH-DSA-SHAKE-192s key. A registration whose
+    /// SLH-DSA proof is missing, is another account's, or is by another
+    /// key is refused, as is one whose ML-DSA-65 proof does not verify.
+    #[test]
+    fn a_bridge_signer_without_a_valid_slh_dsa_proof_is_refused() {
+        use k256::ecdsa::signature::hazmat::PrehashSigner;
+        use tenzro_types::token::{
+            BRIDGE_SIGNER_PQ_CONTEXT, BRIDGE_SIGNER_SLH_DSA_CONTEXT, bridge_signer_digest,
+        };
+        let account = [7u8; 32];
+        let digest = bridge_signer_digest(&account);
+        let sk = k256::ecdsa::SigningKey::from_bytes((&[0x31u8; 32]).into()).unwrap();
+        let address: [u8; 20] = {
+            let point = sk.verifying_key().to_sec1_point(false);
+            let h = tenzro_crypto::hash::keccak256(&point.as_bytes()[1..]);
+            h.as_bytes()[12..].try_into().unwrap()
+        };
+        let proof = {
+            let (sig, rec): (k256::ecdsa::Signature, k256::ecdsa::RecoveryId) =
+                sk.sign_prehash(&digest).unwrap();
+            let mut out = sig.to_bytes().to_vec();
+            out.push(rec.to_byte());
+            out
+        };
+        let ml_dsa = tenzro_crypto::pq::MlDsaSigningKey::generate();
+        let slh_dsa = tenzro_crypto::slh_dsa::SlhDsaSigningKey::generate();
+        let slh_dsa_proof = slh_dsa
+            .sign(BRIDGE_SIGNER_SLH_DSA_CONTEXT, &digest)
+            .unwrap();
+        let signer = |pq_proof: Vec<u8>, slh_dsa_public_key: Vec<u8>, slh_dsa_proof: Vec<u8>| {
+            StakeCapacity::BridgeSigner {
+                address,
+                rpc_provider: "rpc-a".into(),
+                proof: proof.clone(),
+                pq_public_key: ml_dsa.verifying_key_bytes().to_vec(),
+                pq_proof,
+                slh_dsa_public_key,
+                slh_dsa_proof,
+            }
+        };
+        let pq_proof = ml_dsa.sign(BRIDGE_SIGNER_PQ_CONTEXT, &digest);
+        let slh_dsa_key = slh_dsa.verifying_key_bytes().to_vec();
+        let check = |capacity: StakeCapacity| check_capacity(NetworkRole::Attestor, &capacity, &account);
+
+        check(signer(pq_proof.clone(), slh_dsa_key.clone(), slh_dsa_proof.clone()))
+            .expect("all three proofs verify");
+        // The registration is for this account only.
+        assert!(
+            check_capacity(
+                NetworkRole::Attestor,
+                &signer(pq_proof.clone(), slh_dsa_key.clone(), slh_dsa_proof.clone()),
+                &[8u8; 32],
+            )
+            .is_err()
+        );
+        // No SLH-DSA proof, or no SLH-DSA key.
+        assert!(check(signer(pq_proof.clone(), slh_dsa_key.clone(), Vec::new())).is_err());
+        assert!(check(signer(pq_proof.clone(), Vec::new(), slh_dsa_proof.clone())).is_err());
+        // The SLH-DSA key's signature over another account.
+        let other = slh_dsa
+            .sign(BRIDGE_SIGNER_SLH_DSA_CONTEXT, &bridge_signer_digest(&[8u8; 32]))
+            .unwrap();
+        assert!(check(signer(pq_proof.clone(), slh_dsa_key.clone(), other)).is_err());
+        // A valid signature, but under the ML-DSA context string.
+        let wrong_context = slh_dsa.sign(BRIDGE_SIGNER_PQ_CONTEXT, &digest).unwrap();
+        assert!(check(signer(pq_proof.clone(), slh_dsa_key.clone(), wrong_context)).is_err());
+        // Another SLH-DSA key than the one that signed.
+        let stranger = tenzro_crypto::slh_dsa::SlhDsaSigningKey::generate();
+        assert!(
+            check(signer(
+                pq_proof,
+                stranger.verifying_key_bytes().to_vec(),
+                slh_dsa_proof.clone()
+            ))
+            .is_err()
+        );
+        // The SLH-DSA proof does not stand in for the ML-DSA-65 one.
+        assert!(check(signer(Vec::new(), slh_dsa_key, slh_dsa_proof)).is_err());
     }
 
     fn wallet_bond(domain: &str) -> StakeOp {

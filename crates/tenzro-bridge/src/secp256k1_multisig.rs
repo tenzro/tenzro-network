@@ -1,15 +1,15 @@
-//! Secp256k1 ECDSA threshold-multisig verifier for route committees.
+//! Secp256k1 ECDSA threshold-multisig verifier for external oracle and
+//! chain formats.
 //!
-//!   - A fixed set of authorised validators is named by the governed route.
-//!   - A delivery carries `(validator_addr20, sig65)` pairs over a 32-byte
+//! External format only: it checks signer sets that another network fixes
+//! as secp256k1 with EVM-style addresses (Chainlink Data Streams reports).
+//! Tenzro's own route committees sign with ML-DSA-65 and are verified in
+//! [`crate::route::attestation`], not here.
+//!
+//!   - A report carries `(signer_addr20, sig65)` pairs over a 32-byte
 //!     prehash.
-//!   - Delivery requires `threshold`-many distinct signatures whose
+//!   - Acceptance requires `threshold`-many distinct signatures whose
 //!     recovered EVM-style addresses appear in the authorised set.
-//!
-//! The prehash every committee signs is
-//! [`crate::route::attestation::attestation_digest`], which binds this
-//! chain's id, the route, the nonce and an expiry, so a signature made for
-//! one route verifies for no other.
 
 use std::collections::HashSet;
 

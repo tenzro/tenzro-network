@@ -77,15 +77,15 @@ import {
 export class TenzroClient {
   public readonly auth: AuthClient;
   public readonly access: AccessClient;
-  /** Every consensus transaction type, signed with the caller's own hybrid key. */
+  /** Every consensus transaction type, signed with the caller's own ML-DSA-65 key. */
   public readonly transactions: TypedTxClient;
   public readonly node: NodeClient;
   public readonly wallet: WalletClient;
   public readonly passkeyRpc: PasskeyRpcClient;
-  /** Composite agent-wallet surface — passkey + bond
+  /** Agent-wallet surface — passkey + bond
    *  in one named class. The substrate sub-clients
    *  (`passkey`/`bond`) hang off `agentWallet` for drop-down
-   *  access; most callers use the composite methods (`spawn`,
+   *  access; most callers use its methods (`spawn`,
    *  `getRisk`). */
   public readonly agentWallet: TenzroAgentWallet;
   public readonly inference: InferenceClient;

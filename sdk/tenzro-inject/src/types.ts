@@ -183,7 +183,7 @@ export const SCOPE_METHODS = {
     "tenzro_verifyZkProof",
     "tenzro_verifyVrfProof",
     "tenzro_sendRawTransaction",
-    // Signed in the open wallet's window with the user's passkey.
+    // Signed in the open wallet's window with the user's ML-DSA-65 account key, unlocked by their passkey.
     "tenzro_connect",
     "tenzro_sendTransaction",
     "tenzro_signSettlementPlan",

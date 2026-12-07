@@ -12,7 +12,7 @@
  *
  * It holds no key, no token and no credential of any kind. Requests carry
  * none: reads are open, and a transaction is already signed by the user's
- * passkey in the open wallet when it arrives here. Methods that would need a
+ * account key in the open wallet when it arrives here. Methods that would need a
  * key are refused; the page signs them in the wallet window instead.
  */
 

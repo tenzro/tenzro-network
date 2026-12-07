@@ -12,8 +12,8 @@ use crate::VmType;
 use crate::state_adapter::StateAdapter;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use tenzro_crypto::composite::testing::TestHybridSigner;
-use tenzro_crypto::composite::{HybridSigner as _, SignatureContext};
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
+use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
 use tenzro_types::meter::unit;
 use tenzro_types::meter::{UnitDef, Witness};
 use tenzro_types::model::BillableUnits;
@@ -194,7 +194,7 @@ fn billable(state: &dyn VmState, unit: &str) -> Option<bool> {
 
 /// The payer's voucher covering `cumulative`, bound to `binding`.
 fn voucher(
-    payer: &TestHybridSigner,
+    payer: &TestAccountSigner,
     escrow: [u8; 32],
     cumulative: u128,
     binding: [u8; 32],
@@ -203,7 +203,7 @@ fn voucher(
         escrow_id: escrow,
         cumulative_amount: cumulative,
         binding,
-        public_key: payer.public_key().p256.clone(),
+        public_key: payer.public_key().ml_dsa.clone(),
         signature: payer
             .sign(
                 SignatureContext::EscrowVoucher,
@@ -219,8 +219,7 @@ fn voucher(
 async fn services_and_a_new_unit_stream_and_settle_at_their_published_cards() {
     let ex = NativeExecutor::new(crate::config::VmConfig::default()).unwrap();
     let mut state = StateAdapter::new();
-    let payer = TestHybridSigner::hybrid(0x51);
-    super::agent_terms::tests::enroll(&mut state, &payer);
+    let payer = TestAccountSigner::new(0x51);
     let payer_addr = payer.address();
     state.set_balance(payer_addr.as_bytes(), RICH);
     state.set_balance(&PROVIDER, RICH);

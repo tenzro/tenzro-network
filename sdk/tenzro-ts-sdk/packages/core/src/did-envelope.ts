@@ -6,12 +6,12 @@
  * DID's signature over the method name and a hash of every other parameter.
  * The node rebuilds the same bytes (`tenzro_identity::envelope`) and checks
  * the signature against the key the DID resolves to. The signature comes
- * from a {@link HybridSigner}: a passkey, TPM or Secure Enclave key. The SDK
+ * from an {@link AccountSigner}: the account's ML-DSA-65 key. The SDK
  * never holds a private key.
  */
 
 import { stringifyExact } from "./exact-json";
-import { type HybridSigner, compositeMessageRepresentative, compositeSignatureJson } from "./wallet";
+import { type AccountSigner, accountSignatureJson, messageRepresentative } from "./wallet";
 
 /** Signature context of a DID envelope. */
 export const DID_ENVELOPE_CONTEXT = new TextEncoder().encode("tenzro/did-envelope");
@@ -114,7 +114,7 @@ export function didEnvelopePreimage(fields: DidEnvelopeFields): Uint8Array {
 /**
  * The hex header value the node takes as `did_envelope`: `did` and `method`
  * length-prefixed, `paramsHash`, `timestampMs`, `nonce`, then the JSON of
- * the composite `signature`, length-prefixed.
+ * the account `signature`, length-prefixed.
  */
 export function didEnvelopeHeader(fields: DidEnvelopeFields, signature: unknown): string {
   const did = new TextEncoder().encode(fields.did);
@@ -147,7 +147,7 @@ export interface DidEnvelopeOptions {
  * hold the key `did` resolves to on the node.
  */
 export async function withRequestEnvelope<T extends Record<string, unknown>>(
-  signer: HybridSigner,
+  signer: AccountSigner,
   did: string,
   method: string,
   params: T,
@@ -162,7 +162,7 @@ export async function withRequestEnvelope<T extends Record<string, unknown>>(
     timestampMs: options.timestampMs ?? Date.now(),
     nonce,
   };
-  const mPrime = await compositeMessageRepresentative(DID_ENVELOPE_CONTEXT, didEnvelopePreimage(fields));
-  const [classical, pq] = await signer.signComposite(mPrime);
-  return { ...params, did_envelope: didEnvelopeHeader(fields, compositeSignatureJson(classical, pq)) };
+  const mPrime = await messageRepresentative(DID_ENVELOPE_CONTEXT, didEnvelopePreimage(fields));
+  const legs = await signer.signAccount(mPrime);
+  return { ...params, did_envelope: didEnvelopeHeader(fields, accountSignatureJson(legs)) };
 }

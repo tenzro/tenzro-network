@@ -10,7 +10,7 @@
 //! sandbox is created, so a sandbox runs anywhere and Tenzro still knows
 //! what it ran on.
 
-use tenzro_crypto::composite::CompositePublicKey;
+use tenzro_crypto::account_signature::AccountPublicKey;
 use tenzro_tee::tpm_attest::TpmEvidence;
 use tenzro_types::tee::AttestationReport;
 
@@ -38,8 +38,8 @@ pub struct HostBinding {
 
 /// The challenge the host's evidence must carry: the serving node's
 /// identity and a fresh nonce.
-pub fn challenge(identity: &CompositePublicKey, nonce: &[u8; 32]) -> [u8; 32] {
-    crate::digest(b"tenzro/openshell/host/v1", &[&identity.p256, nonce])
+pub fn challenge(identity: &AccountPublicKey, nonce: &[u8; 32]) -> [u8; 32] {
+    crate::digest(b"tenzro/openshell/host/v2", &[&identity.ml_dsa, nonce])
 }
 
 fn bind(kind: &str, platform: &[u8], measurement: &[u8], challenge: &[u8; 32]) -> HostBinding {
@@ -82,7 +82,7 @@ pub fn verify_host(evidence: &HostEvidence, challenge: &[u8; 32]) -> Result<Host
 /// Quote this machine's TPM over the challenge and verify the quote.
 #[cfg(target_os = "linux")]
 pub fn attest_local_tpm(
-    identity: &CompositePublicKey,
+    identity: &AccountPublicKey,
     nonce: &[u8; 32],
 ) -> Result<(HostEvidence, HostBinding), String> {
     let c = challenge(identity, nonce);
@@ -96,12 +96,12 @@ pub fn attest_local_tpm(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tenzro_crypto::composite::HybridSigner;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::account_signature::AccountSigner;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
     use tenzro_types::tee::TeeVendor;
 
-    fn identity() -> CompositePublicKey {
-        TestHybridSigner::p256_only(1).public_key().clone()
+    fn identity() -> AccountPublicKey {
+        TestAccountSigner::new(1).public_key().clone()
     }
 
     #[test]
@@ -129,7 +129,7 @@ mod tests {
 
     #[test]
     fn the_challenge_names_the_identity_and_the_nonce() {
-        let other = TestHybridSigner::p256_only(2).public_key().clone();
+        let other = TestAccountSigner::new(2).public_key().clone();
         assert_ne!(
             challenge(&identity(), &[1; 32]),
             challenge(&other, &[1; 32])

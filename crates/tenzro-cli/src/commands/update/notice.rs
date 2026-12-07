@@ -42,7 +42,7 @@ fn running() -> Version {
 }
 
 fn keys(data_dir: &Path) -> Vec<Vec<u8>> {
-    notice::trusted_keys(data_dir).unwrap_or_else(|_| vec![notice::release_key_sec1()])
+    notice::trusted_keys(data_dir).unwrap_or_default()
 }
 
 /// Runs `f` with the policy this install applies to notices.
@@ -483,8 +483,8 @@ mod tests {
         std::fs::write(
             dir.join("update/trusted-keys.json"),
             format!(
-                r#"{{"targets":["{}"],"timestamp":[]}}"#,
-                hex::encode(k.public_sec1())
+                r#"{{"targets_ml_dsa":["{}"]}}"#,
+                hex::encode(k.public_key())
             ),
         )
         .unwrap();

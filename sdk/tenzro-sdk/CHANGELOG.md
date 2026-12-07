@@ -37,8 +37,10 @@ First release.
   `agents`, `bridge`, `inference`, `chain`); `full`, the default, enables all.
 - Typed requests for every RPC the node serves, and builders for every
   transaction type.
-- Signing is hardware P-256 (TPM 2.0, Secure Enclave or passkey), with the
-  optional ML-DSA-65 leg; without hardware the SDK refuses to sign.
+- Signing is ML-DSA-65, the sole account authority, with an SLH-DSA-SHAKE-192s
+  leg on root objects; the key is held in or sealed to hardware (TPM 2.0,
+  Secure Enclave, a passkey's PRF output). Without a signer the SDK refuses to
+  sign.
 - Payments follow the challenge and credential flow, with the x402 v2 paying
   client and the publisher gate (`tower` layer).
 - Offline verification of governance receipts.

@@ -594,5 +594,71 @@
         "tokenizer_filename": "tokenizer.json"
       }
     }
+  },
+  {
+    "capabilities": [],
+    "capability_priors": {},
+    "components": [
+      {
+        "path": "onnx/model.onnx",
+        "repo": "onnx-community/harrier-oss-v1-0.6b-ONNX",
+        "revision": "e4daffa011e666dcd2ff2a3c6c05084090ac314d",
+        "sha256": "46e6d18455f25b2ebe9bccdc0fe3bf2a36442796ecc0991141c12c1f098f27b9",
+        "size": 299981
+      },
+      {
+        "path": "onnx/model.onnx_data",
+        "repo": "onnx-community/harrier-oss-v1-0.6b-ONNX",
+        "revision": "e4daffa011e666dcd2ff2a3c6c05084090ac314d",
+        "sha256": "1f936ece1604ac0117e808f9db9959e3e8b6b860d44d1a6ecf55a5353ee2d55c",
+        "size": 2094723072
+      },
+      {
+        "path": "onnx/model.onnx_data_1",
+        "repo": "onnx-community/harrier-oss-v1-0.6b-ONNX",
+        "revision": "e4daffa011e666dcd2ff2a3c6c05084090ac314d",
+        "sha256": "5b2a43d2df8ba4706d44769c023f2627309a8e48ec0fea70e92afc1a974e169f",
+        "size": 306225152
+      },
+      {
+        "path": "tokenizer.json",
+        "repo": "onnx-community/harrier-oss-v1-0.6b-ONNX",
+        "revision": "e4daffa011e666dcd2ff2a3c6c05084090ac314d",
+        "sha256": "2320ebaed2032c36f5c539cb8531d0642a10024e164f1d81ebbe163b259e3ba5",
+        "size": 9117473
+      }
+    ],
+    "gated": false,
+    "licence": {
+      "name": "MIT",
+      "tier": "permissive"
+    },
+    "model": {
+      "engine": "onnx-text-embedding",
+      "spec": {
+        "description": "Harrier OSS v1 0.6B (Microsoft, MIT, 2026-03-30): 0.6B Qwen3-based decoder text embeddings, last-token pooled and L2-normalised, 1024 dimensions, 32K tokens, multilingual. Full-precision (fp32) ONNX from the onnx-community conversion.",
+        "embedding_dim": 1024,
+        "embedding_template": {
+          "InstructQuery": {
+            "default_task": "Given a web search query, retrieve relevant passages that answer the query"
+          }
+        },
+        "external_data_filenames": [
+          "onnx/model.onnx_data",
+          "onnx/model.onnx_data_1"
+        ],
+        "family": "harrier",
+        "hf_filename": "onnx/model.onnx",
+        "hf_repo": "onnx-community/harrier-oss-v1-0.6b-ONNX",
+        "id": "harrier-oss-v1-0.6b",
+        "matryoshka_dims": [],
+        "max_sequence_length": 32768,
+        "min_ram_gb": 6,
+        "name": "Harrier OSS v1 0.6B",
+        "size_bytes": 2410365678,
+        "supports_fp16": false,
+        "tokenizer_filename": "tokenizer.json"
+      }
+    }
   }
 ]

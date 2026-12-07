@@ -42,8 +42,8 @@ hash the catalog states for the model it names.
 | `tee` | object or null | `{report}`: a confidential-compute attestation report |
 | `activation_fingerprint` | string or null | Reserved; signed either way |
 | `signed_at_ms` | integer | When it was signed, ms since the Unix epoch |
-| `public_key` | object | The node's hardware identity key: `p256` (hex, the uncompressed point `x‖y`, 64 bytes) and, when the hardware holds one, `pq` (hex, an ML-DSA-65 verifying key, 1952 bytes) |
-| `signature` | object | `{certificate, signature}` (section 4) |
+| `public_key` | object | The node's identity key: `ml_dsa` (hex, an ML-DSA-65 verifying key, 1952 bytes) and, when it has one, `slh_dsa` (hex, an SLH-DSA-SHAKE-192s verifying key, 48 bytes) |
+| `signature` | object | `{batched: {proof, root}}` (section 4) |
 
 Quantities and amounts (`units` values, `rate_nano_usd`, `charge`) are JSON
 numbers up to 2^64 − 1 and decimal strings above. A `units` key with quantity
@@ -54,7 +54,7 @@ zero is never present.
 The receipt's signature covers these bytes, concatenated in this order. `field(x)`
 is the 64-bit little-endian length of `x` followed by `x`; strings are UTF-8.
 
-1. The ASCII domain tag `tenzro/inference-receipt` (no length prefix).
+1. The ASCII domain tag `tenzro/inference-receipt/v2` (no length prefix).
 2. `field` of each of `model_id`, `model_hash`, `engine`, `machine_did`,
    `nonce`, `input_commitment`, `output_hash`.
 3. `field(U)`, where `U` is the units encoding: the ASCII tag
@@ -74,59 +74,64 @@ is the 64-bit little-endian length of `x` followed by `x`; strings are UTF-8.
    lowercase hex SHA-256 of the report's compact JSON encoding, keys in the
    order the receipt carries them.
 10. `field(activation_fingerprint)`, the empty string when null.
-11. `signed_at_ms` as u64 LE, then `field` of the P-256 key bytes, then
-    `field` of the ML-DSA-65 key bytes (empty when the key has none).
+11. `signed_at_ms` as u64 LE, then `field` of the ML-DSA-65 key bytes.
 
 The receipt's **digest**, its identity for every holder, is the lowercase hex
 SHA-256 of the preimage.
 
 ## 4. The signature
 
-A node signs receipts with an Ed25519 session key held only in memory. Its
-hardware identity key (`public_key`) certifies the session key, and the
-receipt carries the certificate:
+A node signs receipts in batches with its identity key (`public_key`). Each
+receipt is a leaf of a Merkle tree; the identity key signs the tree's root, and
+the receipt carries its path to the root and the root's signature:
 
 ```json
 "signature": {
-  "certificate": {
-    "session_key": { "key_type": "Ed25519", "bytes": [32 numbers] },
-    "not_after_ms": 1761400000000,
-    "signature": { "classical": { "form": "raw", "signature": "<hex>" }, "pq": "<hex or null>" }
-  },
-  "signature": { "key_type": "Ed25519", "bytes": [64 numbers] }
+  "batched": {
+    "proof": { "index": 3, "count": 8, "path": ["<hex 32 bytes>", "..."] },
+    "root": {
+      "signed_at_ms": 1761400000000,
+      "count": 8,
+      "root": "<hex 32 bytes>",
+      "signature": { "ml_dsa": "<hex>", "slh_dsa": "<hex, only when the key has one>" }
+    }
+  }
 }
 ```
 
 To verify:
 
-1. **The certificate.** Its message is: the P-256 key bytes with a u32 LE
-   length; the byte `1` and the ML-DSA-65 key with a u32 LE length when the
-   key has one, else the byte `0`; the byte `0` (Ed25519); the session key with
-   a u32 LE length; `not_after_ms` as u64 LE. The certificate's `signature` is
-   a composite signature over that message under the context
-   `tenzro/session/certificate` (section 5).
-2. **Expiry.** `signed_at_ms` must not be after `not_after_ms`.
-3. **The receipt.** The outer `signature` is an Ed25519 signature by the
-   session key over the preimage (section 3), checked strictly (RFC 8032 with
-   canonical encodings).
+1. **The path.** The leaf is SHA-256 over the byte `0`, the tag
+   `tenzro/batch/leaf/v1`, the preimage's length as u64 BE and the preimage
+   (section 3). Inner nodes are SHA-256 over the byte `1`, the left and the
+   right hash; a tree of `n` leaves splits at the largest power of two below
+   `n`. Folding the leaf with `path` at `index` of `count` must give
+   `root.root`.
+2. **The root signature.** The message is: the ML-DSA-65 key with a u32 LE
+   length; the byte `1` and the SLH-DSA key with a u32 LE length when the key
+   has one, else the byte `0`; `root.signed_at_ms` as u64 LE; `root.count` as
+   u32 LE; `root.root`. `root.signature` is an account signature over that
+   message under the context `tenzro/session/batch-root` (section 5).
+3. **Time.** The batch was signed no earlier than `signed_at_ms` less the
+   verifier's clock skew (default 60 seconds), and no later than the verifier's
+   clock plus the skew.
 
-## 5. Composite signatures
+## 5. Account signatures
 
-A composite signature has a P-256 leg and, when the key has an ML-DSA-65 key,
-an ML-DSA-65 leg. Both legs sign the message representative
+An account signature has an ML-DSA-65 leg and, when the key has an SLH-DSA key,
+an SLH-DSA-SHAKE-192s leg. Both legs sign the message representative
 
-`M' = "CompositeAlgorithmSignatures2025" ‖ "COMPSIG-MLDSA65-ECDSA-P256-SHA512" ‖ len(ctx) ‖ ctx ‖ SHA-512(message)`
+`M' = "TenzroSignature2026" ‖ "TENZRO-MLDSA65-SHA512" ‖ len(ctx) ‖ ctx ‖ SHA-512(message)`
 
 where `len(ctx)` is one byte.
 
-- **P-256 leg** (`classical`, form `raw`): ECDSA over P-256 with SHA-256, on
-  the prehash `SHA-256(M')`; the signature is `r‖s` (64 bytes) or DER.
-- **ML-DSA-65 leg** (`pq`, hex, 3309 bytes): ML-DSA-65 (FIPS 204) over `M'`
-  with the context string `COMPSIG-MLDSA65-ECDSA-P256-SHA512`.
+- **ML-DSA-65 leg** (`ml_dsa`, hex, 3309 bytes): ML-DSA-65 (FIPS 204) over
+  `M'` with the context string `TENZRO-MLDSA65-SHA512`.
+- **SLH-DSA leg** (`slh_dsa`, hex): SLH-DSA-SHAKE-192s (FIPS 205) over `M'`
+  with the context string `TENZRO-SLHDSA-SHAKE192S-SHA512`.
 
-A key with an ML-DSA-65 key must carry both legs; a key without one must carry
-no ML-DSA-65 leg. Hardware keys sign the raw form; the passkey (`web_authn`)
-form does not occur in receipts.
+When the key has an SLH-DSA key the SLH-DSA leg is required; a key without one
+carries no SLH-DSA leg.
 
 ## 6. Commitments
 
@@ -158,16 +163,15 @@ Each vector carries the receipt, the catalog model hash it is checked against,
 its preimage in hex and its digest. A vector with a `refused` member is one a
 verifier must refuse, for the reason it names. The set covers:
 
-- `hybrid` and `p256_only`: receipts by a hardware key with and without an
-  ML-DSA-65 key; both verify.
+- receipts by a key with and without an SLH-DSA key; both verify (vector set
+  against the format above: unverified).
 - `tee_attested`: a receipt carrying a confidential-compute report, whose
   digest is in the preimage (section 3, item 9). It verifies as a receipt, and
   any change to the report breaks its signature. The report comes from a test
   provider that no vendor root signed, so a holder that also checks the
   attestation against vendor roots refuses the attestation.
-- `certificate_expired` (`refused`): the hardware key did certify the session
-  key, and the session key did sign the receipt, but the receipt was signed
-  after the certificate's `not_after_ms` (section 4, step 2).
+- a refused receipt whose batch was signed outside the verifier's clock window
+  (section 4, step 3).
 
 ## 9. The verifier
 

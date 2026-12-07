@@ -460,7 +460,7 @@ pub fn protected_identities(
         let state = chain.map(|c| StateAdapter::with_storage(c.clone()));
         for v in set.active_validators() {
             out.insert(tenzro_types::did_derivation::machine_did(
-                &v.public_key.p256,
+                &v.public_key.ml_dsa,
             ));
             if let Some(state) = &state
                 && let Some(m) =
@@ -681,7 +681,7 @@ impl OnboardServer {
             key_type,
             wallet_id,
             wallet_address,
-            pq_verifying_key,
+            slh_dsa_verifying_key,
             metadata,
             proof,
         } = tx.clone()
@@ -716,17 +716,13 @@ impl OnboardServer {
             key_type,
             wallet_id,
             wallet_address,
-            pq_verifying_key,
+            slh_dsa_verifying_key,
             metadata,
             proof,
         };
-        let controller_xy = match payload.controller_pubkey.as_slice() {
-            [0x04, xy @ ..] if xy.len() == 64 => xy.to_vec(),
-            other => other.to_vec(),
-        };
         let enrolled = {
             let state = StateAdapter::with_storage(self.chain.clone());
-            tenzro_vm::account_keys::enrolled_pq_key(&state, &controller_xy)
+            tenzro_vm::account_keys::enrolled_slh_dsa_key(&state, &payload.controller_pubkey)
         };
         if !tenzro_tee::identity_evidence::registration_is_authorized(&payload, enrolled.as_deref())
         {
@@ -852,8 +848,8 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use tenzro_crypto::composite::testing::TestHybridSigner;
-    use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
+    use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
 
     fn endpoint(n: u8) -> EndpointId {
         iroh::SecretKey::from_bytes(&[n; 32]).public()
@@ -908,26 +904,23 @@ mod tests {
 
     /// The `RegisterIdentity` a machine's hardware signs: the DID its key
     /// derives, the wallet it pays to, the statement signed by that key.
-    fn registration(signer: &dyn HybridSigner, wallet: [u8; 32]) -> (String, TransactionType) {
-        use tenzro_types::account_signature::{ClassicalProof, CompositeSignature};
+    fn registration(signer: &dyn AccountSigner, wallet: [u8; 32]) -> (String, TransactionType) {
+        use tenzro_types::account_signature::AccountSignature;
         use tenzro_types::identity::{RegisterIdentityPayload, RegistrationProof};
         let public = signer.public_key().clone();
-        let sec1 = [&[0x04u8][..], &public.p256].concat();
-        let did = tenzro_types::did_derivation::machine_did(&sec1);
+        let did = tenzro_types::did_derivation::machine_did(&public.ml_dsa);
         let mut payload = RegisterIdentityPayload {
             did: did.clone(),
             identity_type: "machine".into(),
             display_name: "machine root".into(),
-            controller_pubkey: sec1,
-            key_type: "P-256".into(),
+            controller_pubkey: public.ml_dsa.clone(),
+            key_type: "ML-DSA-65".into(),
             wallet_id: format!("0x{}", hex::encode(wallet)),
             wallet_address: Address::new(wallet),
-            pq_verifying_key: public.pq.clone().unwrap_or_default(),
+            slh_dsa_verifying_key: public.slh_dsa.clone().unwrap_or_default(),
             metadata: BTreeMap::new(),
             proof: RegistrationProof::Hardware {
-                signature: CompositeSignature::classical(ClassicalProof::Raw {
-                    signature: Vec::new(),
-                }),
+                signature: AccountSignature::new(Vec::new()),
             },
         };
         let statement = tenzro_types::identity::registration_statement(&payload);
@@ -947,7 +940,7 @@ mod tests {
                 key_type: payload.key_type,
                 wallet_id: payload.wallet_id,
                 wallet_address: payload.wallet_address,
-                pq_verifying_key: payload.pq_verifying_key,
+                slh_dsa_verifying_key: payload.slh_dsa_verifying_key,
                 metadata: payload.metadata,
                 proof: payload.proof,
             },
@@ -986,7 +979,7 @@ mod tests {
         let sink = Arc::new(Sink::default());
         let mut cfg = OnboardingConfig::default();
         cfg.sponsor.enabled = sponsor_on;
-        let signer = TestHybridSigner::hybrid(41);
+        let signer = TestAccountSigner::with_slh_dsa(41);
         let (did, tx) = registration(&signer, [9; 32]);
         let remote = endpoint(9);
         let named = did.clone();
@@ -1348,7 +1341,7 @@ mod tests {
     async fn a_machine_can_only_register_its_own_hardware_root() {
         let r = rig(true);
         let c = challenge(&r, "pi").await;
-        let (_, someone_elses) = registration(&TestHybridSigner::hybrid(42), [8; 32]);
+        let (_, someone_elses) = registration(&TestAccountSigner::with_slh_dsa(42), [8; 32]);
         let reply = ask(
             &r,
             r.remote,

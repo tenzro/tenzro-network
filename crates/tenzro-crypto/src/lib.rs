@@ -3,19 +3,25 @@
 //! This crate provides cryptographic operations for the Tenzro Network blockchain,
 //! including:
 //!
-//! - **Key Management**: Ed25519, Secp256k1, and Secp256r1 (P-256) keypairs with address derivation
-//! - **Signatures**: Digital signature creation and verification
-//! - **WebAuthn**: FIDO2 / passkey assertion verification, the device-side primitive for self-custody
+//! - **Signatures**: ML-DSA-65 (FIPS 204), the only authority of accounts,
+//!   validators and identities, with SLH-DSA-SHAKE-192s (FIPS 205) as the
+//!   required second leg of long-lived keys ([`account_signature`])
+//! - **Session and batch signing**: ML-DSA-65 session keys and batch roots
+//! - **External formats**: Ed25519, secp256k1 and P-256 verification for the
+//!   systems that fix them (EVM, external chains, WebAuthn sign-in, hardware
+//!   attestation); never Tenzro authority
 //! - **Hashing**: SHA-256 and Keccak-256 (for EVM compatibility)
-//! - **Encryption**: AES-256-GCM symmetric encryption and X25519 key exchange
+//! - **Encryption**: AES-256-GCM, and key exchange with X25519 and
+//!   ML-KEM-768 together
 //!
 //! # Examples
 //!
 //! ## Keys
 //!
-//! A node holds no private key in software: identity and signing keys live in
-//! the machine's TPM or Secure Enclave, or at a provider reached through the key
-//! holder. This crate verifies signatures and builds the records they cover.
+//! A node's ML-DSA-65 key is held in its TPM where the TPM implements ML-DSA,
+//! otherwise derived from the hardware root for one operation, or held at a
+//! provider reached through the key holder. This crate verifies signatures
+//! and builds the records they cover.
 //!
 //! ## Hashing
 //!
@@ -50,10 +56,10 @@
 
 #![forbid(unsafe_code)]
 
-pub mod batch;
-pub mod composite;
+pub mod account_signature;
 #[cfg(any(test, feature = "test-keys"))]
-pub use composite::testing;
+pub use account_signature::testing;
+pub mod batch;
 pub mod encryption;
 pub mod error;
 pub mod fee_payer;
@@ -69,15 +75,18 @@ pub mod pq;
 pub mod rng;
 pub mod session;
 pub mod signatures;
+pub mod slh_dsa;
 pub mod vrf;
 pub mod webauthn;
 
+#[cfg(test)]
+mod ct_timing;
+
 // Re-export commonly used types
-pub use composite::{
-    ClassicalProof, CompositePublicKey, CompositeSignature, HybridSigner, PqPolicy,
-    SignatureContext, VerifiedLegs, account_address, account_slot, controls_account,
-    signing_digest, verify_classical_component, verify_classical_component_for, verify_composite,
-    verify_composite_for, verify_pq_component, webauthn_challenge,
+pub use account_signature::{
+    AccountPublicKey, AccountSignature, AccountSigner, SignatureContext, SlhDsaPolicy,
+    VerifiedLegs, account_address, account_slot, controls_account, verify_account_signature,
+    verify_ml_dsa_component, verify_slh_dsa_component,
 };
 pub use error::{CryptoError, Result};
 pub use hash::{Hash, Hasher, Keccak256, Sha256, keccak256, sha256};

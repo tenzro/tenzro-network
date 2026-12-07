@@ -321,13 +321,17 @@ pub fn verify(public_key: &PublicKey, message: &[u8], signature: &Signature) -> 
             let verifier = Secp256k1VerifierImpl::new(public_key.clone())?;
             verifier.verify(message, signature)
         }
-        KeyType::Ed25519MlDsa65 => {
-            if signature.key_type() != KeyType::Ed25519MlDsa65 {
+        KeyType::MlDsa65 => {
+            if signature.key_type() != KeyType::MlDsa65 {
                 return Err(CryptoError::InvalidSignature(
-                    "a hybrid session key signs with both legs".to_string(),
+                    "an ML-DSA-65 session key signs with ML-DSA-65".to_string(),
                 ));
             }
-            crate::session::verify_hybrid(public_key.as_bytes(), message, signature.as_bytes())
+            crate::session::verify_session_signature(
+                public_key.as_bytes(),
+                message,
+                signature.as_bytes(),
+            )
         }
     }
 }

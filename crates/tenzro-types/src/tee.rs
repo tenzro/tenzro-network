@@ -596,8 +596,8 @@ pub struct EnclaveResponse {
 
 /// The statement a publisher signs to log `measurement` in the attestation
 /// transparency log: SHA-256 over the domain, the vendor name and the
-/// length-prefixed measurement. The publisher's P-256 key signs it as raw
-/// `r || s` over SHA-256 of these 32 bytes.
+/// length-prefixed measurement. The publisher's ML-DSA-65 key signs these 32
+/// bytes.
 pub fn publication_statement(vendor: TeeVendor, measurement: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();

@@ -2,10 +2,10 @@
 //!
 //! A hardware signature costs a validator about a second of TPM time, so the
 //! hardware key signs only statements that tie a key to it. Checkpoint votes
-//! and channel handshakes are signed instead by a session key: a composite
-//! key of the hardware key's scheme (ML-DSA-65 + P-256 or ML-DSA-87 +
-//! P-384) made from the OS random source when the node starts, held only in this process's memory, never stored or exported,
-//! and zeroised when it is dropped.
+//! and channel handshakes are signed instead by a session key: a key of the
+//! hardware key's scheme (ML-DSA-65 or ML-DSA-87) made from the OS random
+//! source when the node starts, held only in this process's memory, never
+//! stored or exported, and zeroised when it is dropped.
 //!
 //! The hardware key certifies the session key twice over: for channel
 //! handshakes in the validator's endpoint announcement (see
@@ -19,22 +19,20 @@
 //! verifier keeps them in a [`SessionBook`].
 
 use ml_dsa::{ExpandedSigningKey, MlDsa65, MlDsa87};
-use p256::ecdsa::signature::hazmat::PrehashSigner;
 use rand::RngCore;
-use sha2::Digest as _;
 use zeroize::Zeroizing;
 
 use crate::error::{ConsensusError, Result};
 use crate::validator_key::{
-    CompositeSignature, SignatureScheme, ValidatorPublicKey, ValidatorSigner,
+    ValidatorSignature, SignatureScheme, ValidatorPublicKey, ValidatorSigner,
     message_representative_for,
 };
 
-/// The two legs of a session key, of one scheme. Boxed: an expanded ML-DSA
+/// The secret of a session key, of one scheme. Boxed: an expanded ML-DSA
 /// key is tens of kilobytes.
-enum Legs {
-    MlDsa65P256(Box<ExpandedSigningKey<MlDsa65>>, p256::ecdsa::SigningKey),
-    MlDsa87P384(Box<ExpandedSigningKey<MlDsa87>>, p384::ecdsa::SigningKey),
+enum Secret {
+    MlDsa65(Box<ExpandedSigningKey<MlDsa65>>),
+    MlDsa87(Box<ExpandedSigningKey<MlDsa87>>),
 }
 
 /// This boot's session key.
@@ -63,26 +61,13 @@ enum Legs {
 /// prints::<tenzro_consensus::session::SessionKey>();
 /// ```
 pub struct SessionKey {
-    legs: Legs,
+    secret: Secret,
     public: ValidatorPublicKey,
 }
 
-/// A scalar of an ECDSA curve from the OS random source. A draw of zero or
-/// at least the group order is not a scalar; the chance is below 2^-32, so
-/// drawing again is enough.
-fn draw<K>(rng: &mut impl RngCore, len: usize, make: impl Fn(&[u8]) -> Option<K>) -> K {
-    loop {
-        let mut scalar = Zeroizing::new(vec![0u8; len]);
-        rng.fill_bytes(scalar.as_mut());
-        if let Some(k) = make(scalar.as_ref()) {
-            break k;
-        }
-    }
-}
-
 impl SessionKey {
-    /// A fresh session key of the default scheme (ML-DSA-65 with P-256)
-    /// from the OS random source.
+    /// A fresh session key of the default scheme (ML-DSA-65) from the OS
+    /// random source.
     pub fn generate() -> Result<Self> {
         Self::generate_with_scheme(SignatureScheme::default())
     }
@@ -95,28 +80,20 @@ impl SessionKey {
         let mut rng = rand::rngs::OsRng;
         let mut seed = Zeroizing::new([0u8; 32]);
         rng.fill_bytes(seed.as_mut());
-        let (legs, bare_pk, ecdsa_pk) = match scheme {
-            SignatureScheme::MlDsa65P256 => {
+        let (secret, bare_pk) = match scheme {
+            SignatureScheme::MlDsa65 => {
                 let ml = Box::new(ExpandedSigningKey::<MlDsa65>::from_seed(&(*seed).into()));
-                let ec = draw(&mut rng, 32, |b| {
-                    p256::ecdsa::SigningKey::from_slice(b).ok()
-                });
                 let pk = ml.verifying_key().encode().to_vec();
-                let ec_pk = ec.verifying_key().to_sec1_point(false).as_bytes().to_vec();
-                (Legs::MlDsa65P256(ml, ec), pk, ec_pk)
+                (Secret::MlDsa65(ml), pk)
             }
-            SignatureScheme::MlDsa87P384 => {
+            SignatureScheme::MlDsa87 => {
                 let ml = Box::new(ExpandedSigningKey::<MlDsa87>::from_seed(&(*seed).into()));
-                let ec = draw(&mut rng, 48, |b| {
-                    p384::ecdsa::SigningKey::from_slice(b).ok()
-                });
                 let pk = ml.verifying_key().encode().to_vec();
-                let ec_pk = ec.verifying_key().to_sec1_point(false).as_bytes().to_vec();
-                (Legs::MlDsa87P384(ml, ec), pk, ec_pk)
+                (Secret::MlDsa87(ml), pk)
             }
         };
-        let public = ValidatorPublicKey::new(scheme.tag(&bare_pk), ecdsa_pk)?;
-        Ok(Self { legs, public })
+        let public = ValidatorPublicKey::new(scheme.tag(&bare_pk))?;
+        Ok(Self { secret, public })
     }
 }
 
@@ -125,7 +102,7 @@ impl ValidatorSigner for SessionKey {
         &self.public
     }
 
-    fn sign(&self, domain: &[u8], message: &[u8]) -> Result<CompositeSignature> {
+    fn sign(&self, domain: &[u8], message: &[u8]) -> Result<ValidatorSignature> {
         let scheme = self.public.scheme();
         let rep = message_representative_for(scheme, domain, message).ok_or_else(|| {
             ConsensusError::InvalidValidatorKey("domain longer than 255 bytes".into())
@@ -133,31 +110,20 @@ impl ValidatorSigner for SessionKey {
         fn failed(e: impl std::fmt::Display) -> ConsensusError {
             ConsensusError::Crypto(format!("ML-DSA session signature: {e}"))
         }
-        let (bare, ec) = match &self.legs {
-            Legs::MlDsa65P256(ml, ec) => {
-                let sig = ml
-                    .sign_deterministic(&rep, scheme.label())
-                    .map_err(failed)?;
-                let digest: [u8; 32] = sha2::Sha256::digest(&rep).into();
-                let e: p256::ecdsa::Signature = ec
-                    .sign_prehash(&digest)
-                    .map_err(|e| ConsensusError::Crypto(format!("P-256 session signature: {e}")))?;
-                (sig.encode().to_vec(), e.to_bytes().to_vec())
-            }
-            Legs::MlDsa87P384(ml, ec) => {
-                let sig = ml
-                    .sign_deterministic(&rep, scheme.label())
-                    .map_err(failed)?;
-                let digest: [u8; 48] = sha2::Sha384::digest(&rep).into();
-                let e: p384::ecdsa::Signature = ec
-                    .sign_prehash(&digest)
-                    .map_err(|e| ConsensusError::Crypto(format!("P-384 session signature: {e}")))?;
-                (sig.encode().to_vec(), e.to_bytes().to_vec())
-            }
+        let bare = match &self.secret {
+            Secret::MlDsa65(ml) => ml
+                .sign_deterministic(&rep, scheme.label())
+                .map_err(failed)?
+                .encode()
+                .to_vec(),
+            Secret::MlDsa87(ml) => ml
+                .sign_deterministic(&rep, scheme.label())
+                .map_err(failed)?
+                .encode()
+                .to_vec(),
         };
-        Ok(CompositeSignature {
+        Ok(ValidatorSignature {
             ml_dsa: scheme.tag(&bare),
-            p256: ec,
         })
     }
 }
@@ -181,10 +147,7 @@ pub fn sign_certificate(
         epoch,
         validator: hardware.public_key().fingerprint(),
         session_key,
-        signature: CompositeSignature {
-            ml_dsa: Vec::new(),
-            p256: Vec::new(),
-        },
+        signature: ValidatorSignature { ml_dsa: Vec::new() },
     };
     c.signature = hardware.sign(SESSION_CERTIFICATE_DOMAIN, &certificate_message(&c))?;
     Ok(c)
@@ -323,7 +286,7 @@ mod tests {
     fn the_session_key_is_wiped_when_dropped() {
         fn wipes_on_drop<T: zeroize::ZeroizeOnDrop>() {}
         wipes_on_drop::<ExpandedSigningKey<MlDsa65>>();
-        wipes_on_drop::<p256::ecdsa::SigningKey>();
+        wipes_on_drop::<ExpandedSigningKey<MlDsa87>>();
     }
 
     #[test]
@@ -362,7 +325,6 @@ mod tests {
             Box::new(|c| c.validator[0] ^= 1),
             Box::new(|c| c.session_key = SoftwareTestSigner::from_seed(9).public_key().clone()),
             Box::new(|c| c.signature.ml_dsa[0] ^= 1),
-            Box::new(|c| c.signature.p256[0] ^= 1),
         ];
         for (i, m) in mutations.iter().enumerate() {
             let mut t = c.clone();
@@ -375,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn a_session_key_signs_composites_that_verify_and_each_boot_gets_its_own() {
+    fn a_session_key_signs_signatures_that_verify_and_each_boot_gets_its_own() {
         let a = SessionKey::generate().unwrap();
         let b = SessionKey::generate().unwrap();
         assert_ne!(a.public_key(), b.public_key());

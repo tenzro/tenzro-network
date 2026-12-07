@@ -657,8 +657,8 @@ pub fn identity_lists_key(
     if !identity.is_active() {
         return Err(PaymentError::IdentityError(format!("{did} is not active")));
     }
-    // Identities created from a passkey or hardware key record it as
-    // `x || y`; others as SEC1.
+    // A P-256 key an identity publishes for ES256 mandates (the format AP2
+    // fixes, not Tenzro authority) is recorded as `x || y` or as SEC1.
     let uncompressed = key.to_sec1_point(false).as_bytes().to_vec();
     let forms = [
         uncompressed[1..].to_vec(),
@@ -871,9 +871,8 @@ mod tests {
         )
     }
 
-    /// A controller onboarded from its passkey lists the key as `x || y`,
-    /// the form the registry records passkey and hardware keys in; a
-    /// mandate it signed is attributed to it.
+    /// A controller that publishes its ES256 mandate key as `x || y` is
+    /// listed; a mandate it signed is attributed to it.
     #[test]
     fn a_key_the_registry_records_as_x_y_is_listed() {
         let k = key();
@@ -897,7 +896,9 @@ mod tests {
             status: tenzro_identity::IdentityStatus::Active,
             wallet_address: tenzro_types::primitives::Address::new([1; 32]),
             wallet_id: String::new(),
-            pq_verifying_key: Vec::new(),
+            ml_dsa_key: Vec::new(),
+            slh_dsa_key: Vec::new(),
+            key_rotation: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             metadata: Default::default(),

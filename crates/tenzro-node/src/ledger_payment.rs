@@ -352,11 +352,7 @@ mod tests {
             authorization: PaymentAuthorization {
                 resellers: Vec::new(),
                 public_key: Vec::new(),
-                signature: tenzro_crypto::composite::CompositeSignature::classical(
-                    tenzro_crypto::composite::ClassicalProof::Raw {
-                        signature: Vec::new(),
-                    },
-                ),
+                signature: tenzro_crypto::account_signature::AccountSignature::new(Vec::new()),
                 max_amount: u128::MAX,
                 asset: "TNZO".into(),
                 binding: PaymentBinding {

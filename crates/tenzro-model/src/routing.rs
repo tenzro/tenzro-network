@@ -566,7 +566,7 @@ pub type ChainKeys = Arc<
 /// Resolves a machine DID to the hardware identity key (P-256, plus ML-DSA-65
 /// when enrolled) registered for it in the identity registry.
 pub type IdentityKeyResolver =
-    Arc<dyn Fn(&str) -> Option<tenzro_crypto::composite::CompositePublicKey> + Send + Sync>;
+    Arc<dyn Fn(&str) -> Option<tenzro_crypto::account_signature::AccountPublicKey> + Send + Sync>;
 
 impl InferenceRouter {
     /// Creates a new inference router
@@ -655,7 +655,7 @@ impl InferenceRouter {
     fn registered_key(
         &self,
         provider: &tenzro_types::model::InferenceProvider,
-    ) -> Option<tenzro_crypto::composite::CompositePublicKey> {
+    ) -> Option<tenzro_crypto::account_signature::AccountPublicKey> {
         let did = provider.machine_did.as_deref()?;
         (self.identity_keys.as_ref()?)(did)
     }
@@ -2286,13 +2286,13 @@ mod tests {
     /// when any other key did, or when its machine has no registered key.
     #[tokio::test]
     async fn a_remote_jurisdiction_receipt_verifies_against_the_registered_identity_key() {
-        use crate::jurisdiction::{Ed25519JurisdictionSigner, JurisdictionSigner};
+        use crate::jurisdiction::{RecordJurisdictionSigner, JurisdictionSigner};
         const DID: &str = "did:tenzro:machine:remote";
 
         let provider = Address::new([0x42; 32]);
         let session = |seed| {
             Arc::new(tenzro_crypto::batch::ImmediateRecordSigner::new(Arc::new(
-                tenzro_crypto::testing::TestHybridSigner::hybrid(seed),
+                tenzro_crypto::testing::TestAccountSigner::new(seed),
             )))
         };
         let honest = session(1);
@@ -2304,7 +2304,7 @@ mod tests {
             declared_at: tenzro_types::primitives::Timestamp::now(),
         };
         let answer = |signer: Arc<tenzro_crypto::batch::ImmediateRecordSigner>| {
-            let receipt = Ed25519JurisdictionSigner::new(signer)
+            let receipt = RecordJurisdictionSigner::new(signer)
                 .sign(b"hello", b"hi there", "m", provider, &claim)
                 .unwrap();
             serde_json::json!({
@@ -2359,7 +2359,7 @@ mod tests {
             .ok()
             .flatten()
             .expect("receipt accepted");
-        assert_eq!(accepted.signer_public_key, registered.p256);
+        assert_eq!(accepted.signer_public_key, registered.ml_dsa);
         assert!(
             run(answer(session(2)), true).await.is_err(),
             "signed by another identity"

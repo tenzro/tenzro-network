@@ -9,6 +9,12 @@
 //! hardware, over a challenge we chose, verifiable against a vendor root we
 //! pin. The platform is a conduit, not an authority.
 //!
+//! A bound device's passkey is a login factor and the device that unlocks the
+//! identity's ML-DSA-65 key: its PRF output derives or unwraps that key's
+//! seed. What authorises an action is that ML-DSA-65 key's signature. The
+//! WebAuthn types here (attestation formats, AAGUID, backup flags, signature
+//! counters) are evidence about the device and are never authority.
+//!
 //! # A synced passkey is not a hardware-bound one
 //!
 //! WebAuthn's backup-eligibility bit (`BE`) says whether a credential *may* be
@@ -410,8 +416,10 @@ pub struct BoundDevice {
     pub identity_did: String,
     /// Operator-facing label: "work phone", "rack-a-node-3".
     pub label: String,
-    /// The credential's uncompressed SEC1 P-256 public key, from the verified
-    /// registration. Assertions this device makes are checked against it.
+    /// The passkey's uncompressed SEC1 P-256 public key, from the verified
+    /// registration. Sign-in assertions this device makes are checked against
+    /// it as a login factor. It authorises nothing: the device's authority
+    /// key is the ML-DSA-65 key the passkey unlocks.
     pub public_key_sec1: Vec<u8>,
     /// Authenticator make and model. Model-grade, never identity.
     pub aaguid: Aaguid,

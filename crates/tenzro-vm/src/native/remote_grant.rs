@@ -772,7 +772,6 @@ mod tests {
     use super::*;
     use crate::VmConfig;
     use crate::VmType;
-    use k256::ecdsa::signature::hazmat::PrehashSigner as _;
     use tenzro_bridge::route::attestation::{Delivery, MemberSignature, attestation_digest};
     use tenzro_types::agent_terms::{RemoteLimit, TermsScope};
     use tenzro_types::bridge_route::{
@@ -1221,7 +1220,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, k)| VerifierMember {
                     address: member_address(k),
-                    pq_public_key: tenzro_bridge::route::attestation::testing::pq_key(
+                    pq_public_key: tenzro_bridge::route::attestation::testing::ml_dsa_key(
                         &k.to_bytes(),
                     )
                     .verifying_key_bytes()
@@ -1296,12 +1295,11 @@ mod tests {
         keys.iter()
             .take(n)
             .map(|k| {
-                let (sig, rec): (k256::ecdsa::Signature, k256::ecdsa::RecoveryId) =
-                    k.sign_prehash(digest).unwrap();
-                let mut out = [0u8; 65];
-                out[..64].copy_from_slice(&sig.to_bytes());
-                out[64] = rec.to_byte();
-                (member_address(k), out) as MemberSignature
+                tenzro_bridge::route::attestation::testing::sign_member(
+                    &k.to_bytes(),
+                    member_address(k),
+                    digest,
+                )
             })
             .collect()
     }
@@ -1320,27 +1318,11 @@ mod tests {
             body,
             proof: vec![],
             committee: vec![],
-            committee_pq: vec![],
             blessing: vec![],
-            blessing_pq: vec![],
         };
         let digest = attestation_digest(&c.0, &d);
         d.committee = sign_all(&c.1, &digest, signers);
         d.blessing = sign_all(&c.2, &digest, signers);
-        let pq = |keys: &[k256::ecdsa::SigningKey]| {
-            keys.iter()
-                .take(signers)
-                .map(|k| {
-                    tenzro_bridge::route::attestation::testing::sign_leg(
-                        &k.to_bytes(),
-                        member_address(k),
-                        &digest,
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        d.committee_pq = pq(&c.1);
-        d.blessing_pq = pq(&c.2);
         d.encode()
     }
 

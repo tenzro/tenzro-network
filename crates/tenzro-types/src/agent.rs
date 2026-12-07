@@ -222,11 +222,8 @@ impl Default for ResourceLimits {
 
 /// A message between agents on Tenzro Network
 ///
-/// Hybrid signing: signed messages carry BOTH `signature` (Ed25519
-/// classical) and `pq_signature` (ML-DSA-65). When the message is signed,
-/// both legs are `Some(_)`. When the message is unsigned (trusted
-/// single-process tests), both legs are `None`. Mixing — one `Some`, one
-/// `None` — is rejected by the router.
+/// A signed message carries the sender's ML-DSA-65 signature in `signature`;
+/// an unsigned one (trusted single-process tests) carries `None`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentMessage {
     /// Message ID
@@ -241,11 +238,9 @@ pub struct AgentMessage {
     pub payload: Vec<u8>,
     /// Message timestamp
     pub timestamp: Timestamp,
-    /// Classical Ed25519 message signature (None when unsigned)
+    /// The sender's ML-DSA-65 signature over [`Self::signing_data`] (3309
+    /// bytes when signed, None when unsigned).
     pub signature: Option<Vec<u8>>,
-    /// Post-quantum ML-DSA-65 message signature (3309 bytes when signed,
-    /// None when unsigned). Must be present whenever `signature` is present.
-    pub pq_signature: Option<Vec<u8>>,
     /// Reply-to message ID (if this is a reply)
     pub reply_to: Option<String>,
 }
@@ -266,7 +261,6 @@ impl AgentMessage {
             payload,
             timestamp: Timestamp::now(),
             signature: None,
-            pq_signature: None,
             reply_to: None,
         }
     }
@@ -277,21 +271,9 @@ impl AgentMessage {
         self
     }
 
-    /// Adds a classical-only signature to the message.
-    ///
-    /// Hybrid signing: this is the classical (Ed25519) leg only.
-    /// Production agent message production should call `with_hybrid_signature`
-    /// instead so both legs are populated; the router rejects messages with
-    /// only the classical leg present.
+    /// Adds the sender's ML-DSA-65 signature to the message.
     pub fn with_signature(mut self, signature: Vec<u8>) -> Self {
         self.signature = Some(signature);
-        self
-    }
-
-    /// Adds a full hybrid (Ed25519 + ML-DSA-65) signature to the message.
-    pub fn with_hybrid_signature(mut self, classical: Vec<u8>, pq: Vec<u8>) -> Self {
-        self.signature = Some(classical);
-        self.pq_signature = Some(pq);
         self
     }
 

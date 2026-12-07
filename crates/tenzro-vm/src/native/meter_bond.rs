@@ -117,9 +117,10 @@ fn from_32(from: &[u8]) -> Result<[u8; 32]> {
 /// Check a record's signature under its own meter key and the ML-DSA-65 key
 /// enrolled for it, and return the meter id.
 fn verify_record(state: &dyn VmState, record: &UsageRecord) -> Result<[u8; 32]> {
-    let key = record
-        .meter_public_key()
-        .ok_or_else(|| invalid("the record's meter key is not a 64-byte P-256 key in hex"))?;
+    let key = hex::decode(record.meter_key.trim_start_matches("0x"))
+        .ok()
+        .filter(|k| k.len() == tenzro_types::account_signature::ML_DSA_65_PUBLIC_KEY_LEN)
+        .ok_or_else(|| invalid("the record's meter key is not an ML-DSA-65 key in hex"))?;
     if !tenzro_types::metering::commitments_well_formed(&record.commitments) {
         return Err(invalid(
             "the record's commitments are not at most 8 labelled 32-byte hex values",
@@ -130,10 +131,10 @@ fn verify_record(state: &dyn VmState, record: &UsageRecord) -> Result<[u8; 32]> 
         state,
         &key,
         &meter_id,
-        tenzro_crypto::composite::SignatureContext::UsageRecord,
+        tenzro_crypto::account_signature::SignatureContext::UsageRecord,
         &record.preimage(),
         &record.signature,
-        tenzro_crypto::composite::PqPolicy::WhenPresent,
+        tenzro_crypto::account_signature::SlhDsaPolicy::WhenPresent,
     )?;
     Ok(meter_id)
 }
@@ -143,7 +144,7 @@ struct PostPayload {
     meter_public_key: Vec<u8>,
     #[serde(with = "tenzro_types::primitives::u128_serde")]
     amount: u128,
-    consent: tenzro_crypto::composite::CompositeSignature,
+    consent: tenzro_crypto::account_signature::AccountSignature,
 }
 
 #[derive(serde::Deserialize)]
@@ -273,10 +274,10 @@ impl NativeExecutor {
             state,
             &p.meter_public_key,
             &meter_id,
-            tenzro_crypto::composite::SignatureContext::MeterBondConsent,
+            tenzro_crypto::account_signature::SignatureContext::MeterBondConsent,
             &meter_bond_consent(tx.chain_id, &meter_id, &owner),
             &p.consent,
-            tenzro_crypto::composite::PqPolicy::WhenPresent,
+            tenzro_crypto::account_signature::SlhDsaPolicy::WhenPresent,
         )
         .map_err(|e| invalid(format!("the meter did not consent to this owner: {e}")))?;
 
@@ -554,8 +555,8 @@ mod tests {
     use crate::VmType;
     use crate::state_adapter::StateAdapter;
     use crate::traits::VmExecutor as _;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
-    use tenzro_crypto::composite::{HybridSigner as _, SignatureContext};
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
+    use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
     use tenzro_types::metering::UsageLine;
 
     const CHAIN: u64 = 1337;
@@ -587,8 +588,8 @@ mod tests {
         t
     }
 
-    fn meter() -> TestHybridSigner {
-        TestHybridSigner::p256_only(11)
+    fn meter() -> TestAccountSigner {
+        TestAccountSigner::new(11)
     }
 
     fn meter_id() -> [u8; 32] {
@@ -617,12 +618,8 @@ mod tests {
             }],
             measured_at_ms: at,
             commitments: Default::default(),
-            meter_key: hex::encode(&meter().public_key().p256),
-            signature: tenzro_crypto::composite::CompositeSignature::classical(
-                tenzro_crypto::composite::ClassicalProof::Raw {
-                    signature: Vec::new(),
-                },
-            ),
+            meter_key: hex::encode(&meter().public_key().ml_dsa),
+            signature: tenzro_crypto::AccountSignature::new(Vec::new()),
         };
         r.signature = meter()
             .sign(SignatureContext::UsageRecord, &r.preimage())
@@ -648,7 +645,7 @@ mod tests {
             &seller,
             super::super::SELECTOR_METER_BOND_POST,
             serde_json::json!({
-                "meter_public_key": meter().public_key().p256,
+                "meter_public_key": meter().public_key().ml_dsa,
                 "amount": "10000",
                 "consent": consent,
             }),
@@ -685,7 +682,7 @@ mod tests {
             &thief,
             super::super::SELECTOR_METER_BOND_POST,
             serde_json::json!({
-                "meter_public_key": meter().public_key().p256,
+                "meter_public_key": meter().public_key().ml_dsa,
                 "amount": "10000",
                 "consent": consent,
             }),
@@ -733,7 +730,7 @@ mod tests {
             &seller,
             super::super::SELECTOR_METER_BOND_POST,
             serde_json::json!({
-                "meter_public_key": meter().public_key().p256,
+                "meter_public_key": meter().public_key().ml_dsa,
                 "amount": "1",
                 "consent": consent_to(seller.as_slice().try_into().unwrap()),
             }),

@@ -29,6 +29,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
+use tenzro_settlement::escrow::{Channel, VoucherRefusal, time_left_ms};
 use tenzro_storage::kv::{CF_CHANNELS, KvStore};
 use tenzro_types::Address;
 use tenzro_types::payment_authorization::{EscrowClaim, EscrowVoucher};
@@ -263,7 +264,7 @@ impl MppSessionManager {
                 "escrow {id} is not a funded escrow paying this payee"
             )));
         }
-        if view.expires_at_ms - self.reader.now_ms() < self.claim_margin_ms {
+        if time_left_ms(view.expires_at_ms, self.reader.now_ms()) < self.claim_margin_ms {
             return Err(PaymentError::SessionError(format!(
                 "escrow {id} expires too soon to open a session on"
             )));
@@ -327,7 +328,7 @@ impl MppSessionManager {
             .filter(|s| {
                 s.state == MppSessionState::Closing
                     || (s.state == MppSessionState::Open
-                        && s.expires_at_ms - now <= self.claim_margin_ms)
+                        && time_left_ms(s.expires_at_ms, now) <= self.claim_margin_ms)
             })
             .filter_map(|s| Self::claim_of(&s))
             .collect()
@@ -438,7 +439,7 @@ impl MppSessionManager {
             ));
         }
         let now = self.reader.now_ms();
-        if view.expires_at_ms - now < self.claim_margin_ms {
+        if time_left_ms(view.expires_at_ms, now) < self.claim_margin_ms {
             return Self::refuse(format!("escrow {id} expires too soon to claim against"));
         }
 
@@ -474,25 +475,38 @@ impl MppSessionManager {
         if s.state != MppSessionState::Open {
             return Self::refuse(format!("session {id} is closing"));
         }
-        if voucher.cumulative_amount < s.accepted_cumulative {
-            return Self::refuse(format!(
-                "voucher for {} is behind the accepted {}",
-                voucher.cumulative_amount, s.accepted_cumulative
-            ));
-        }
-        let new_spent = s
-            .spent
-            .checked_add(charge)
-            .ok_or_else(|| PaymentError::SessionError("spend overflow".to_string()))?;
-        if new_spent > voucher.cumulative_amount {
-            return Self::refuse(format!(
-                "session {id} has {} available, the request costs {charge}",
-                voucher.cumulative_amount.saturating_sub(s.spent)
-            ));
-        }
+        let channel = Channel {
+            deposit: view.amount,
+            accepted: s.accepted_cumulative,
+            spent: s.spent,
+        };
+        let next = match channel.accept(voucher.cumulative_amount, charge) {
+            Ok(next) => next,
+            Err(VoucherRefusal::ExceedsDeposit) => {
+                return Self::refuse(format!(
+                    "voucher for {} exceeds escrow {id} holding {}",
+                    voucher.cumulative_amount, view.amount
+                ));
+            }
+            Err(VoucherRefusal::Behind) => {
+                return Self::refuse(format!(
+                    "voucher for {} is behind the accepted {}",
+                    voucher.cumulative_amount, s.accepted_cumulative
+                ));
+            }
+            Err(VoucherRefusal::SpendOverflow) => {
+                return Err(PaymentError::SessionError("spend overflow".to_string()));
+            }
+            Err(VoucherRefusal::Short) => {
+                return Self::refuse(format!(
+                    "session {id} has {} available, the request costs {charge}",
+                    voucher.cumulative_amount.saturating_sub(s.spent)
+                ));
+            }
+        };
         let before = s.clone();
-        s.accepted_cumulative = voucher.cumulative_amount;
-        s.spent = new_spent;
+        s.accepted_cumulative = next.accepted;
+        s.spent = next.spent;
         s.highest_voucher = Some(voucher.clone());
         s.last_activity = Utc::now();
         if let Err(e) = self.persist(s) {
@@ -536,7 +550,7 @@ mod tests {
     const PAYEE: Address = Address([9u8; 32]);
 
     fn setup(amount: u128) -> (MppSessionManager, Vec<u8>) {
-        let pk = vec![5u8; 32];
+        let pk = vec![5u8; tenzro_types::account_signature::ML_DSA_65_PUBLIC_KEY_LEN];
         let ledger = Arc::new(FakeLedger {
             escrow: Mutex::new(Some(EscrowView {
                 payer: crate::payer_auth::payer_account(&pk),
@@ -560,11 +574,7 @@ mod tests {
             escrow_id: [1u8; 32],
             cumulative_amount: cumulative,
             public_key: pk.to_vec(),
-            signature: tenzro_crypto::composite::CompositeSignature::classical(
-                tenzro_crypto::composite::ClassicalProof::Raw {
-                    signature: vec![0u8; 64],
-                },
-            ),
+            signature: tenzro_crypto::account_signature::AccountSignature::new(vec![0u8; 3309]),
             attribution: None,
         }
     }
@@ -580,6 +590,38 @@ mod tests {
         let s = m.get_session(&hex::encode([1u8; 32])).unwrap();
         assert_eq!(s.spent, 110);
         assert_eq!(s.accepted_cumulative, 150);
+    }
+
+    /// The ledger takes any 64-bit expiry, so an escrow can be locked with
+    /// one far in the past. Its time left reads as none; it does not wrap
+    /// round to a long future (or panic in a build that checks overflow).
+    #[test]
+    fn an_escrow_expired_beyond_the_range_of_the_clock_is_not_opened_or_charged() {
+        let pk = vec![5u8; tenzro_types::account_signature::ML_DSA_65_PUBLIC_KEY_LEN];
+        let ledger = Arc::new(FakeLedger {
+            escrow: Mutex::new(Some(EscrowView {
+                payer: crate::payer_auth::payer_account(&pk),
+                payee: PAYEE,
+                amount: 1_000,
+                claimed: 0,
+                expires_at_ms: i64::MIN,
+                funded: true,
+                asset: "TNZO".into(),
+                conditions: tenzro_types::settlement::ReleaseConditions::ConsumerSignature,
+            })),
+            now: 1_800_000_000_000,
+        });
+        let m = MppSessionManager::new(ledger);
+        assert!(m.open_session(&[1u8; 32], &PAYEE).is_err());
+        assert!(matches!(
+            m.accept_voucher(&voucher(&pk, 100), &PAYEE, 60).unwrap(),
+            RailOutcome::Failed { .. }
+        ));
+        assert!(matches!(
+            m.check_voucher(&voucher(&pk, 100), &PAYEE, 60).unwrap(),
+            RailOutcome::Failed { .. }
+        ));
+        assert!(m.due_claims().is_empty());
     }
 
     #[test]

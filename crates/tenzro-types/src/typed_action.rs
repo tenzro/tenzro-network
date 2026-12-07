@@ -58,8 +58,8 @@ pub fn action_class(tx_type: &TransactionType) -> Option<ActionClass> {
     }
 }
 
-/// A passkey approval carried inside the action, with the custody digest
-/// the passkey signed.
+/// A root's approval carried inside the action, with the custody digest its
+/// ML-DSA-65 key signed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalPreimage {
     /// The custody operation.
@@ -70,7 +70,7 @@ pub struct ApprovalPreimage {
     pub target: String,
     /// Hex challenge nonce.
     pub nonce: String,
-    /// Hex custody digest the passkey signed.
+    /// Hex custody digest the root's key signed.
     pub digest: String,
 }
 
@@ -100,7 +100,7 @@ pub struct ActionPreimage {
     pub valid_until: i64,
     /// The action, as the transaction type encodes it.
     pub action: serde_json::Value,
-    /// Passkey approvals the action carries.
+    /// Root approvals the action carries.
     pub approvals: Vec<ApprovalPreimage>,
 }
 
@@ -315,7 +315,7 @@ pub fn describe(preimage: &ActionPreimage) -> Vec<String> {
     }];
     for a in &preimage.approvals {
         lines.push(format!(
-            "Passkey approval {} over {} (signs {})",
+            "Approval {} over {} (signs {})",
             a.operation, a.target, a.digest
         ));
     }
@@ -427,11 +427,7 @@ mod tests {
                 account: vec![1; 32],
                 nonce: [0; 16],
                 root_public_key: Vec::new(),
-                signature: crate::account_signature::CompositeSignature::classical(
-                    crate::account_signature::ClassicalProof::Raw {
-                        signature: Vec::new(),
-                    },
-                ),
+                signature: crate::account_signature::AccountSignature::new(Vec::new()),
             }),
         };
         let mut tx = vote();
@@ -477,13 +473,8 @@ mod tests {
         assert_eq!(typed_action_digest(&tx), typed_action_digest(&described));
         let signed = crate::transaction::SignedTransaction::new(
             described,
-            vec![1; 64],
-            crate::account_signature::CompositeSignature::hybrid(
-                crate::account_signature::ClassicalProof::Raw {
-                    signature: vec![1; 64],
-                },
-                vec![0; 3309],
-            ),
+            vec![1; 1952],
+            crate::account_signature::AccountSignature::new(vec![0; 3309]),
         );
         assert_eq!(
             signed.validate(),

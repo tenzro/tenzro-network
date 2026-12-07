@@ -2,8 +2,7 @@
 //!
 //! Each wallet is one file, `<id>.json`, holding the wallet's public record
 //! sealed with the holder's password via Argon2id-derived AES-256-GCM. A
-//! wallet holds no secret: the classical key is in the holder's hardware and
-//! the post-quantum key, when there is one, is the holder's own. Sealing the
+//! wallet holds no secret: the ML-DSA-65 seed stays with the holder. Sealing the
 //! record keeps which keys a holder uses off the disk in the clear.
 
 use crate::error::{Result, WalletError};
@@ -37,7 +36,7 @@ struct CacheEntry {
 pub struct WalletRecord {
     /// The hardware public keys. The private halves live in the secure
     /// element and cannot be exported.
-    pub public_key: tenzro_crypto::CompositePublicKey,
+    pub public_key: tenzro_crypto::AccountPublicKey,
 }
 
 /// Keystore for the sealed wallet records.
@@ -228,9 +227,9 @@ mod tests {
     use tempfile::TempDir;
 
     fn record(tag: u8) -> WalletRecord {
-        use tenzro_crypto::HybridSigner;
+        use tenzro_crypto::AccountSigner;
         WalletRecord {
-            public_key: tenzro_crypto::composite::testing::TestHybridSigner::hybrid(tag)
+            public_key: tenzro_crypto::account_signature::testing::TestAccountSigner::new(tag)
                 .public_key()
                 .clone(),
         }

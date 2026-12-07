@@ -54,21 +54,16 @@ impl ObservationSink for NodeObservationSink {
     }
 }
 
-/// Sign one observation with the node key, admit it to the local window, and
+/// Sign one observation with the validator key, admit it to the local window, and
 /// return it when it should be gossiped. Only what the local window admitted
 /// is shared: a non-validator's observations are refused everywhere.
 fn sign_and_admit(
     window: &ObservationWindow,
-    keys: &crate::keygen::NodeKeys,
+    signer: &dyn tenzro_consensus::ValidatorSigner,
     draft: ObservationDraft,
     observed_at_ms: i64,
 ) -> Option<SignedObservation> {
-    let signed = keys
-        .ed25519_signer()
-        .map_err(|e| e.to_string())
-        .and_then(|signer| {
-            SignedObservation::sign(draft, observed_at_ms, &signer).map_err(|e| e.to_string())
-        });
+    let signed = SignedObservation::sign(draft, observed_at_ms, signer).map_err(|e| e.to_string());
     let obs = match signed {
         Ok(o) => o,
         Err(e) => {
@@ -90,7 +85,7 @@ fn sign_and_admit(
 /// return the sink the router reports into.
 pub fn spawn(
     window: Arc<ObservationWindow>,
-    keys: crate::keygen::NodeKeys,
+    signer: Arc<dyn tenzro_consensus::ValidatorSigner>,
     network: Arc<TenzroNetworkService>,
 ) -> Arc<NodeObservationSink> {
     let (tx, mut rx) = mpsc::channel::<(ObservationDraft, i64)>(OUTBOUND_QUEUE);
@@ -100,9 +95,9 @@ pub fn spawn(
     tokio::spawn(async move {
         while let Some((draft, observed_at_ms)) = rx.recv().await {
             let window = sign_window.clone();
-            let keys = keys.clone();
+            let signer = signer.clone();
             let admitted = tokio::task::spawn_blocking(move || {
-                sign_and_admit(&window, &keys, draft, observed_at_ms)
+                sign_and_admit(&window, &*signer, draft, observed_at_ms)
             })
             .await
             .ok()
@@ -696,13 +691,12 @@ mod tests {
 
     fn window_with(prices: &[(u8, u128)]) -> crate::compute_observations::ObservationWindow {
         use crate::compute_observations::{ObservationDraft, ObservationWindow, SignedObservation};
-        use tenzro_crypto::signatures::Ed25519SignerImpl;
         use tenzro_types::hardware::HardwareClass;
         let w = ObservationWindow::new();
         w.set_observer_filter(std::sync::Arc::new(|_| true));
         let observers = [
-            Ed25519SignerImpl::generate().unwrap(),
-            Ed25519SignerImpl::generate().unwrap(),
+            tenzro_consensus::validator_key::test_signer::SoftwareTestSigner::from_seed(1),
+            tenzro_consensus::validator_key::test_signer::SoftwareTestSigner::from_seed(2),
         ];
         for (p, price) in prices {
             for (i, s) in observers.iter().enumerate() {

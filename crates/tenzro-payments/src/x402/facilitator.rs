@@ -5,7 +5,7 @@
 //! scheme it serves ends in consensus state; the facilitator only answers
 //! whether the ledger holds the payment for this requirement:
 //!
-//! - `tenzro-hybrid`, `upto`: the payload is the buyer's signed credential.
+//! - `tenzro-mldsa65`, `upto`: the payload is the buyer's signed credential.
 //!   Its signature covers the chain, the challenge id, payer, payee, ceiling
 //!   and asset, so it is verified against the requirement alone and settled
 //!   with an `X402Settle` transaction. The ledger moves the funds, takes the
@@ -890,22 +890,22 @@ impl X402Facilitator {
     }
 }
 
-/// Check a signed transaction's P-256 leg over its hash, and that its key
-/// derives the sender account. The ML-DSA-65 leg, when the account has one
-/// enrolled, is enforced against chain state when the transaction executes.
+/// Check a signed transaction's ML-DSA-65 signature over its hash, and that
+/// its key derives the sender account. The SLH-DSA leg, when the account has
+/// one enrolled, is enforced against chain state when the transaction executes.
 fn verify_signed_tx(signed: &tenzro_types::transaction::SignedTransaction) -> Result<()> {
-    use tenzro_crypto::composite::{SignatureContext, verify_classical_component};
+    use tenzro_crypto::account_signature::{SignatureContext, verify_ml_dsa_component};
     let tx = &signed.transaction;
     if !tenzro_crypto::controls_account(&signed.public_key, tx.from.as_bytes()) {
         return Err(PaymentError::CredentialError(
             "the plan transaction's key does not derive its sender".to_string(),
         ));
     }
-    verify_classical_component(
+    verify_ml_dsa_component(
         &signed.public_key,
         SignatureContext::Transaction,
         tx.hash().as_bytes(),
-        &signed.signature.classical,
+        &signed.signature.ml_dsa,
     )
     .map_err(|e| {
         PaymentError::CredentialError(format!(
@@ -1284,7 +1284,7 @@ mod escrow_scheme_tests {
         let ledger = Arc::new(Ledger::default());
         let f = facilitator(ledger.clone());
         let session = tenzro_crypto::batch::ImmediateRecordSigner::new(Arc::new(
-            tenzro_crypto::composite::testing::TestHybridSigner::random(),
+            tenzro_crypto::account_signature::testing::TestAccountSigner::random(),
         ));
         let (delivery, _key) = crate::dvp::SealedDelivery::seal(
             "/paid",
@@ -1508,7 +1508,7 @@ mod escrow_scheme_tests {
             AGENT_DID_KEY, ATTRIBUTION_KEY, CUMULATIVE_AMOUNT_KEY, PUBLIC_KEY_KEY,
             challenge_chain_id, verify_escrow_voucher,
         };
-        use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+        use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
         use tenzro_types::payment_authorization::{
             attributed_voucher_preimage, escrow_voucher_preimage,
         };
@@ -1591,7 +1591,7 @@ mod escrow_scheme_tests {
         by_payer.extra.remove(AGENT_DID_KEY);
         by_payer.extra.insert(
             PUBLIC_KEY_KEY.to_string(),
-            serde_json::json!(hex::encode(&signer.public_key().p256)),
+            serde_json::json!(hex::encode(&signer.public_key().ml_dsa)),
         );
         by_payer.signature = Some(sign(Some(&attribution)));
         assert_eq!(
@@ -1639,10 +1639,8 @@ mod escrow_scheme_tests {
             v["channel_id"].as_str().unwrap()
         );
         assert_eq!(voucher.cumulative_amount, 180_143_985_094_819_860);
-        assert!(matches!(
-            &voucher.signature.classical,
-            tenzro_crypto::ClassicalProof::Raw { signature } if signature == &vec![0x11u8; 64]
-        ));
+        assert_eq!(voucher.signature.ml_dsa, vec![0x11u8; 3309]);
+        assert!(voucher.signature.slh_dsa.is_none());
         let agent = voucher.agent.unwrap();
         assert_eq!(agent.agent_did, "did:tenzro:agent:a");
         assert_eq!(agent.machine_did, "did:tenzro:machine:m");
@@ -1734,7 +1732,7 @@ mod escrow_scheme_tests {
         use parking_lot::Mutex;
         const PAYEE: &str = "0909090909090909090909090909090909090909";
         use crate::test_support::signer;
-        use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+        use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
         use tenzro_types::primitives::{ChainId, Nonce};
         use tenzro_types::settlement::{
             AtomicityTier, Leg, LegClass, LegKind, LegReceipt, PlanOp, PlanStatus, SettlementPlan,
@@ -1876,7 +1874,7 @@ mod escrow_scheme_tests {
             let sig = signer
                 .sign(SignatureContext::Transaction, tx.hash().as_bytes())
                 .unwrap();
-            SignedTransaction::new(tx, pk.p256.clone(), sig)
+            SignedTransaction::new(tx, pk.ml_dsa.clone(), sig)
         }
 
         fn plan_request(

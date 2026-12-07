@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
-use tenzro_crypto::composite::CompositePublicKey;
+use tenzro_crypto::account_signature::AccountPublicKey;
 use tenzro_payments::gateway::{RailOutcome, SettlementInstruction, SettlementRail};
 use tenzro_payments::payer_auth::{EnrolledKeys, PayerKeyResolver};
 use tenzro_payments::terms_gate::{PaymentIntent, TAINT_HOLD_MS, TermsGate};
@@ -231,19 +231,19 @@ struct State {
 pub struct StateAuthority {
     machine_did: String,
     chain_id: u64,
-    serving: CompositePublicKey,
+    serving: AccountPublicKey,
     delegations: Arc<dyn Delegations>,
     local: Option<Arc<LocalDelegations>>,
     state: RwLock<State>,
 }
 
 impl StateAuthority {
-    /// An authority for the serving node `machine_did`, whose composite key
-    /// (P-256 `x || y` and the enrolled ML-DSA-65 key) signs the agents' payments, with delegations held in this
+    /// An authority for the serving node `machine_did`, whose ML-DSA-65
+    /// key signs the agents' payments, with delegations held in this
     /// process ([`StateAuthority::install_terms`], [`StateAuthority::revoke`]).
     pub fn new(
         machine_did: impl Into<String>,
-        serving: CompositePublicKey,
+        serving: AccountPublicKey,
         chain_id: u64,
     ) -> Arc<Self> {
         let local = Arc::new(LocalDelegations::default());
@@ -260,7 +260,7 @@ impl StateAuthority {
     /// agent's delegation from `delegations`: a running Tenzro node.
     pub fn over(
         machine_did: impl Into<String>,
-        serving: CompositePublicKey,
+        serving: AccountPublicKey,
         chain_id: u64,
         delegations: Arc<dyn Delegations>,
     ) -> Arc<Self> {
@@ -269,7 +269,7 @@ impl StateAuthority {
 
     fn build(
         machine_did: String,
-        serving: CompositePublicKey,
+        serving: AccountPublicKey,
         chain_id: u64,
         delegations: Arc<dyn Delegations>,
         local: Option<Arc<LocalDelegations>>,
@@ -277,7 +277,7 @@ impl StateAuthority {
         let mut state = State::default();
         state
             .serving_keys
-            .insert(machine_did.clone(), serving.p256.clone());
+            .insert(machine_did.clone(), serving.ml_dsa.clone());
         Arc::new(Self {
             machine_did,
             chain_id,
@@ -373,8 +373,9 @@ impl StateAuthority {
         Ok(())
     }
 
-    /// Record that `did` lists `key` for authentication or assertion: a
-    /// controller's passkey, which signs its AP2 mandates.
+    /// Record that `did` lists `key` for authentication or assertion: the
+    /// P-256 key a controller signs its AP2 mandates with. ES256 is the
+    /// format AP2 fixes; the key is no Tenzro authority.
     pub fn register_did_key(&self, did: &str, key: p256::ecdsa::VerifyingKey) {
         self.state
             .write()
@@ -658,11 +659,11 @@ impl PayerKeyResolver for StateAuthority {
 }
 
 /// The serving node's own key is the only one this authority knows; its
-/// ML-DSA-65 key is the one enrolled for the account that P-256 key controls.
+/// SLH-DSA key, when it has one, is the one enrolled for its account.
 impl EnrolledKeys for StateAuthority {
-    fn enrolled_pq_key(&self, p256_xy: &[u8]) -> PayResult<Option<Vec<u8>>> {
-        Ok((p256_xy == self.serving.p256.as_slice())
-            .then(|| self.serving.pq.clone())
+    fn enrolled_slh_dsa_key(&self, account_key: &[u8]) -> PayResult<Option<Vec<u8>>> {
+        Ok((account_key == self.serving.ml_dsa.as_slice())
+            .then(|| self.serving.slh_dsa.clone())
             .flatten())
     }
 }
@@ -734,9 +735,9 @@ mod tests {
     fn authority(edit: impl FnOnce(&mut AgentTerms)) -> Arc<StateAuthority> {
         let a = StateAuthority::new(
             MACHINE,
-            CompositePublicKey {
-                p256: vec![7; 64],
-                pq: None,
+            AccountPublicKey {
+                ml_dsa: vec![7; 1952],
+                slh_dsa: None,
             },
             1337,
         );
@@ -766,9 +767,9 @@ mod tests {
     fn an_agent_with_no_terms_is_refused_and_is_not_reported_stopped() {
         let a = StateAuthority::new(
             MACHINE,
-            CompositePublicKey {
-                p256: vec![7; 64],
-                pq: None,
+            AccountPublicKey {
+                ml_dsa: vec![7; 1952],
+                slh_dsa: None,
             },
             1337,
         );
@@ -825,9 +826,9 @@ mod tests {
     fn an_unreadable_delegation_refuses_and_reports_the_agent_stopped() {
         let a = StateAuthority::over(
             MACHINE,
-            CompositePublicKey {
-                p256: vec![7; 64],
-                pq: None,
+            AccountPublicKey {
+                ml_dsa: vec![7; 1952],
+                slh_dsa: None,
             },
             1337,
             Arc::new(Down),
@@ -986,15 +987,15 @@ mod tests {
     fn a_did_binds_only_the_serving_keys_its_terms_name() {
         let a = authority(|_| {});
         let payer = Address::new([1; 32]);
-        assert!(a.did_binds_payer(&agent(), &[7; 64], &payer).unwrap());
-        assert!(!a.did_binds_payer(&agent(), &[8; 64], &payer).unwrap());
+        assert!(a.did_binds_payer(&agent(), &[7; 1952], &payer).unwrap());
+        assert!(!a.did_binds_payer(&agent(), &[8; 1952], &payer).unwrap());
         assert!(
-            a.did_binds_payer("did:tenzro:human:nobody", &[7; 64], &payer)
+            a.did_binds_payer("did:tenzro:human:nobody", &[7; 1952], &payer)
                 .is_err(),
             "a DID with no Terms binds no key"
         );
         a.revoke(&agent(), "stopped");
-        assert!(a.did_binds_payer(&agent(), &[7; 64], &payer).is_err());
+        assert!(a.did_binds_payer(&agent(), &[7; 1952], &payer).is_err());
     }
 
     #[test]

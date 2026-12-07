@@ -19,7 +19,6 @@ function validators(): never {
   return Array.from({ length: 7 }, (_, i) => ({
     address: `rehearsal-validator-${i + 1}`,
     ml_dsa_pubkey: "",
-    p256_pubkey: "",
     node_key: "",
     withdrawal_address: "",
     self_stake: "1000000000000000000000000",

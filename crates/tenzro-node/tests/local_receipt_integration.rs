@@ -25,38 +25,44 @@ mod passkey_holder;
 
 /// The catalog publisher this test bonds at genesis and publishes the model
 /// through, the way a node learns every model.
-struct Publisher(tenzro_crypto::p256::P256Signer);
+struct Publisher(tenzro_crypto::account_signature::testing::TestAccountSigner);
 
 impl Publisher {
     fn new(seed: u8) -> Self {
-        Publisher(tenzro_crypto::p256::P256Signer::from_keypair(
-            &tenzro_crypto::p256::P256KeyPair::from_secret_bytes(&[seed; 32]).unwrap(),
-        ))
+        Publisher(tenzro_crypto::account_signature::testing::TestAccountSigner::new(seed))
+    }
+    fn public(&self) -> Vec<u8> {
+        use tenzro_crypto::account_signature::AccountSigner as _;
+        self.0.public_key().ml_dsa.clone()
     }
     fn did(&self) -> String {
-        tenzro_trust::proof::machine_did(&self.0.public_key_sec1())
+        tenzro_trust::proof::machine_did(&self.public())
     }
     /// The ledger account of this key, where its catalog role stake is held.
     fn account(&self) -> [u8; 32] {
-        tenzro_crypto::composite::account_slot(&self.0.public_key_sec1()[1..])
+        tenzro_crypto::account_signature::account_slot(&self.public())
     }
     /// A signed catalog record publishing `entry`.
     fn publish(&self, entry: &tenzro_catalog::CatalogEntry) -> Value {
-        use tenzro_trust::proof::{ProofRequest, attach_hardware, options, signing_digest};
+        use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
+        use tenzro_trust::proof::{ProofRequest, attach_signature, options, signing_digest};
         let body = serde_json::to_value(entry).unwrap();
         let doc =
             tenzro_trust::catalog::CatalogRecord::unsigned(&self.did(), entry.id(), 1, Some(&body));
         let created = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let opts = options(&ProofRequest {
             signer_did: self.did(),
-            public_key_sec1: self.0.public_key_sec1(),
+            public_key: self.public(),
             purpose: "assertionMethod".into(),
             created,
-            rp_id: None,
         });
         let digest = signing_digest(&doc, &opts);
-        let sig: [u8; 64] = self.0.sign_prehash(&digest).as_bytes().try_into().unwrap();
-        attach_hardware(doc, opts, &sig)
+        let sig = self
+            .0
+            .sign(SignatureContext::Credential, &digest)
+            .unwrap()
+            .ml_dsa;
+        attach_signature(doc, opts, &sig)
     }
 }
 

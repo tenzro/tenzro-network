@@ -163,9 +163,6 @@ async fn chain(
             ml_dsa_public_key: tenzro_crypto::pq::MlDsaSigningKey::generate()
                 .verifying_key_bytes()
                 .to_vec(),
-            p256_public_key: tenzro_crypto::P256KeyPair::generate()
-                .public_key_sec1()
-                .to_vec(),
             node_key: [4u8; 32],
             stake: 1000,
         }],

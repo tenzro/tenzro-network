@@ -114,8 +114,8 @@ impl CatalogRecord {
     /// publisher's model provider bond is held.
     pub fn signer_account(&self) -> Option<[u8; 32]> {
         let proof = crate::proof::verify(&self.document).ok()?;
-        Some(tenzro_crypto::composite::account_slot(
-            &proof.public_key_sec1[1..],
+        Some(tenzro_crypto::account_signature::account_slot(
+            &proof.public_key,
         ))
     }
 }

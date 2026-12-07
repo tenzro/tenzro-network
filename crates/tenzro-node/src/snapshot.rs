@@ -1528,10 +1528,7 @@ fn restore_consensus_records(
         .validators
         .iter()
         .map(|v| {
-            let key = tenzro_consensus::ValidatorPublicKey::new(
-                v.ml_dsa_public_key.clone(),
-                v.p256_public_key.clone(),
-            )
+            let key = tenzro_consensus::ValidatorPublicKey::new(v.ml_dsa_public_key.clone())
             .map_err(|e| NodeError::Other(format!("restored validator key: {e}")))?;
             Ok(tenzro_consensus::ValidatorInfo::new(
                 v.address, key, v.node_key, v.stake,
@@ -1847,9 +1844,6 @@ mod tests {
                 ml_dsa_public_key: tenzro_crypto::pq::MlDsaSigningKey::generate()
                     .verifying_key_bytes()
                     .to_vec(),
-                p256_public_key: tenzro_crypto::P256KeyPair::generate()
-                    .public_key_sec1()
-                    .to_vec(),
                 node_key: [4u8; 32],
                 stake: 1000,
             }],
@@ -2050,12 +2044,7 @@ mod tests {
                 1,
             ),
             vec![3u8; 32],
-            tenzro_types::account_signature::CompositeSignature::hybrid(
-                tenzro_types::account_signature::ClassicalProof::Raw {
-                    signature: vec![1u8; 64],
-                },
-                vec![1u8; 3309],
-            ),
+            tenzro_types::account_signature::AccountSignature::new(vec![1u8; 3309]),
         );
         chain[0].transactions.push(tx);
         *blobs.tamper.lock() = Some((manifest.anchor_chain, bincode::serialize(&chain).unwrap()));

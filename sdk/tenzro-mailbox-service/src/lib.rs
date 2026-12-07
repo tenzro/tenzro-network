@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use tenzro_crypto::HybridSigner as _;
+use tenzro_crypto::AccountSigner as _;
 use tenzro_mailbox::{EscrowAccount, Ledger, MailboxError, claim_gas};
 use tenzro_sdk::error::{SdkError, SdkResult};
 use tenzro_sdk::typed_tx::{TxKind, TypedTransaction};
@@ -138,39 +138,43 @@ impl Claimer {
     }
 }
 
-/// The service's key as the SDK signs transactions with it: the P-256 key
-/// and the ML-DSA-65 key of the machine's hardware.
-pub struct ServiceKey(pub Arc<tenzro_device_key::signer::HardwareHybridSigner>);
+/// The service's key as the SDK signs transactions with it: the ML-DSA-65
+/// account key of the machine's hardware, and its P-256 key for external
+/// formats.
+pub struct ServiceKey(pub Arc<tenzro_device_key::signer::HardwareAccountSigner>);
 
 #[async_trait]
-impl tenzro_sdk::wallet::HybridSigner for ServiceKey {
-    fn p256_public_key(&self) -> [u8; 64] {
-        let mut key = [0u8; 64];
-        key.copy_from_slice(&self.0.public_key().p256);
-        key
+impl tenzro_sdk::wallet::AccountSigner for ServiceKey {
+    fn ml_dsa_public_key(&self) -> Vec<u8> {
+        self.0.ml_dsa_public_key().to_vec()
     }
 
-    fn ml_dsa_public_key(&self) -> Option<Vec<u8>> {
-        self.0.public_key().pq.clone()
+    fn slh_dsa_public_key(&self) -> Option<Vec<u8>> {
+        self.0.slh_dsa_public_key().map(<[u8]>::to_vec)
     }
 
-    async fn sign_composite(&self, m_prime: &[u8]) -> SdkResult<([u8; 64], Option<Vec<u8>>)> {
+    async fn sign_ml_dsa(&self, m_prime: &[u8]) -> SdkResult<Vec<u8>> {
         self.0
             .sign_representative(m_prime)
             .map_err(|e| SdkError::InvalidParameter(format!("the service key: {e}")))
     }
 
-    async fn sign_ml_dsa_leg(&self, m_prime: &[u8]) -> SdkResult<Vec<u8>> {
-        // The service's key is a TPM or Secure Enclave key that signs without a prompt, so the
-        // P-256 leg made alongside costs nothing the caller would see.
-        let (_, pq) = self.sign_composite(m_prime).await?;
-        pq.ok_or_else(|| SdkError::InvalidParameter("the service key: no ML-DSA-65 key".into()))
+    async fn sign_slh_dsa(&self, m_prime: &[u8]) -> SdkResult<Vec<u8>> {
+        self.0
+            .sign_slh_dsa(m_prime)
+            .map_err(|e| SdkError::InvalidParameter(format!("the service key: {e}")))
     }
 
-    async fn sign_p256(&self, message: &[u8]) -> SdkResult<[u8; 64]> {
+    fn external_public_key(&self) -> [u8; 64] {
+        let mut key = [0u8; 64];
+        key.copy_from_slice(self.0.external_public_key());
+        key
+    }
+
+    async fn sign_external(&self, data: &[u8]) -> SdkResult<[u8; 64]> {
         let rs = self
             .0
-            .sign_external(message)
+            .sign_external(data)
             .map_err(|e| SdkError::InvalidParameter(format!("the service key: {e}")))?;
         rs.try_into()
             .map_err(|_| SdkError::InvalidParameter("the service key: a short signature".into()))

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
-use tenzro_crypto::composite::HybridSigner;
+use tenzro_crypto::account_signature::AccountSigner;
 use tenzro_storage::RocksDbStore;
 use tenzro_types::primitives::Address;
 use tenzro_types::transaction::TransactionType;
@@ -38,7 +38,7 @@ fn verdict_for(envelope: &[u8]) -> Result<tenzro_native_ops::zk_verdict::ZkVerdi
 /// The verifier behind the zk-proof protocol on a validator.
 pub struct ProofVerifier {
     consensus: Arc<ConsensusHandle>,
-    signer: Arc<dyn HybridSigner>,
+    signer: Arc<dyn AccountSigner>,
     storage: Arc<RocksDbStore>,
     chain_id: u64,
     nonces: Arc<crate::payment_rails::NonceReservation>,
@@ -52,7 +52,7 @@ impl ProofVerifier {
     /// A verifier stating verdicts as the account of `signer`.
     pub fn new(
         consensus: Arc<ConsensusHandle>,
-        signer: Arc<dyn HybridSigner>,
+        signer: Arc<dyn AccountSigner>,
         storage: Arc<RocksDbStore>,
         chain_id: u64,
         nonces: Arc<crate::payment_rails::NonceReservation>,

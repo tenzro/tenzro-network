@@ -1,8 +1,10 @@
-//! Pluggable hardware-signer surface for advanced custody.
+//! Pluggable hardware-signer surface for external chain formats.
 //!
-//! Most consumer users sign with a passkey (see `tenzro_node::passkey_rpc`).
-//! Power users layer hardware keys: Ledger / Trezor / GridPlus Lattice1 /
-//! YubiKey. Each of those devices speaks its own wire protocol — APDU over
+//! External format only: these devices sign secp256k1 / P-256 for other
+//! chains' and protocols' own formats (EVM transactions, ERC-7579 validator
+//! modules). None of them is Tenzro authority, which is the ML-DSA-65
+//! [`tenzro_crypto::AccountSigner`]. The devices are Ledger / Trezor /
+//! GridPlus Lattice1 / YubiKey. Each of those devices speaks its own wire protocol — APDU over
 //! HID for Ledger and Trezor, a REST API for GridPlus, FIDO2 / CTAP for
 //! YubiKey. This module defines the `PluggableSigner` trait that abstracts
 //! over those backends so the rest of the wallet (and the on-chain

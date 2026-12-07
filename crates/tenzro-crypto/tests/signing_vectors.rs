@@ -1,5 +1,5 @@
 //! The shared signing vectors (`sdk/fixtures/signing`): the message
-//! representative and P-256 digest of each signature context a small client
+//! representative of each signature context a small client
 //! signs under, the bytes of an escrow voucher, the digest of a sensor
 //! reading, the evidence item that carries a signed reading, the hash of a
 //! native transaction and the request that submits a signed transfer.
@@ -8,8 +8,8 @@
 //!
 //! Rerun with `TENZRO_WRITE_FIXTURES=1` after a deliberate format change.
 
-use tenzro_crypto::composite::{SignatureContext, message_representative, signing_digest};
-use tenzro_crypto::{ClassicalProof, CompositeSignature};
+use tenzro_crypto::AccountSignature;
+use tenzro_crypto::account_signature::{SignatureContext, message_representative};
 use tenzro_types::evidence::{Evidence, sensor_reading_digest};
 use tenzro_types::payment_authorization::escrow_voucher_preimage;
 use tenzro_types::primitives::{Address, ChainId, Nonce, Timestamp};
@@ -45,13 +45,13 @@ fn vectors() -> String {
     let mut out = String::from(
         "# voucher|chain_id|escrow_id|cumulative_le|binding|preimage\n\
          # reading|device_did|payload_digest|measured_at_ms|digest\n\
-         # evidence|device_did|payload_digest|measured_at_ms|p256_signature|ml_dsa_signature|json\n\
+         # evidence|device_did|payload_digest|measured_at_ms|ml_dsa_signature|json\n\
          # transaction|chain_id|from|to|nonce|gas_limit|gas_price|timestamp|valid_until|amount_le|memo|tx_type_json|hash\n\
-         # request|id|chain_id|from|to|nonce|gas_limit|gas_price|timestamp|valid_until|amount_le|public_key|p256_signature|ml_dsa_signature|json\n\
-         # representative|context|message|representative|p256_digest\n\
+         # request|id|chain_id|from|to|nonce|gas_limit|gas_price|timestamp|valid_until|amount_le|public_key|ml_dsa_signature|json\n\
+         # representative|context|message|representative\n\
          # account|public_key|slot\n\
          # enrolment|name|controller|capabilities|public_key|command\n\
-         # update|release_key|platform|installed_version|envelope|status|version|release|path|length|sha256\n",
+         # update|ml_dsa_key|slh_dsa_key|platform|installed_version|envelope|status|version|release|path|length|sha256\n",
     );
     let mut messages: Vec<(SignatureContext, Vec<u8>)> = vec![
         (SignatureContext::SensorReading, vec![0x11; 32]),
@@ -81,32 +81,21 @@ fn vectors() -> String {
         ));
         messages.push((SignatureContext::SensorReading, digest.to_vec()));
     }
-    let legs: [(Vec<u8>, Option<Vec<u8>>); 2] = [
-        ((0..64).collect(), None),
-        (
-            vec![0xab; 64],
-            Some((0..3309u16).map(|i| (i % 251) as u8).collect()),
-        ),
+    let legs: [Vec<u8>; 2] = [
+        (0..3309u16).map(|i| (i % 251) as u8).collect(),
+        vec![0xab; 3309],
     ];
-    for ((device_did, payload_digest, measured_at_ms), (p256, ml_dsa)) in
-        readings().into_iter().zip(legs)
-    {
+    for ((device_did, payload_digest, measured_at_ms), ml_dsa) in readings().into_iter().zip(legs) {
         let evidence = Evidence::SensorData {
             device_did: device_did.clone(),
             payload_digest,
             measured_at_ms,
-            signature: CompositeSignature {
-                classical: ClassicalProof::Raw {
-                    signature: p256.clone(),
-                },
-                pq: ml_dsa.clone(),
-            },
+            signature: AccountSignature::new(ml_dsa.clone()),
         };
         out.push_str(&format!(
-            "evidence|{device_did}|{}|{measured_at_ms}|{}|{}|{}\n",
+            "evidence|{device_did}|{}|{measured_at_ms}|{}|{}\n",
             hex::encode(payload_digest),
-            hex::encode(&p256),
-            hex::encode(ml_dsa.unwrap_or_default()),
+            hex::encode(&ml_dsa),
             serde_json::to_string(&evidence).expect("evidence serializes"),
         ));
     }
@@ -179,7 +168,7 @@ fn vectors() -> String {
     // the node rebuilds from it the way `tenzro_sendRawTransaction` reads its
     // params (crates/tenzro-node/src/rpc.rs, unsigned_transaction): its hash
     // is the one the device signed.
-    let requests: [(u64, u64, u8, u8, u64, u64, u64, u64, u64, u128, bool); 2] = [
+    let requests: [(u64, u64, u8, u8, u64, u64, u64, u64, u64, u128); 2] = [
         (
             1,
             13380,
@@ -191,7 +180,6 @@ fn vectors() -> String {
             1_763_251_200_000,
             1_763_251_500_000,
             250,
-            false,
         ),
         (
             u64::MAX,
@@ -204,7 +192,6 @@ fn vectors() -> String {
             1_763_251_200_123,
             1_763_337_600_123,
             u128::MAX,
-            true,
         ),
     ];
     for (
@@ -218,7 +205,6 @@ fn vectors() -> String {
         timestamp,
         valid_until,
         amount,
-        hybrid,
     ) in requests
     {
         let tx = Transaction {
@@ -233,29 +219,19 @@ fn vectors() -> String {
             valid_until: Timestamp(valid_until as i64),
             memo: None,
         };
-        let public_key: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(3)).collect();
-        let p256: Vec<u8> = (0..64u8).map(|i| 0xff - i).collect();
-        let ml_dsa: Vec<u8> = if hybrid {
-            (0..3309u16).map(|i| (i % 7) as u8).collect()
-        } else {
-            Vec::new()
-        };
+        let public_key: Vec<u8> = (0..1952u16).map(|i| (i % 253) as u8).collect();
+        let ml_dsa: Vec<u8> = (0..3309u16).map(|i| (i % 7) as u8).collect();
         let tx_type = serde_json::to_string(&tx.tx_type).expect("a transfer serializes");
-        let pq = if hybrid {
-            format!(",\"pq\":\"{}\"", hex::encode(&ml_dsa))
-        } else {
-            String::new()
-        };
         let json = format!(
             "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tenzro_sendRawTransaction\",\"params\":{{\
              \"from\":\"0x{}\",\"to\":\"0x{}\",\"value\":\"{amount}\",\"gas_limit\":{gas_limit},\
              \"gas_price\":{gas_price},\"nonce\":{nonce},\"chain_id\":{chain_id},\"timestamp\":{timestamp},\
              \"valid_until\":{valid_until},\"tx_type\":{tx_type},\"public_key\":\"{}\",\
-             \"signature\":{{\"classical\":{{\"form\":\"raw\",\"signature\":\"{}\"}}{pq}}}}}}}",
+             \"signature\":{{\"ml_dsa\":\"{}\"}}}}}}",
             hex::encode(tx.from.0),
             hex::encode(tx.to.0),
             hex::encode(&public_key),
-            hex::encode(&p256),
+            hex::encode(&ml_dsa),
         );
         let request: serde_json::Value = serde_json::from_str(&json).expect("the request is JSON");
         let p = &request["params"];
@@ -276,40 +252,36 @@ fn vectors() -> String {
             tx.hash(),
             "the node rebuilds the transaction the device signed"
         );
-        let signature: CompositeSignature = serde_json::from_value(p["signature"].clone())
+        let signature: AccountSignature = serde_json::from_value(p["signature"].clone())
             .expect("the signature is the node's form");
-        assert_eq!(signature.pq.is_some(), hybrid);
+        assert_eq!(signature, AccountSignature::new(ml_dsa.clone()));
         out.push_str(&format!(
-            "request|{id}|{chain_id}|{}|{}|{nonce}|{gas_limit}|{gas_price}|{timestamp}|{valid_until}|{}|{}|{}|{}|{json}\n",
+            "request|{id}|{chain_id}|{}|{}|{nonce}|{gas_limit}|{gas_price}|{timestamp}|{valid_until}|{}|{}|{}|{json}\n",
             hex::encode(tx.from.0),
             hex::encode(tx.to.0),
             hex::encode(amount.to_le_bytes()),
             hex::encode(&public_key),
-            hex::encode(&p256),
             hex::encode(&ml_dsa),
         ));
     }
     for (context, message) in messages {
         out.push_str(&format!(
-            "representative|{}|{}|{}|{}\n",
+            "representative|{}|{}|{}\n",
             std::str::from_utf8(context.as_bytes()).expect("contexts are ASCII"),
             hex::encode(&message),
             hex::encode(message_representative(context, &message)),
-            hex::encode(signing_digest(context, &message)),
         ));
     }
-    // The account a device's P-256 key holds, as the ledger derives it, and
-    // the command its operator runs to register the device (the CLI's own
-    // test parses these lines: crates/tenzro-cli/src/commands/identity.rs).
-    use p256::elliptic_curve::sec1::ToSec1Point;
-    for secret in [[0x01u8; 32], [0x7fu8; 32]] {
-        let key = p256::SecretKey::from_slice(&secret).expect("a valid P-256 scalar");
-        let point = key.public_key().to_sec1_point(false);
-        let xy = &point.as_bytes()[1..];
+    // The account a device's ML-DSA-65 key holds, as the ledger derives it,
+    // and the command its operator runs to register the device (the CLI's
+    // own test parses these lines: crates/tenzro-cli/src/commands/identity.rs).
+    for seed in [[0x01u8; 32], [0x7fu8; 32]] {
+        let key = tenzro_crypto::MlDsaSigningKey::from_seed(&seed).expect("a seed");
+        let xy = key.verifying_key_bytes();
         out.push_str(&format!(
             "account|{}|{}\n",
             hex::encode(xy),
-            hex::encode(tenzro_crypto::composite::account_slot(xy))
+            hex::encode(tenzro_crypto::account_signature::account_slot(xy))
         ));
         let (name, controller, capabilities) = (
             "sensor-1",
@@ -364,21 +336,88 @@ fn sorted(v: serde_json::Value) -> serde_json::Value {
 /// refuses and why.
 fn update_vectors() -> String {
     use base64::Engine as _;
-    use p256::ecdsa::signature::hazmat::PrehashSigner;
-    use p256::ecdsa::{Signature, SigningKey};
     use sha2::{Digest, Sha256};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use tenzro_crypto::pq::{MlDsaSigningKey, ml_dsa_verify};
+    use tenzro_crypto::slh_dsa::{
+        SLH_DSA_PARAMETER_SET, SlhDsaSigningKey, context, slh_dsa_verify,
+    };
 
-    const DOMAIN: &[u8] = b"tenzro-update/1\ntargets\n";
-    let release = SigningKey::from_slice(&[0x5e; 32]).expect("a valid scalar");
-    let other = SigningKey::from_slice(&[0x6f; 32]).expect("a valid scalar");
-    let sec1 = |k: &SigningKey| k.verifying_key().to_sec1_point(false).as_bytes().to_vec();
-    let sign = |k: &SigningKey, payload: &[u8]| -> Signature {
+    const DOMAIN: &[u8] = b"tenzro-update/3\ntargets\n";
+    const EARLIER_DOMAIN: &[u8] = b"tenzro-update/2\ntargets\n";
+    const ML_DSA_CONTEXT: &[u8] = b"tenzro/update/ml-dsa";
+
+    /// A release holder's two keys: a release document takes a signature of each.
+    struct Holder {
+        ml_dsa: MlDsaSigningKey,
+        slh_dsa: SlhDsaSigningKey,
+    }
+    let holder = |seed: u8| Holder {
+        ml_dsa: MlDsaSigningKey::from_seed(&[seed; 32]).expect("a seed"),
+        slh_dsa: SlhDsaSigningKey::from_seeds(&[seed; 24], &[seed ^ 0x55; 24], &[seed ^ 0xaa; 24]),
+    };
+    let release = holder(0x5e);
+    let other = holder(0x6f);
+    let key_id = |scheme: &str, key: &[u8]| {
+        hex::encode(
+            Sha256::new()
+                .chain_update(scheme.as_bytes())
+                .chain_update(b"\n")
+                .chain_update(key)
+                .finalize(),
+        )
+    };
+    // An envelope entry by the holder's ML-DSA-65 key over `domain || payload`.
+    let ml_dsa = |h: &Holder, domain: &[u8], payload: &[u8]| -> serde_json::Value {
+        let message = [domain, payload].concat();
+        let key = h.ml_dsa.verifying_key_bytes();
+        let sig = h.ml_dsa.sign(ML_DSA_CONTEXT, &message);
+        ml_dsa_verify(key, ML_DSA_CONTEXT, &message, &sig).expect("the signature verifies");
+        serde_json::json!({ "keyid": key_id("ML-DSA-65", key), "sig": hex::encode(sig) })
+    };
+    // An envelope entry by the holder's SLH-DSA key. The deterministic variant
+    // of FIPS 205 signing, so the vectors are the same bytes on every run; a
+    // signature takes seconds, so each is made once.
+    let made: RefCell<HashMap<Vec<u8>, String>> = RefCell::new(HashMap::new());
+    let slh_dsa = |h: &Holder, domain: &[u8], payload: &[u8]| -> serde_json::Value {
+        use slh_dsa::{Shake192s, SigningKey};
+        let message = [domain, payload].concat();
+        let key = h.slh_dsa.verifying_key_bytes();
+        let sig = made
+            .borrow_mut()
+            .entry([key, &message[..]].concat())
+            .or_insert_with(|| {
+                let signer = SigningKey::<Shake192s>::try_from(h.slh_dsa.secret_bytes())
+                    .expect("a secret key");
+                let sig = signer
+                    .try_sign_with_context(&message, context::UPDATE_METADATA, None)
+                    .expect("a signature")
+                    .to_bytes()
+                    .to_vec();
+                slh_dsa_verify(key, context::UPDATE_METADATA, &message, &sig)
+                    .expect("the signature verifies");
+                hex::encode(sig)
+            })
+            .clone();
+        serde_json::json!({ "keyid": key_id(SLH_DSA_PARAMETER_SET, key), "sig": sig })
+    };
+    // An ECDSA P-256 entry, listed under the SHA-256 of the SEC1 key: a scheme the format does not have.
+    let p256 = |payload: &[u8]| -> serde_json::Value {
+        use p256::ecdsa::signature::hazmat::PrehashSigner;
+        use p256::ecdsa::{Signature, SigningKey};
+        let key = SigningKey::from_slice(&[0x5e; 32]).expect("a valid scalar");
         let digest: [u8; 32] = Sha256::new()
             .chain_update(DOMAIN)
             .chain_update(payload)
             .finalize()
             .into();
-        k.sign_prehash(&digest).expect("signing a prehash")
+        let sig: Signature = key.sign_prehash(&digest).expect("signing a prehash");
+        let sec1 = key.verifying_key().to_sec1_point(false);
+        serde_json::json!({
+            "keyid": hex::encode(Sha256::digest(sec1.as_bytes())),
+            "sig": hex::encode(sig.to_bytes()),
+        })
     };
     let entry = |platform: &str, name: &str, path: &str, byte: u8, length: u64| {
         sorted(serde_json::json!({
@@ -386,9 +425,9 @@ fn update_vectors() -> String {
             "sha256": hex::encode([byte; 32]),
         }))
     };
-    let document = |version: u64, files: Vec<serde_json::Value>| -> Vec<u8> {
+    let document = |spec: &str, version: u64, files: Vec<serde_json::Value>| -> Vec<u8> {
         serde_json::to_vec(&sorted(serde_json::json!({
-            "_type": "targets", "spec": "tenzro-update/1", "version": version,
+            "_type": "targets", "spec": spec, "version": version,
             "release": "0.2.2", "class": "C0", "description": "Firmware \"0.2.2\" for small devices",
             "files": files,
         })))
@@ -417,42 +456,40 @@ fn update_vectors() -> String {
             1_572_864,
         ),
     ];
-    let v7 = document(7, files.clone());
-    let v8 = document(8, files.clone());
-    let twice = document(9, vec![files[1].clone(), files[1].clone()]);
-    let envelope = |payload: &[u8], sigs: Vec<(&SigningKey, String)>| {
+    let v7 = document("tenzro-update/3", 7, files.clone());
+    let v8 = document("tenzro-update/3", 8, files.clone());
+    let twice = document("tenzro-update/3", 9, vec![files[1].clone(), files[1].clone()]);
+    let earlier = document("tenzro-update/2", 7, files.clone());
+    let envelope = |payload: &[u8], signatures: Vec<serde_json::Value>| {
         sorted(serde_json::json!({
             "payload": base64::engine::general_purpose::STANDARD.encode(payload),
-            "signatures": sigs.into_iter().map(|(k, sig)| serde_json::json!({
-                "keyid": hex::encode(Sha256::digest(sec1(k))), "sig": sig,
-            })).collect::<Vec<_>>(),
+            "signatures": signatures,
         }))
         .to_string()
     };
-    let raw = |k: &SigningKey, p: &[u8]| hex::encode(sign(k, p).to_bytes());
-    let der = |k: &SigningKey, p: &[u8]| hex::encode(sign(k, p).to_der().as_bytes());
+    let both = |h: &Holder, payload: &[u8]| vec![ml_dsa(h, DOMAIN, payload), slh_dsa(h, DOMAIN, payload)];
     let s3 = (
         "0.2.2/xtensa-esp32s3/tenzro.bin",
         1_310_720u64,
         hex::encode([0x53u8; 32]),
     );
     let cases: Vec<(&str, u64, String, &str, Option<u64>)> = vec![
-        // Another key's signature first, then the release key's (raw r || s).
+        // Another holder's two signatures first, then the release keys' two.
         (
             "xtensa-esp32s3",
             6,
-            envelope(
-                &v7,
-                vec![(&other, raw(&other, &v7)), (&release, raw(&release, &v7))],
-            ),
+            envelope(&v7, [both(&other, &v7), both(&release, &v7)].concat()),
             "ok",
             Some(7),
         ),
-        // The release key's signature in DER, as cosign writes it.
+        // The release keys' signatures, the SLH-DSA one first.
         (
             "xtensa-esp32s3",
             0,
-            envelope(&v7, vec![(&release, der(&release, &v7))]),
+            envelope(
+                &v7,
+                vec![slh_dsa(&release, DOMAIN, &v7), ml_dsa(&release, DOMAIN, &v7)],
+            ),
             "ok",
             Some(7),
         ),
@@ -460,7 +497,7 @@ fn update_vectors() -> String {
         (
             "xtensa-esp32s3",
             7,
-            envelope(&v7, vec![(&release, raw(&release, &v7))]),
+            envelope(&v7, both(&release, &v7)),
             "rollback",
             None,
         ),
@@ -468,23 +505,23 @@ fn update_vectors() -> String {
         (
             "riscv32-esp32c6",
             6,
-            envelope(&v7, vec![(&release, raw(&release, &v7))]),
+            envelope(&v7, both(&release, &v7)),
             "no_target",
             None,
         ),
-        // Signed by another key only.
+        // Signed by another holder's keys only.
         (
             "xtensa-esp32s3",
             6,
-            envelope(&v7, vec![(&other, raw(&other, &v7))]),
+            envelope(&v7, both(&other, &v7)),
             "signature",
             None,
         ),
-        // A newer document carrying the release key's signature over the older one.
+        // A newer document carrying the release keys' signatures over the older one.
         (
             "xtensa-esp32s3",
             6,
-            envelope(&v8, vec![(&release, raw(&release, &v7))]),
+            envelope(&v8, both(&release, &v7)),
             "signature",
             None,
         ),
@@ -492,8 +529,69 @@ fn update_vectors() -> String {
         (
             "xtensa-esp32s3",
             6,
-            envelope(&twice, vec![(&release, raw(&release, &twice))]),
+            envelope(&twice, both(&release, &twice)),
             "response",
+            None,
+        ),
+        // The ML-DSA-65 signature without the SLH-DSA one.
+        (
+            "xtensa-esp32s3",
+            6,
+            envelope(&v7, vec![ml_dsa(&release, DOMAIN, &v7)]),
+            "signature",
+            None,
+        ),
+        // The SLH-DSA signature without the ML-DSA-65 one.
+        (
+            "xtensa-esp32s3",
+            6,
+            envelope(&v7, vec![slh_dsa(&release, DOMAIN, &v7)]),
+            "signature",
+            None,
+        ),
+        // A P-256 signature alone, and beside one of the two: it stands in for neither.
+        (
+            "xtensa-esp32s3",
+            6,
+            envelope(&v7, vec![p256(&v7)]),
+            "signature",
+            None,
+        ),
+        (
+            "xtensa-esp32s3",
+            6,
+            envelope(&v7, vec![p256(&v7), ml_dsa(&release, DOMAIN, &v7)]),
+            "signature",
+            None,
+        ),
+        // A `tenzro-update/2` document, signed by the release keys over that format's domain.
+        (
+            "xtensa-esp32s3",
+            6,
+            envelope(
+                &earlier,
+                vec![
+                    ml_dsa(&release, EARLIER_DOMAIN, &earlier),
+                    slh_dsa(&release, EARLIER_DOMAIN, &earlier),
+                ],
+            ),
+            "signature",
+            None,
+        ),
+        // The same document signed over the current domain: its payload still names the other format.
+        (
+            "xtensa-esp32s3",
+            6,
+            envelope(&earlier, both(&release, &earlier)),
+            "response",
+            None,
+        ),
+        // No signature at all.
+        (
+            "xtensa-esp32s3",
+            6,
+            envelope(&v7, Vec::new()),
+            "signature",
             None,
         ),
     ];
@@ -504,8 +602,9 @@ fn update_vectors() -> String {
             None => (String::new(), String::new(), String::new()),
         };
         out.push_str(&format!(
-            "update|{}|{platform}|{installed}|{env}|{status}|{}|{}|{path}|{length}|{sha}\n",
-            hex::encode(sec1(&release)),
+            "update|{}|{}|{platform}|{installed}|{env}|{status}|{}|{}|{path}|{length}|{sha}\n",
+            hex::encode(release.ml_dsa.verifying_key_bytes()),
+            hex::encode(release.slh_dsa.verifying_key_bytes()),
             version.map(|v| v.to_string()).unwrap_or_default(),
             if version.is_some() { "0.2.2" } else { "" },
         ));

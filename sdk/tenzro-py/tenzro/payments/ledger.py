@@ -12,7 +12,7 @@ endpoints::
 Nothing is rerouted silently: an asset that cannot settle now is reported
 with its code, a quote none of whose accepted assets can settle is refused,
 and a receipt the two endpoints disagree on is refused. The signer is a
-hardware or passkey signer; no raw key is accepted.
+hardware signer; no raw key is accepted.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
-from ..wallet import account_address, composite_message_representative, composite_signature_json
+from ..wallet import account_address, account_signature_json, message_representative
 from .x402 import PAYMENT_AUTHORIZATION_CONTEXT
 
 __all__ = [
@@ -322,7 +322,7 @@ class LedgerPayments:
     def pay(self, q: LedgerQuote, signer: Any, idempotency_key: str, account: str | None = None) -> PaidPayment:
         """Pays a quote: signs the chosen asset and amount, has a node relay it, and waits for the record.
         A retry with the same idempotency key looks the payment up first and never pays twice."""
-        public_key = signer.p256_public_key()
+        public_key = signer.ml_dsa_public_key()
         payer = _b32(account, "account") if account else account_address(public_key)
         pid = payment_id(idempotency_key, payer, q.payee, q.request_digest)
         expected = ExpectedPayment(pid, q.payee.hex(), q.chosen.asset, q.chosen.amount, q.request, q.resellers)
@@ -341,9 +341,7 @@ class LedgerPayments:
             usd_e6=q.usd_e6,
             resellers=q.resellers,
         )
-        classical, ml_dsa = signer.sign_composite(
-            composite_message_representative(PAYMENT_AUTHORIZATION_CONTEXT, message)
-        )
+        legs = signer.sign(message_representative(PAYMENT_AUTHORIZATION_CONTEXT, message))
         params = {
             "payee": q.payee.hex(),
             "amount": str(q.chosen.amount),
@@ -352,7 +350,7 @@ class LedgerPayments:
                 "payment_id": pid,
                 "authorization": {
                     "public_key": bytes(public_key).hex(),
-                    "signature": composite_signature_json(classical, ml_dsa),
+                    "signature": account_signature_json(legs),
                     "max_amount": str(q.chosen.amount),
                     "asset": q.chosen.asset,
                     "binding": {

@@ -1,15 +1,17 @@
 //! A passkey account can send.
 //!
-//! `tenzro_enrollPasskey` returns the account a passkey derives. The account
-//! sends native transactions from itself, each signed by a passkey its
+//! `tenzro_enrollAccountKey` returns the account a key derives. The account
+//! sends native transactions from itself, each signed by an account key its
 //! keystore in consensus state links, and spends once it holds two
 //! independent roots.
 //!
-//! Each transaction below is signed the way a browser signs it: a WebAuthn
-//! assertion over the transaction digest.
+//! Each transaction below is signed the way a device signs it: the account
+//! key's ML-DSA-65 and SLH-DSA signatures over the transaction digest.
 
 use serde_json::{Value, json};
 use sha2::Digest as _;
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
+use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
 use std::path::Path;
 use std::sync::Arc;
 use tenzro_node::{NodeConfig, RpcServer, TenzroNode};
@@ -33,6 +35,11 @@ impl TestNode {
                 bind_addr: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
                 ..Default::default()
             },
+            // Every node the binary starts has a genesis, so its chain has a
+            // block from the first moment; the keystore reads judge
+            // time-bound rules at the latest block's time and have no answer
+            // on a chain with no block.
+            genesis: Some(tenzro_node::config::GenesisConfig::default_testnet()),
             ..Default::default()
         };
         let mut node = TenzroNode::new(config).await.expect("node creation");
@@ -93,9 +100,11 @@ impl TestNode {
     }
 }
 
-/// A passkey: its P-256 key signs alone, as no ML-DSA-65 key is enrolled.
+/// The account key a passkey unlocks: an ML-DSA-65 key with its SLH-DSA key,
+/// made on the person's device. It signs for its own account, and for the
+/// account its keystore links it to.
 struct Passkey {
-    p256: tenzro_crypto::p256::P256KeyPair,
+    signer: TestAccountSigner,
     credential_id: Vec<u8>,
     /// The AAGUID its registration reports.
     aaguid: [u8; 16],
@@ -103,44 +112,25 @@ struct Passkey {
     synced: bool,
 }
 
-/// The ML-DSA-65 key the hardware holding the passkey `xy` enrols with it.
-fn enrolment_pq_key(xy: &[u8]) -> tenzro_crypto::pq::MlDsaSigningKey {
-    use sha2::Digest as _;
-    tenzro_crypto::pq::MlDsaSigningKey::from_seed(&sha2::Sha256::digest(xy)).expect("pq key")
-}
-
-/// The ML-DSA-65 leg of an enrolment authorization over the custody
-/// challenge `challenge_hex`, hex.
-fn enrolment_pq_leg(xy: &[u8], challenge_hex: &str) -> String {
-    let digest = hex::decode(challenge_hex.trim_start_matches("0x")).expect("challenge hex");
-    hex::encode(enrolment_pq_key(xy).sign(
-        tenzro_crypto::composite::LABEL_MLDSA65_P256,
-        &tenzro_crypto::composite::message_representative(
-            tenzro_crypto::composite::SignatureContext::AccountOwner,
-            &digest,
-        ),
-    ))
-}
-
-/// Record the ML-DSA-65 key of the passkey `xy` as enrolled in the node's
-/// chain state, as the identity registration an enrolment submits would once a
-/// block carried it.
-fn record_enrolled_key(n: &TestNode, xy: &[u8]) {
+/// Record the SLH-DSA key of `key` as enrolled in the node's chain state, as
+/// the identity registration an enrolment submits would once a block carried
+/// it.
+fn record_enrolled_key(n: &TestNode, key: &Passkey) {
     let mut state = n
         .node
-        .webauthn_validator()
-        .expect("webauthn validator")
+        .keystore_validator()
+        .expect("keystore validator")
         .state();
-    tenzro_vm::account_keys::set_enrolled_pq_key(
+    tenzro_vm::account_keys::set_enrolled_slh_dsa_key(
         &mut state,
-        xy,
-        enrolment_pq_key(xy).verifying_key_bytes().to_vec(),
+        &key.ml_dsa(),
+        key.slh_dsa(),
         &mut Vec::new(),
     );
     state.commit().expect("commit enrolled key");
 }
 
-/// The relying party a node verifies passkeys against when none is configured.
+/// The relying party a node records for passkeys when none is configured.
 fn rp_id() -> String {
     tenzro_node::config::DEFAULT_WEBAUTHN_RP_ID.to_string()
 }
@@ -155,10 +145,11 @@ fn flags_for(synced: bool) -> u8 {
 }
 
 impl Passkey {
-    /// A device-bound passkey, such as a security key.
+    /// A device-bound passkey, such as a security key, unlocking the keys of
+    /// `cred`.
     fn new(cred: u8) -> Self {
         Self {
-            p256: tenzro_crypto::p256::P256KeyPair::generate(),
+            signer: TestAccountSigner::with_slh_dsa(cred),
             credential_id: vec![cred; 16],
             aaguid: [0xcb; 16],
             synced: false,
@@ -174,12 +165,14 @@ impl Passkey {
         }
     }
 
-    fn flags(&self) -> u8 {
-        flags_for(self.synced)
+    /// The ML-DSA-65 key that names the account.
+    fn ml_dsa(&self) -> Vec<u8> {
+        self.signer.public_key().ml_dsa.clone()
     }
 
-    fn xy(&self) -> Vec<u8> {
-        self.p256.public_key_bytes().to_vec()
+    /// The SLH-DSA key of the identity.
+    fn slh_dsa(&self) -> Vec<u8> {
+        self.signer.public_key().slh_dsa.clone().expect("an SLH-DSA key")
     }
 
     /// The registration's `authenticatorData`: this node's RP ID, the flags,
@@ -188,10 +181,11 @@ impl Passkey {
         self.registration_claiming(self.synced, &self.credential_id)
     }
 
-    /// A registration for this key that claims `synced` backup flags and the
-    /// credential id `credential_id`, whatever the passkey really is.
+    /// A registration that claims `synced` backup flags and the credential id
+    /// `credential_id`, whatever the passkey really is. It is provenance only:
+    /// the passkey signs nothing.
     fn registration_claiming(&self, synced: bool, credential_id: &[u8]) -> Vec<u8> {
-        let xy = self.xy();
+        let xy = self.signer.external_public_key().to_vec();
         let mut data = sha2::Sha256::digest(rp_id().as_bytes()).to_vec();
         data.push(flags_for(synced) | 0x40);
         data.extend_from_slice(&0u32.to_be_bytes());
@@ -204,33 +198,10 @@ impl Passkey {
         data.extend_from_slice(&xy[32..]);
         data
     }
-
-    /// A WebAuthn assertion over the WebAuthn `challenge`, as an
-    /// authenticator for this node's RP ID returns it.
-    fn assert(&self, challenge: &str) -> tenzro_crypto::webauthn::WebAuthnAssertion {
-        let client_data_json = format!(
-            r#"{{"type":"webauthn.get","challenge":"{}","origin":"https://{}","crossOrigin":false}}"#,
-            challenge,
-            rp_id()
-        )
-        .into_bytes();
-        let mut authenticator_data = sha2::Sha256::digest(rp_id().as_bytes()).to_vec();
-        authenticator_data.push(self.flags());
-        authenticator_data.extend_from_slice(&0u32.to_be_bytes());
-        let signature = tenzro_crypto::p256::P256Signer::from_keypair(&self.p256).sign_prehash(
-            &tenzro_crypto::webauthn::webauthn_signed_hash(&authenticator_data, &client_data_json),
-        );
-        tenzro_crypto::webauthn::WebAuthnAssertion {
-            authenticator_data,
-            client_data_json,
-            signature: signature.as_bytes().to_vec(),
-            user_handle: None,
-        }
-    }
 }
 
 /// A custody authorization from `owner` for `operation` on `account` over
-/// `target`, signed the way a browser signs it.
+/// `target`: the owner's signature over the challenge the node issued.
 async fn authorize(
     n: &TestNode,
     account: &str,
@@ -238,18 +209,6 @@ async fn authorize(
     operation: &str,
     target: &[u8],
 ) -> Value {
-    authorize_over(n, account, owner, operation, target).await.0
-}
-
-/// [`authorize`], also returning the WebAuthn challenge, for a second
-/// signature over the same challenge.
-async fn authorize_over(
-    n: &TestNode,
-    account: &str,
-    owner: &Passkey,
-    operation: &str,
-    target: &[u8],
-) -> (Value, String) {
     let issued = n
         .rpc(
             "tenzro_createCustodyChallenge",
@@ -264,93 +223,85 @@ async fn authorize_over(
         .as_str()
         .unwrap_or_else(|| panic!("no challenge: {issued}"))
         .to_string();
-    let digest = issued["result"]["webauthn_challenge"]
-        .as_str()
-        .expect("webauthn_challenge")
-        .to_string();
-    let assertion = owner.assert(&digest);
-    let mut authorization = json!({
-        "challenge_id": challenge_id,
-        "credential_id_hex": hex::encode(&owner.credential_id),
-        "assertion": {
-            "authenticator_data": assertion.authenticator_data,
-            "client_data_json": assertion.client_data_json,
-            "signature": assertion.signature,
-            "user_handle": null,
-        },
-    });
-    authorization["ml_dsa_signature_hex"] = json!(enrolment_pq_leg(
-        &owner.xy(),
+    let digest = hex::decode(
         issued["result"]["challenge_hex"]
             .as_str()
-            .expect("challenge_hex"),
-    ));
-    (authorization, digest)
+            .expect("challenge_hex")
+            .trim_start_matches("0x"),
+    )
+    .expect("challenge hex");
+    let signature = owner
+        .signer
+        .sign(SignatureContext::AccountOwner, &digest)
+        .expect("the owner signs");
+    json!({
+        "challenge_id": challenge_id,
+        "credential_id_hex": hex::encode(&owner.credential_id),
+        "signature": serde_json::to_value(&signature).expect("signature json"),
+    })
 }
 
 /// Enrolls `passkey` presenting `registration` as its registration's
 /// `authenticatorData`, and returns the raw response.
 async fn enroll_with_registration(n: &TestNode, passkey: &Passkey, registration: &[u8]) -> Value {
-    let xy = passkey.xy();
     let authorization = authorize(
         n,
-        &hex::encode(&xy),
+        &hex::encode(passkey.ml_dsa()),
         passkey,
-        "enroll_passkey",
+        "enroll_key",
         &passkey.credential_id,
     )
     .await;
     let resp = n
         .rpc(
-            "tenzro_enrollPasskey",
+            "tenzro_enrollAccountKey",
             json!({
                 "display_name": "Sender",
-                "passkey_public_key_hex": format!("04{}", hex::encode(&xy)),
+                "account_public_key_hex": hex::encode(passkey.ml_dsa()),
+                "slh_dsa_public_key_hex": hex::encode(passkey.slh_dsa()),
                 "credential_id_hex": hex::encode(&passkey.credential_id),
                 "registration_authenticator_data_hex": hex::encode(registration),
-                "ml_dsa_public_key_hex": hex::encode(enrolment_pq_key(&xy).verifying_key_bytes()),
                 "authorization": authorization,
             }),
         )
         .await;
     if resp["result"].is_object() {
-        record_enrolled_key(n, &xy);
+        record_enrolled_key(n, passkey);
     }
     resp
 }
 
 /// Enrolls `passkey` at `salt` and returns the raw response.
 async fn enroll_at_salt(n: &TestNode, passkey: &Passkey, salt: u64) -> Value {
-    let xy = passkey.xy();
     let authorization = authorize(
         n,
-        &hex::encode(&xy),
+        &hex::encode(passkey.ml_dsa()),
         passkey,
-        "enroll_passkey",
+        "enroll_key",
         &passkey.credential_id,
     )
     .await;
     let resp = n
         .rpc(
-            "tenzro_enrollPasskey",
+            "tenzro_enrollAccountKey",
             json!({
                 "display_name": "Sender",
-                "passkey_public_key_hex": format!("04{}", hex::encode(&xy)),
+                "account_public_key_hex": hex::encode(passkey.ml_dsa()),
+                "slh_dsa_public_key_hex": hex::encode(passkey.slh_dsa()),
                 "credential_id_hex": hex::encode(&passkey.credential_id),
                 "registration_authenticator_data_hex": hex::encode(passkey.registration()),
-                "ml_dsa_public_key_hex": hex::encode(enrolment_pq_key(&xy).verifying_key_bytes()),
                 "authorization": authorization,
                 "salt": salt,
             }),
         )
         .await;
     if resp["result"].is_object() {
-        record_enrolled_key(n, &xy);
+        record_enrolled_key(n, passkey);
     }
     resp
 }
 
-/// Enrolls `passkey`, authorized the way a browser does it, and returns the
+/// Enrolls `passkey`, authorized the way a device does it, and returns the
 /// smart account address.
 async fn enroll(n: &TestNode, passkey: &Passkey) -> String {
     let resp = enroll_with_registration(n, passkey, &passkey.registration()).await;
@@ -364,7 +315,7 @@ async fn enroll(n: &TestNode, passkey: &Passkey) -> String {
 /// `KeystoreUpdate` leaves it (the consensus rules for linking are the VM's
 /// own tests); it counts as a root from `counts_from_secs` (0: at once).
 fn link(n: &TestNode, account: &str, first: &Passkey, new: &Passkey, counts_from_secs: u64) {
-    let v = n.node.webauthn_validator().expect("webauthn validator");
+    let v = n.node.keystore_validator().expect("keystore validator");
     let account = hex::decode(account.trim_start_matches("0x")).expect("account hex");
     let mut state = v.state();
     let previous = tenzro_vm::keystore::read_record(&state, &account);
@@ -372,7 +323,7 @@ fn link(n: &TestNode, account: &str, first: &Passkey, new: &Passkey, counts_from
         tenzro_types::keystore::KeystoreRecord::genesis(&tenzro_types::keystore::KeystoreAnchor {
             rp_id: rp_id(),
             credential_id: first.credential_id.clone(),
-            public_key: first.xy(),
+            public_key: first.ml_dsa(),
             aaguid: first.aaguid.to_vec(),
             backup_eligible: first.synced,
             backup_state: first.synced,
@@ -383,7 +334,7 @@ fn link(n: &TestNode, account: &str, first: &Passkey, new: &Passkey, counts_from
         .push(tenzro_types::keystore::KeystoreCredential {
             rp_id: rp_id(),
             credential_id: new.credential_id.clone(),
-            public_key: new.xy(),
+            public_key: new.ml_dsa(),
             aaguid: new.aaguid.to_vec(),
             backup_eligible: new.synced,
             backup_state: new.synced,
@@ -395,7 +346,7 @@ fn link(n: &TestNode, account: &str, first: &Passkey, new: &Passkey, counts_from
     tenzro_vm::keystore::write_record(&mut state, previous.as_ref(), &next, &mut Vec::new())
         .expect("link");
     state.commit().expect("commit");
-    record_enrolled_key(n, &new.xy());
+    record_enrolled_key(n, new);
 }
 
 /// The account's keystore as any node reports it.
@@ -420,8 +371,6 @@ fn hex_u64(v: &Value) -> u64 {
         .expect("hex quantity")
 }
 
-/// Signs and submits a zero-value transfer from `account` with nonce `seq`.
-/// `tamper` corrupts the passkey's signature after signing.
 /// A transaction sent to the node: the node's answer, and the signed
 /// transaction it was built from.
 struct Sent {
@@ -435,6 +384,8 @@ impl std::fmt::Display for Sent {
     }
 }
 
+/// Signs and submits a zero-value transfer from `account`. `tamper` corrupts
+/// the signature after signing.
 async fn send(n: &TestNode, passkey: &Passkey, account: &str, seq: u64, tamper: bool) -> Sent {
     send_transfer(n, passkey, account, seq, tamper, &[0x11; 20], 1).await
 }
@@ -456,8 +407,8 @@ async fn balance(n: &TestNode, address: &[u8]) -> u128 {
     .expect("hex balance")
 }
 
-/// A native transfer from the passkey account, signed by `passkey` as a
-/// WebAuthn assertion over the transaction digest the node reports.
+/// A native transfer from the passkey account, signed by the passkey's
+/// account key over the transaction digest the node reports.
 async fn send_transfer(
     n: &TestNode,
     passkey: &Passkey,
@@ -490,8 +441,8 @@ async fn send_transfer_on(
     // The time block execution sees, which a test may move forward.
     let now = n
         .node
-        .webauthn_validator()
-        .expect("webauthn validator")
+        .keystore_validator()
+        .expect("keystore validator")
         .now()
         * 1000;
     let mut from = hex::decode(account.trim_start_matches("0x")).expect("account hex");
@@ -525,31 +476,16 @@ async fn send_transfer_on(
             .unwrap_or_else(|| panic!("payload: {payload}")),
     )
     .expect("digest hex");
-    let mut assertion = passkey.assert(&tenzro_crypto::composite::webauthn_challenge(
-        tenzro_crypto::composite::SignatureContext::Transaction,
-        &digest,
-    ));
+    let mut signature = passkey
+        .signer
+        .sign(SignatureContext::Transaction, &digest)
+        .expect("the key signs");
     if tamper {
-        let last = assertion.signature.len() - 1;
-        assertion.signature[last] ^= 0x01;
+        let last = signature.ml_dsa.len() - 1;
+        signature.ml_dsa[last] ^= 0x01;
     }
-    let pq_leg = enrolment_pq_key(&passkey.xy()).sign(
-        tenzro_crypto::composite::LABEL_MLDSA65_P256,
-        &tenzro_crypto::composite::message_representative(
-            tenzro_crypto::composite::SignatureContext::Transaction,
-            &digest,
-        ),
-    );
-    let signature = tenzro_crypto::composite::CompositeSignature::hybrid(
-        tenzro_crypto::composite::ClassicalProof::WebAuthn {
-            authenticator_data: assertion.authenticator_data,
-            client_data_json: assertion.client_data_json,
-            signature: assertion.signature,
-        },
-        pq_leg,
-    );
     let mut params = fields;
-    params["public_key"] = json!(hex::encode(passkey.xy()));
+    params["public_key"] = json!(hex::encode(passkey.ml_dsa()));
     params["signature"] = serde_json::to_value(&signature).expect("signature JSON");
     let tx = tenzro_types::transaction::Transaction {
         chain_id: tenzro_types::primitives::ChainId(chain_id),
@@ -568,11 +504,7 @@ async fn send_transfer_on(
         &digest[..],
         "the transaction the node reported the digest of"
     );
-    let tx = tenzro_types::transaction::SignedTransaction::new(
-        tx,
-        passkey.xy(),
-        serde_json::from_value(params["signature"].clone()).expect("signature"),
-    );
+    let tx = tenzro_types::transaction::SignedTransaction::new(tx, passkey.ml_dsa(), signature);
     let resp = n.rpc("tenzro_sendRawTransaction", params).await;
     Sent { resp, tx }
 }
@@ -594,8 +526,8 @@ async fn executed(n: &TestNode, sent: &Sent) -> Result<(), String> {
     }
     let now_ms = n
         .node
-        .webauthn_validator()
-        .expect("webauthn validator")
+        .keystore_validator()
+        .expect("keystore validator")
         .now() as i64
         * 1000;
     let tx = tenzro_node::event_loop::vm_transaction(&sent.tx).with_block_timestamp_ms(now_ms);
@@ -650,7 +582,7 @@ async fn an_enrolled_passkey_account_can_send_again_and_again() {
 }
 
 #[tokio::test]
-async fn an_operation_with_a_forged_passkey_signature_is_refused() {
+async fn an_operation_with_a_forged_signature_is_refused() {
     let dir = tempfile::tempdir().expect("temp dir");
     let passkey = Passkey::new(0x52);
     let n = TestNode::boot(dir.path()).await;
@@ -709,13 +641,17 @@ async fn a_transfer_signed_for_another_chain_is_refused_at_submission() {
 async fn another_passkey_cannot_send_from_the_account() {
     let dir = tempfile::tempdir().expect("temp dir");
     let owner = Passkey::new(0x53);
-    let stranger = Passkey::new(0x53);
+    // The same credential id, other keys.
+    let stranger = Passkey {
+        credential_id: owner.credential_id.clone(),
+        ..Passkey::new(0x54)
+    };
     let n = TestNode::boot(dir.path()).await;
     let account = enroll_with_second_root(&n, &owner).await;
     // Funded, and holding two roots, so a refusal can only be the signature's.
     n.fund(&account, GAS_MONEY);
 
-    // Same credential id, different keys: the enrolled key does not verify it.
+    // Same credential id, different keys: the linked key does not verify it.
     let resp = send(&n, &stranger, &account, 0, false).await;
     assert!(
         executed(&n, &resp).await.is_err(),
@@ -725,7 +661,7 @@ async fn another_passkey_cannot_send_from_the_account() {
 }
 
 /// What a verifier outside the node needs to judge a signature as a block
-/// will: the keys a P-256 key signs with for an account.
+/// will: the keys an account key signs with for an account.
 #[tokio::test]
 async fn the_signing_key_of_an_account_is_read_from_chain_state() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -746,43 +682,43 @@ async fn the_signing_key_of_an_account_is_read_from_chain_state() {
         }
     };
 
-    // A passkey the keystore links: its enrolled ML-DSA-65 key and the
-    // relying party its assertions are for.
-    let resp = read(linked.xy(), account.clone()).await;
+    // A key the keystore links: its ML-DSA-65 key and its enrolled SLH-DSA
+    // key.
+    let resp = read(linked.ml_dsa(), account.clone()).await;
     assert_eq!(
         resp["result"],
         json!({
-            "p256": hex::encode(linked.xy()),
-            "ml_dsa": hex::encode(enrolment_pq_key(&linked.xy()).verifying_key_bytes()),
-            "rp_id": rp_id(),
+            "ml_dsa": hex::encode(linked.ml_dsa()),
+            "slh_dsa": hex::encode(linked.slh_dsa()),
         }),
         "{resp}"
     );
 
     // A key the account does not know acts for nothing.
-    let resp = read(stranger.xy(), account.clone()).await;
+    let resp = read(stranger.ml_dsa(), account.clone()).await;
     assert_eq!(resp["error"]["code"], -32004, "{resp}");
     assert!(resp["result"].is_null(), "{resp}");
 
-    // A key signs for the account it names with no relying party fixed, and
-    // with no ML-DSA-65 key until it enrolls one.
-    let own = hex::encode(tenzro_crypto::account_address(&stranger.xy()).as_bytes());
-    let resp = read(stranger.xy(), own.clone()).await;
+    // A key signs for the account it names, and has no SLH-DSA key until it
+    // enrolls one.
+    let own = hex::encode(tenzro_crypto::account_address(&stranger.ml_dsa()).as_bytes());
+    let resp = read(stranger.ml_dsa(), own.clone()).await;
     assert_eq!(
         resp["result"],
-        json!({ "p256": hex::encode(stranger.xy()), "ml_dsa": null, "rp_id": null }),
+        json!({ "ml_dsa": hex::encode(stranger.ml_dsa()), "slh_dsa": null }),
         "{resp}"
     );
-    record_enrolled_key(&n, &stranger.xy());
-    let resp = read(stranger.xy(), own).await;
+    record_enrolled_key(&n, &stranger);
+    let resp = read(stranger.ml_dsa(), own).await;
     assert_eq!(
-        resp["result"]["ml_dsa"],
-        hex::encode(enrolment_pq_key(&stranger.xy()).verifying_key_bytes()),
+        resp["result"]["slh_dsa"],
+        hex::encode(stranger.slh_dsa()),
         "{resp}"
     );
 
-    // A key that is not a P-256 point is refused.
-    let resp = read(vec![7; 64], account).await;
+    // A key that is not an ML-DSA-65 key is refused: a P-256 point acts for
+    // nothing.
+    let resp = read(stranger.signer.external_public_key().to_vec(), account).await;
     assert!(resp["error"].is_object(), "{resp}");
     n.stop().await;
 }
@@ -807,7 +743,7 @@ async fn a_single_root_cannot_spend_until_an_independent_one_is_added() {
     // two roots it waits, so a stolen passkey cannot add its own "second root"
     // and spend before the holder can remove it.
     let key = Passkey::new(0x62);
-    let v = n.node.webauthn_validator().expect("webauthn validator");
+    let v = n.node.keystore_validator().expect("keystore validator");
     let counts_from = v.now() + 48 * 60 * 60;
     link(&n, &account, &phone, &key, counts_from);
     assert_eq!(keystore(&n, &account).await["independent_roots"], 1);

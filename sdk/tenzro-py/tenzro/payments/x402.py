@@ -2,8 +2,8 @@
 
 A payer answers ``402 Payment Required`` by paying one of the offered
 requirements and retrying, and keeps paying a path it has paid before without
-another 402 round trip. :class:`HybridPayer` pays ``tenzro-hybrid``
-requirements with the payer's hardware key; :class:`AgentChannelPayer` pays
+another 402 round trip. :class:`AccountPayer` pays ``tenzro-mldsa65``
+requirements with the payer's ML-DSA-65 hardware key; :class:`AgentChannelPayer` pays
 ``batch-settlement`` requirements as a delegated agent from a channel its
 wallet funded, its serving node signing each voucher with its hardware key for
 the agent, which the ledger honours only within the agent's Terms. Plan
@@ -25,14 +25,14 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..rpc import RpcClient
-from ..wallet import HybridSigner, account_address, composite_message_representative, composite_signature_json
+from ..wallet import AccountSigner, account_address, account_signature_json, message_representative
 
 PAYMENT_REQUIRED_HEADER = "PAYMENT-REQUIRED"
 PAYMENT_SIGNATURE_HEADER = "PAYMENT-SIGNATURE"
 PAYMENT_RESPONSE_HEADER = "PAYMENT-RESPONSE"
 X402_VERSION = 2
 
-#: Context of the composite signature over a payment authorization.
+#: Context of the account signature over a payment authorization.
 PAYMENT_AUTHORIZATION_CONTEXT = b"tenzro/payment/authorization"
 
 PaymentRequirement = dict[str, Any]
@@ -89,8 +89,8 @@ def _tenzro_address(value: str) -> bytes:
     raise ValueError(f"address {value} is {len(b)} bytes; a Tenzro address is 20 or 32 bytes")
 
 
-def hybrid_authorization_message(r: PaymentRequirement, resource_url: str, payer: bytes, max_amount: int) -> bytes:
-    """The message a payer signs to authorize ``max_amount`` against a ``tenzro-hybrid`` requirement.
+def account_authorization_message(r: PaymentRequirement, resource_url: str, payer: bytes, max_amount: int) -> bytes:
+    """The message a payer signs to authorize ``max_amount`` against a ``tenzro-mldsa65`` requirement.
 
     Exactly as the facilitator rebuilds it: the chain, the challenge id, payer
     and payee, the ceiling, the asset, and the request digest of the resource.
@@ -191,12 +191,12 @@ def challenge_authorization_message(challenge: dict[str, Any], payer: bytes, max
     )
 
 
-def _paying_account(signer: HybridSigner, account: str | None) -> bytes:
+def _paying_account(signer: AccountSigner, account: str | None) -> bytes:
     """The account paid from: ``account`` (20 or 32 bytes of hex), such as the
-    shared account a wallet's linked passkeys act for, or by default the
-    account the signer's P-256 key names."""
+    account whose keystore holds the signer's key, or by default the
+    account the signer's ML-DSA-65 key names."""
     if account is None:
-        return account_address(signer.p256_public_key())
+        return account_address(signer.ml_dsa_public_key())
     b = bytes.fromhex(account.removeprefix("0x"))
     if len(b) == 20:
         return b + bytes(12)
@@ -207,28 +207,28 @@ def _paying_account(signer: HybridSigner, account: str | None) -> bytes:
 
 def sign_challenge_credential(
     challenge: dict[str, Any],
-    signer: HybridSigner,
+    signer: AccountSigner,
     payer_did: str = "",
     max_amount: int | None = None,
     account: str | None = None,
 ) -> dict[str, Any]:
-    """Sign a credential for a node-issued challenge with the payer's hardware key.
+    """Sign a credential for a node-issued challenge with the payer's ML-DSA-65 hardware key.
 
     The charge is the challenge amount; ``max_amount`` is the ceiling signed
     (defaults to the charge), recorded as ``upto_max`` when above it (a
     metered credential). ``account`` names the account paid from when it is
-    not the one the signer's key names: a passkey account whose keystore on
-    chain links the signer's passkey.
+    not the one the signer's key names: an account whose keystore on
+    chain holds the signer's key.
     """
     amount = int(challenge["amount"])
     ceiling = amount if max_amount is None else int(max_amount)
     if ceiling < amount:
         raise ValueError(f"max_amount {ceiling} is below the challenge amount {amount}")
-    public_key = signer.p256_public_key()
+    public_key = signer.ml_dsa_public_key()
     payer = _paying_account(signer, account)
     message = challenge_authorization_message(challenge, payer, ceiling)
-    m_prime = composite_message_representative(PAYMENT_AUTHORIZATION_CONTEXT, message)
-    classical, pq = signer.sign_composite(m_prime)
+    m_prime = message_representative(PAYMENT_AUTHORIZATION_CONTEXT, message)
+    legs = signer.sign(m_prime)
     extra = {"public_key": bytes(public_key).hex()}
     if ceiling != amount:
         extra["upto_max"] = str(ceiling)
@@ -240,31 +240,31 @@ def sign_challenge_credential(
         "payer_address": payer.hex(),
         "amount": amount,
         "asset": challenge["asset"],
-        "signature": composite_signature_json(classical, pq),
+        "signature": account_signature_json(legs),
         "extra": extra,
     }
 
 
-class HybridPayer:
-    """A payer paying ``tenzro-hybrid`` requirements with its hardware key."""
+class AccountPayer:
+    """A payer paying ``tenzro-mldsa65`` requirements with its hardware key."""
 
-    def __init__(self, signer: HybridSigner, payer_did: str = "", account: str | None = None):
+    def __init__(self, signer: AccountSigner, payer_did: str = "", account: str | None = None):
         """``account`` names the account paid from when it is not the one the
-        signer's key names: a passkey account whose keystore links it."""
+        signer's key names: an account whose keystore holds it."""
         self._signer = signer
         self._payer_did = payer_did
         self._account = account
 
     def supports(self, r: PaymentRequirement) -> bool:
-        return r.get("scheme") == "tenzro-hybrid" and bool(_TENZRO_NETWORK.match(r.get("network", "")))
+        return r.get("scheme") == "tenzro-mldsa65" and bool(_TENZRO_NETWORK.match(r.get("network", "")))
 
     def pay(self, r: PaymentRequirement, resource: ResourceInfo) -> dict[str, Any]:
-        public_key = self._signer.p256_public_key()
+        public_key = self._signer.ml_dsa_public_key()
         payer = _paying_account(self._signer, self._account)
         amount = int(r["amount"])
-        message = hybrid_authorization_message(r, resource["url"], payer, amount)
-        m_prime = composite_message_representative(PAYMENT_AUTHORIZATION_CONTEXT, message)
-        classical, pq = self._signer.sign_composite(m_prime)
+        message = account_authorization_message(r, resource["url"], payer, amount)
+        m_prime = message_representative(PAYMENT_AUTHORIZATION_CONTEXT, message)
+        legs = self._signer.sign(m_prime)
         return {
             "credential_id": str(uuid.uuid4()),
             "challenge_id": challenge_id_of(r) or "",
@@ -273,7 +273,7 @@ class HybridPayer:
             "payer_address": payer.hex(),
             "amount": amount,
             "asset": r["asset"],
-            "signature": composite_signature_json(classical, pq),
+            "signature": account_signature_json(legs),
             "extra": {"public_key": bytes(public_key).hex()},
         }
 

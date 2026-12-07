@@ -1,5 +1,5 @@
-// The hardware DPoP prover: an ES256 proof whose signing input's SHA-256 the
-// hardware key signs. The key here stands in for the TPM or Secure Enclave.
+// The hardware DPoP prover: an ES256 proof (RFC 9449, an external protocol
+// format) over the signing input, made with the device's external P-256 key. The key here stands in for the TPM or Secure Enclave.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
@@ -9,12 +9,12 @@ function standIn() {
   const { publicKey } = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
   const jwk = publicKey.export({ format: "jwk" });
   const key = {
-    digests: [],
-    publicKeyJwk: () => ({ kty: "EC", crv: "P-256", x: jwk.x, y: jwk.y }),
-    // The hardware key signs the 32-byte digest it is given (raw r || s).
-    async sign(digest) {
-      key.digests.push(Buffer.from(digest));
-      return { bytes: new Uint8Array(64).fill(7), aux: new Uint8Array(0) };
+    inputs: [],
+    externalPublicKeyJwk: () => ({ kty: "EC", crv: "P-256", x: jwk.x, y: jwk.y }),
+    // The external key signs SHA-256 of the data it is given (raw r || s).
+    async signExternal(data) {
+      key.inputs.push(Buffer.from(data));
+      return new Uint8Array(64).fill(7);
     },
   };
   return key;
@@ -23,7 +23,7 @@ function standIn() {
 test("a proof is ES256 over its signing input, bound to the token and the request", async () => {
   const key = standIn();
   const prover = new HardwareDpopProver(key);
-  const jwk = key.publicKeyJwk();
+  const jwk = key.externalPublicKeyJwk();
   const want = crypto
     .createHash("sha256")
     .update(`{"crv":"P-256","kty":"EC","x":"${jwk.x}","y":"${jwk.y}"}`)
@@ -40,7 +40,7 @@ test("a proof is ES256 over its signing input, bound to the token and the reques
   assert.equal(payload.htu, "https://node.example/");
   assert.equal(payload.ath, crypto.createHash("sha256").update("tok").digest("base64url"));
   assert.ok(Math.abs(payload.iat - Date.now() / 1000) < 5);
-  assert.deepEqual(key.digests, [crypto.createHash("sha256").update(`${h}.${p}`).digest()]);
+  assert.deepEqual(key.inputs, [Buffer.from(`${h}.${p}`)]);
   assert.deepEqual(Buffer.from(s, "base64url"), Buffer.alloc(64, 7));
 });
 

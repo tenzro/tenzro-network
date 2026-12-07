@@ -20,8 +20,8 @@ use std::sync::Arc;
 use axum::Json;
 use axum::routing::post;
 use serde_json::{Value, json};
-use tenzro_crypto::composite::testing::TestHybridSigner;
-use tenzro_crypto::composite::{CompositePublicKey, HybridSigner, SignatureContext};
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
+use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
 use tenzro_node::connector::{ConnectorConfig, UpstreamModelConfig, WorkClass};
 use tenzro_node::inference_admission::NodeInferenceAdmission;
 use tenzro_node::{NodeConfig, RpcServer, TenzroNode};
@@ -272,16 +272,8 @@ impl Harness {
             _tmp: tmp,
             node,
         };
-        // The node's own account pays the gas of the settlements it submits,
-        // and submits nothing before its ML-DSA-65 key is enrolled.
+        // The node's own account pays the gas of the settlements it submits.
         harness.fund(&harness.ledger_account(), ONE_TNZO);
-        let node_key = harness
-            .node
-            .identity_signer()
-            .expect("validator signer")
-            .public_key()
-            .clone();
-        harness.enroll(&node_key);
         harness
     }
 
@@ -309,19 +301,6 @@ impl Harness {
         state.commit().expect("commit funded balance");
     }
 
-    /// Enrolls the ML-DSA-65 key of `key`'s account, as its first
-    /// hybrid-signed transaction would; a payment needs that leg.
-    fn enroll(&self, key: &CompositePublicKey) {
-        let mut state =
-            tenzro_vm::StateAdapter::with_storage(self.node.storage().expect("storage").clone());
-        tenzro_vm::account_keys::set_enrolled_pq_key(
-            &mut state,
-            &key.p256,
-            key.pq.clone().expect("a hybrid key"),
-            &mut Vec::new(),
-        );
-        state.commit().expect("commit the enrolled key");
-    }
 
     fn balance(&self, a: &Address) -> u128 {
         use tenzro_vm::traits::VmState as _;
@@ -366,9 +345,8 @@ fn hello() -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_generation_paid_at_the_gate_names_its_payer() {
     let h = Harness::start().await;
-    let payer = TestHybridSigner::hybrid(41);
+    let payer = TestAccountSigner::new(41);
     h.fund(&payer.address(), ONE_TNZO);
-    h.enroll(payer.public_key());
     let client = reqwest::Client::new();
     let route = format!("{}/v1/chat/completions", h.base_url);
 
@@ -420,9 +398,8 @@ async fn a_generation_paid_at_the_gate_names_its_payer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_generation_settled_by_the_node_names_its_payer() {
     let h = Harness::start().await;
-    let payer = TestHybridSigner::hybrid(42);
+    let payer = TestAccountSigner::new(42);
     h.fund(&payer.address(), ONE_TNZO);
-    h.enroll(payer.public_key());
     let payee = h.node.operator_payee().expect("the operator's payee");
     let ceiling = ONE_TNZO / 10;
     let payment_id = "frame-payment-1";
@@ -443,7 +420,7 @@ async fn a_generation_settled_by_the_node_names_its_payer() {
         .sign(SignatureContext::PaymentAuthorization, &preimage)
         .expect("sign");
     let authorization = PaymentAuthorization {
-        public_key: payer.public_key().p256.clone(),
+        public_key: payer.public_key().ml_dsa.clone(),
         signature,
         max_amount: ceiling,
         asset: "TNZO".to_string(),

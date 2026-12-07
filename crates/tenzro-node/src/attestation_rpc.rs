@@ -166,6 +166,7 @@ pub(crate) async fn handle_verify_tee_attestation(
             "measurements": measurements_json(&verified.measurements),
             "platform_id_hex": format!("0x{}", hex::encode(&verified.platform_id)),
             "tcb_status": verified.tcb_status,
+            "hardware_custody": verified.custody.as_str(),
             "facility": facility.as_ref().map(|f| f.claim.facility_id.clone()),
         }),
         Err(Refusal::NotLogged) => serde_json::json!({

@@ -185,7 +185,7 @@ pub fn build(
 /// it is refused).
 fn verify_signature(
     hb: &ProviderHeartbeatMessage,
-    key: &tenzro_crypto::composite::CompositePublicKey,
+    key: &tenzro_crypto::account_signature::AccountPublicKey,
     now_ms: i64,
     rules: &HeartbeatRules,
 ) -> Result<(), String> {
@@ -210,7 +210,7 @@ fn verify_signature(
 /// registered for that DID.
 pub fn accept(
     hb: &ProviderHeartbeatMessage,
-    pinned: Option<(&str, &str, &tenzro_crypto::composite::CompositePublicKey)>,
+    pinned: Option<(&str, &str, &tenzro_crypto::account_signature::AccountPublicKey)>,
     now_ms: i64,
     liveness: &ProviderLiveness,
     rules: &HeartbeatRules,
@@ -266,7 +266,7 @@ mod tests {
     }
 
     fn signer() -> crate::event_loop::AnnounceIdentity {
-        let hw = tenzro_crypto::composite::testing::TestHybridSigner::random();
+        let hw = tenzro_crypto::account_signature::testing::TestAccountSigner::random();
         let signer = tenzro_crypto::batch::ImmediateRecordSigner::new(std::sync::Arc::new(hw));
         crate::event_loop::AnnounceIdentity::new(std::sync::Arc::new(signer))
     }
@@ -492,7 +492,7 @@ mod tests {
             signed: std::sync::atomic::AtomicUsize,
         }
         impl tenzro_crypto::batch::RecordSigner for Counting {
-            fn identity(&self) -> &tenzro_crypto::composite::CompositePublicKey {
+            fn identity(&self) -> &tenzro_crypto::account_signature::AccountPublicKey {
                 tenzro_crypto::batch::RecordSigner::identity(&self.inner)
             }
             fn sign_record(
@@ -504,7 +504,7 @@ mod tests {
                 tenzro_crypto::batch::RecordSigner::sign_record(&self.inner, message)
             }
         }
-        let hw = tenzro_crypto::composite::testing::TestHybridSigner::random();
+        let hw = tenzro_crypto::account_signature::testing::TestAccountSigner::random();
         let counting = std::sync::Arc::new(Counting {
             inner: tenzro_crypto::batch::ImmediateRecordSigner::new(std::sync::Arc::new(hw)),
             signed: std::sync::atomic::AtomicUsize::new(0),

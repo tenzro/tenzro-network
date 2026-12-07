@@ -64,7 +64,7 @@ fn a_channel_voucher_digest_and_pay_data_match_the_account_layout() {
             7,
             1000
         )),
-        "046c669c72b5951a78639fc0849f070e8a5c2a8d0ddc0760d631aac95a2523d9"
+        "9b7fd7912a9003545b8e1e548d2a8365fa7e045a219f5fdbda0922be9a803b47"
     );
     let d = tenzro_sdk::agent_accounts::pay_data(&[1; 32], &[2; 32], &[3; 32], 30);
     assert_eq!(hex::encode(&d[96..]), "000000000000001e");

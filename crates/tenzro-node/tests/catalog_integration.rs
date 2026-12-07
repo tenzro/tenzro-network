@@ -20,10 +20,11 @@ use tokio::sync::broadcast;
 use tenzro_catalog::{
     CatalogEntry, Component, HfModelEntry, Licence, LicenseTier, ModelSpec, Source,
 };
-use tenzro_crypto::p256::{P256KeyPair, P256Signer};
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
+use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
 use tenzro_node::{NodeConfig, RpcServer, TenzroNode};
 use tenzro_trust::catalog::CatalogRecord;
-use tenzro_trust::proof::{ProofRequest, attach_hardware, machine_did, options, signing_digest};
+use tenzro_trust::proof::{ProofRequest, attach_signature, machine_did, options, signing_digest};
 
 /// The operator every test node admits.
 fn operator() -> &'static dpop_bearer::OperatorKey {
@@ -33,33 +34,37 @@ fn operator() -> &'static dpop_bearer::OperatorKey {
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-struct Key(P256Signer);
+struct Key(TestAccountSigner);
 
 impl Key {
     fn new(seed: u8) -> Self {
-        Key(P256Signer::from_keypair(
-            &P256KeyPair::from_secret_bytes(&[seed; 32]).unwrap(),
-        ))
+        Key(TestAccountSigner::new(seed))
+    }
+    fn public(&self) -> Vec<u8> {
+        self.0.public_key().ml_dsa.clone()
     }
     fn did(&self) -> String {
-        machine_did(&self.0.public_key_sec1())
+        machine_did(&self.public())
     }
     /// The ledger account of this key, where its role stakes are held.
     fn account(&self) -> [u8; 32] {
-        tenzro_crypto::composite::account_slot(&self.0.public_key_sec1()[1..])
+        tenzro_crypto::account_signature::account_slot(&self.public())
     }
     fn sign(&self, doc: Value) -> Value {
         let created = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let opts = options(&ProofRequest {
             signer_did: self.did(),
-            public_key_sec1: self.0.public_key_sec1(),
+            public_key: self.public(),
             purpose: "assertionMethod".into(),
             created,
-            rp_id: None,
         });
         let digest = signing_digest(&doc, &opts);
-        let sig: [u8; 64] = self.0.sign_prehash(&digest).as_bytes().try_into().unwrap();
-        attach_hardware(doc, opts, &sig)
+        let sig = self
+            .0
+            .sign(SignatureContext::Credential, &digest)
+            .unwrap()
+            .ml_dsa;
+        attach_signature(doc, opts, &sig)
     }
 }
 

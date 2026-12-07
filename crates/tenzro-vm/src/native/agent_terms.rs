@@ -371,7 +371,7 @@ fn verify_approval(
     .map_err(refuse)
 }
 
-/// The P-256 key (`x || y`) of the autonomous machine `machine_did` as its
+/// The ML-DSA-65 key of the autonomous machine `machine_did` as its
 /// on-chain registration binds it. The DID must derive from that key, be
 /// registered as a machine and not be revoked.
 pub fn machine_root_key(
@@ -395,25 +395,25 @@ pub fn machine_root_key(
             "{machine_did} does not derive from its registered key"
         ));
     }
-    match record.controller_pubkey.as_slice() {
-        [0x04, xy @ ..] if xy.len() == 64 => Ok(xy.to_vec()),
-        xy if xy.len() == 64 => Ok(xy.to_vec()),
-        _ => Err(format!("{machine_did} is registered without a P-256 key")),
+    if record.controller_pubkey.len() != tenzro_types::account_signature::ML_DSA_65_PUBLIC_KEY_LEN {
+        return Err(format!(
+            "{machine_did} is registered without an ML-DSA-65 key"
+        ));
     }
+    Ok(record.controller_pubkey)
 }
 
 /// Verify that the root `controller_did` approved the custody operation `op`
 /// over `target`. Returns the challenge digest.
 ///
-/// One check for every root. For a human, a passkey of the identity's
+/// One check for every root. For a human, an ML-DSA-65 key of the identity's
 /// keystore on chain (any linked device; before the identity has a keystore,
-/// the passkey its DID derives from); for an autonomous machine, the hardware
-/// key its on-chain registration binds (registered, not revoked). The signature
-/// is a composite over the custody challenge digest under the account-owner
-/// context: a passkey signs it as a WebAuthn assertion with user
-/// verification, a machine in raw form. The ML-DSA-65 key comes from chain
-/// state, never from the approval, and once one is enrolled for the root's
-/// key the hybrid is mandatory, so the P-256 leg alone cannot pass.
+/// the key its DID derives from); for an autonomous machine, the key its
+/// on-chain registration binds (registered, not revoked). The signature is
+/// the key's ML-DSA-65 signature over the custody challenge digest under the
+/// account-owner context. The SLH-DSA key comes from chain state, never from
+/// the approval, and once one is enrolled for the root's key its leg is
+/// mandatory.
 pub fn verify_root_approval(
     state: &dyn VmState,
     controller_did: &str,
@@ -422,34 +422,44 @@ pub fn verify_root_approval(
     approval: &AgentTermsApproval,
     now_ms: u64,
 ) -> std::result::Result<[u8; 32], String> {
-    use tenzro_crypto::composite::{
-        ClassicalProof, CompositePublicKey, PqPolicy, SignatureContext,
-    };
-    let xy = approval.root_public_key.as_slice();
-    let rp_id = match RootKind::of(controller_did) {
-        Some(RootKind::Passkey) => {
-            let rp_id = crate::keystore::check_passkey_root(state, controller_did, xy, now_ms)?;
-            if !matches!(
-                approval.signature.classical,
-                ClassicalProof::WebAuthn { .. }
-            ) {
-                return Err("a human root approves with a passkey assertion".to_string());
-            }
-            rp_id
+    verify_root_approval_under(
+        state,
+        controller_did,
+        op,
+        target,
+        approval,
+        now_ms,
+        tenzro_crypto::account_signature::SlhDsaPolicy::WhenPresent,
+    )
+}
+
+/// [`verify_root_approval`] under `policy`: a change of an identity root's
+/// own keys is held to [`SlhDsaPolicy::Required`], so it needs the root's
+/// SLH-DSA signature beside its ML-DSA-65 one.
+///
+/// [`SlhDsaPolicy::Required`]: tenzro_crypto::account_signature::SlhDsaPolicy::Required
+pub fn verify_root_approval_under(
+    state: &dyn VmState,
+    controller_did: &str,
+    op: &[u8],
+    target: &[u8],
+    approval: &AgentTermsApproval,
+    now_ms: u64,
+    policy: tenzro_crypto::account_signature::SlhDsaPolicy,
+) -> std::result::Result<[u8; 32], String> {
+    use tenzro_crypto::account_signature::{SignatureContext, verify_account_signature};
+    let root_key = approval.root_public_key.as_slice();
+    match RootKind::of(controller_did) {
+        Some(RootKind::Human) => {
+            crate::keystore::check_human_root(state, controller_did, root_key, now_ms)?;
         }
         Some(RootKind::Machine) => {
-            if machine_root_key(state, controller_did)? != xy {
+            if machine_root_key(state, controller_did)? != root_key {
                 return Err(
-                    "the approval must come from the hardware key the machine's identity is registered with"
+                    "the approval must come from the key the machine's identity is registered with"
                         .to_string(),
                 );
             }
-            if !matches!(approval.signature.classical, ClassicalProof::Raw { .. }) {
-                return Err(
-                    "a machine root approves with its TPM or Secure Enclave key".to_string()
-                );
-            }
-            None
         }
         None => {
             return Err(format!(
@@ -464,15 +474,14 @@ pub fn verify_root_approval(
         target,
         &approval.nonce,
     );
-    let key = CompositePublicKey::new(xy.to_vec(), crate::account_keys::enrolled_pq_key(state, xy))
+    let key = crate::account_keys::key_with_enrolled_leg(state, root_key)
         .map_err(|e| format!("root key: {e}"))?;
-    crate::keystore::verify_for_relying_party(
-        rp_id.as_deref(),
+    verify_account_signature(
         &key,
         SignatureContext::AccountOwner,
         &digest,
         &approval.signature,
-        PqPolicy::Required,
+        policy,
     )
     .map_err(|e| format!("the root's approval does not verify: {e}"))?;
     Ok(digest)
@@ -599,102 +608,25 @@ pub fn verify_action_signature(
 }
 
 /// Verify `signature` over `digest` by the key the agent's terms assign to
-/// the serving node `machine_did`: the one key a node holds for the agent,
-/// in its TPM, whether it signs an action or a voucher.
+/// the serving node `machine_did`: the one ML-DSA-65 key a node holds for the
+/// agent, whether it signs an action or a voucher.
 pub fn verify_node_signature(
     terms: &AgentTerms,
     machine_did: &str,
     digest: &[u8; 32],
     signature: &[u8],
 ) -> std::result::Result<(), String> {
-    use p256::ecdsa::signature::hazmat::PrehashVerifier;
     let node = terms
         .serving_node(machine_did)
         .ok_or("outside the agent's approved terms: serving node")?;
-    let xy = hex::decode(&node.dpop_public_key).map_err(|_| "the node key is not hex")?;
-    let mut sec1 = vec![0x04];
-    sec1.extend_from_slice(&xy);
-    let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1)
-        .map_err(|_| "the node key is not a P-256 point")?;
-    let sig =
-        p256::ecdsa::Signature::from_slice(signature).map_err(|_| "the signature is malformed")?;
-    key.verify_prehash(digest, &sig)
-        .map_err(|_| "the signature is not by the serving node's key for this agent".to_string())
-}
-
-/// Records `keys` (machine DID, ML-DSA-65 key) as the serving nodes'
-/// ML-DSA-65 keys for `agent_did` and marks its wallet as requiring the
-/// ML-DSA leg (see `AccountKeysOp::RequireAgentPqLeg`).
-pub(crate) fn require_agent_node_pq_keys(
-    state: &mut dyn VmState,
-    agent_did: &str,
-    keys: &[(String, Vec<u8>)],
-    changes: &mut Vec<StateChange>,
-) {
-    let Some(wallet) = crate::keystore::account20(&agent_wallet(agent_did)) else {
-        return;
-    };
-    let map: std::collections::BTreeMap<String, String> = keys
-        .iter()
-        .map(|(did, key)| (did.clone(), hex::encode(key)))
-        .collect();
-    let value = serde_json::to_vec(&map).unwrap_or_default();
-    let key = tenzro_types::account_signature::agent_pq_keys_storage_key(&wallet);
-    let old = state.get_storage(&SYSTEM_ADDRESS, key.as_bytes());
-    state.set_storage(&SYSTEM_ADDRESS, key.as_bytes(), value.clone());
-    changes.push(StateChange::new(
-        SYSTEM_ADDRESS.to_vec(),
-        key.into_bytes(),
-        old,
-        Some(value),
-    ));
-    crate::account_keys::set_pq_required(state, &wallet, changes);
-}
-
-/// The ML-DSA-65 key `agent_did`'s requirement names for `machine_did`.
-fn agent_node_pq_key(state: &dyn VmState, agent_did: &str, machine_did: &str) -> Option<Vec<u8>> {
-    let wallet = crate::keystore::account20(&agent_wallet(agent_did))?;
-    let key = tenzro_types::account_signature::agent_pq_keys_storage_key(&wallet);
-    let raw = state.get_storage(&SYSTEM_ADDRESS, key.as_bytes())?;
-    let keys: std::collections::BTreeMap<String, String> = serde_json::from_slice(&raw).ok()?;
-    hex::decode(keys.get(machine_did)?).ok()
-}
-
-/// A serving node's signature for an agent: the P-256 signature (64 bytes)
-/// and, after it, the node's ML-DSA-65 signature when it carries one.
-pub fn split_node_signature(signature: &[u8]) -> (&[u8], Option<&[u8]>) {
-    if signature.len() > 64 {
-        (&signature[..64], Some(&signature[64..]))
-    } else {
-        (signature, None)
-    }
-}
-
-/// The ML-DSA leg of a serving node's signature over `digest` for
-/// `agent_did`: required, by the key the agent's requirement names for
-/// `machine_did`, once the agent's wallet requires it; not looked at
-/// otherwise.
-pub fn verify_node_pq_leg(
-    state: &dyn VmState,
-    agent_did: &str,
-    machine_did: &str,
-    digest: &[u8; 32],
-    pq: Option<&[u8]>,
-) -> std::result::Result<(), String> {
-    if !crate::account_keys::pq_required(state, &agent_wallet(agent_did)) {
-        return Ok(());
-    }
-    let key = agent_node_pq_key(state, agent_did, machine_did).ok_or(
-        "the agent requires the ML-DSA leg, and the serving node has no ML-DSA key for it on chain",
-    )?;
-    let sig = pq.ok_or("the agent requires the serving node's ML-DSA-65 signature")?;
+    let key = hex::decode(&node.node_public_key).map_err(|_| "the node key is not hex")?;
     tenzro_crypto::pq::ml_dsa_verify(
         &key,
         tenzro_types::account_signature::AGENT_NODE_PQ_CONTEXT,
         digest,
-        sig,
+        signature,
     )
-    .map_err(|_| "the serving node's ML-DSA-65 signature does not verify".to_string())
+    .map_err(|_| "the signature is not by the serving node's key for this agent".to_string())
 }
 
 /// The full check an action passes: the agent is live, the action is the
@@ -717,15 +649,7 @@ pub fn check_agent_act(
     // A bond withdrawn below what the terms require stops the agent.
     super::economy::check_agent_bond(state, &action.agent_did, &stored.terms)?;
     if let Some(sig) = signature {
-        let (p256, pq) = split_node_signature(sig);
-        verify_action_signature(&stored.terms, action, p256)?;
-        verify_node_pq_leg(
-            state,
-            &action.agent_did,
-            &action.machine_did,
-            &action.digest(),
-            pq,
-        )?;
+        verify_action_signature(&stored.terms, action, sig)?;
     }
     let stepped_up = match &action.step_up {
         Some(approval) => {
@@ -1466,16 +1390,14 @@ fn act_checked(
 mod escrow_tests {
     use super::*;
     use crate::state_adapter::StateAdapter;
-    use p256::ecdsa::SigningKey;
-    use p256::ecdsa::signature::hazmat::PrehashSigner;
+    use tenzro_crypto::pq::MlDsaSigningKey;
     use tenzro_types::agent_terms::{ServingNode, TermsScope};
 
     const AGENT: &str = "did:tenzro:agent:escrow-buyer";
     const MACHINE: &str = "did:tenzro:machine:serving";
 
-    fn setup() -> (StateAdapter, SigningKey) {
-        let key = SigningKey::from_slice(&[7u8; 32]).unwrap();
-        let point = key.verifying_key().to_sec1_point(false);
+    fn setup() -> (StateAdapter, MlDsaSigningKey) {
+        let key = tenzro_crypto::pq::MlDsaSigningKey::from_seed(&[7u8; 32]).unwrap();
         let terms = AgentTerms {
             controller_did: "did:tenzro:human:controller".into(),
             agent_name: "escrow-buyer".into(),
@@ -1488,7 +1410,7 @@ mod escrow_tests {
             serving_nodes: vec![ServingNode {
                 machine_did: MACHINE.into(),
                 operator_did: "did:tenzro:human:op".into(),
-                dpop_public_key: hex::encode(&point.as_bytes()[1..]),
+                node_public_key: hex::encode(key.verifying_key_bytes()),
                 ..Default::default()
             }],
             min_distinct_operators: 1,
@@ -1501,7 +1423,7 @@ mod escrow_tests {
         crate::native::economy::count_wei_as_units_for_tests(&mut state);
         let stored = StoredAgentTerms {
             terms,
-            root: RootKind::Passkey,
+            root: RootKind::Human,
             version: 1,
             approval_digest: String::new(),
             updated_at_ms: 0,
@@ -1515,7 +1437,7 @@ mod escrow_tests {
 
     fn signed(
         state: &StateAdapter,
-        key: &SigningKey,
+        key: &MlDsaSigningKey,
         amount: u128,
         payee: &str,
         escrow: AgentEscrow,
@@ -1541,8 +1463,8 @@ mod escrow_tests {
             tainted: false,
             step_up: None,
         };
-        let sig: p256::ecdsa::Signature = key.sign_prehash(&action.digest()).unwrap();
-        (action, sig.to_bytes().to_vec())
+        let sig = key.sign(tenzro_types::account_signature::AGENT_NODE_PQ_CONTEXT, &action.digest());
+        (action, sig)
     }
 
     /// An action is the agent's only when its serving node's key signed it:
@@ -1550,7 +1472,7 @@ mod escrow_tests {
     #[test]
     fn a_key_that_is_not_the_agents_cannot_act_as_it() {
         let (mut state, _) = setup();
-        let other = SigningKey::from_slice(&[8u8; 32]).unwrap();
+        let other = tenzro_crypto::pq::MlDsaSigningKey::from_seed(&[8u8; 32]).unwrap();
         let payee = hex::encode([9u8; 32]);
         let create = AgentEscrow::Create {
             expires_at_ms: 5_000,
@@ -1693,10 +1615,9 @@ mod escrow_tests {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use p256::ecdsa::SigningKey;
-    use p256::ecdsa::signature::hazmat::PrehashSigner;
-    use tenzro_crypto::composite::HybridSigner as _;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::pq::MlDsaSigningKey;
+    use tenzro_crypto::account_signature::AccountSigner as _;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
     use tenzro_types::agent_terms::HOUR_MS;
     use tenzro_types::agent_terms::{ServingNode, TermsScope};
 
@@ -1706,44 +1627,35 @@ pub(crate) mod tests {
     /// checks approvals against 0.
     pub(crate) const CHAIN_ID: u64 = 0;
 
-    /// The controller's passkey: a P-256 key with an ML-DSA-65 key beside it.
-    pub(crate) fn passkey() -> TestHybridSigner {
-        TestHybridSigner::hybrid(9)
+    /// The controller's ML-DSA-65 key, the one a passkey unlocks.
+    pub(crate) fn passkey() -> TestAccountSigner {
+        TestAccountSigner::new(9)
     }
 
-    /// Records the ML-DSA-65 key of `signer` as the one enrolled for its P-256 key.
-    pub(crate) fn enroll(state: &mut dyn crate::traits::VmState, signer: &TestHybridSigner) {
-        let key = signer.public_key();
-        crate::account_keys::set_enrolled_pq_key(
-            state,
-            &key.p256,
-            key.pq.clone().expect("a hybrid signer"),
-            &mut Vec::new(),
-        );
-    }
-
-    /// The controller's passkey assertion over the step-up challenge for
+    /// The controller's signature over the step-up challenge for
     /// `action`.
-    pub(crate) fn step_up(action: &AgentAction, signer: &TestHybridSigner) -> AgentTermsApproval {
+    pub(crate) fn step_up(action: &AgentAction, signer: &TestAccountSigner) -> AgentTermsApproval {
         controller_approval(OP_AGENT_STEP_UP, &action.digest(), signer)
     }
 
-    /// The controller's passkey assertion over the custody challenge for
+    /// The controller's signature over the custody challenge for
     /// `op` over `target`.
     pub(crate) fn controller_approval(
         op: &[u8],
         target: &[u8],
-        signer: &TestHybridSigner,
+        signer: &TestAccountSigner,
     ) -> AgentTermsApproval {
-        use tenzro_crypto::composite::SignatureContext;
+        use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
         let nonce = [3u8; 16];
         let account = vec![1u8; 32];
         let digest = custody_challenge_digest(CHAIN_ID, &account, op, target, &nonce);
         AgentTermsApproval {
             account,
             nonce,
-            root_public_key: signer.public_key().p256.clone(),
-            signature: signer.sign_passkey_composite(0x05, SignatureContext::AccountOwner, &digest),
+            root_public_key: signer.public_key().ml_dsa.clone(),
+            signature: signer
+                .sign(SignatureContext::AccountOwner, &digest)
+                .unwrap(),
         }
     }
 
@@ -1752,16 +1664,16 @@ pub(crate) mod tests {
     pub(crate) fn machine_approval(
         op: &[u8],
         target: &[u8],
-        signer: &tenzro_crypto::composite::testing::TestHybridSigner,
+        signer: &tenzro_crypto::account_signature::testing::TestAccountSigner,
     ) -> AgentTermsApproval {
-        use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+        use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
         let nonce = [4u8; 16];
         let account = signer.address().as_bytes().to_vec();
         let digest = custody_challenge_digest(CHAIN_ID, &account, op, target, &nonce);
         AgentTermsApproval {
             account,
             nonce,
-            root_public_key: signer.public_key().p256.clone(),
+            root_public_key: signer.public_key().ml_dsa.clone(),
             signature: signer
                 .sign(SignatureContext::AccountOwner, &digest)
                 .unwrap(),
@@ -1771,18 +1683,17 @@ pub(crate) mod tests {
     pub(crate) struct Agent {
         pub state: crate::StateAdapter,
         pub did: String,
-        pub key: SigningKey,
+        pub key: MlDsaSigningKey,
     }
 
     impl Agent {
         /// The serving node's hardware key for the agent.
-        pub fn node_key() -> SigningKey {
-            SigningKey::from_slice(&[7u8; 32]).unwrap()
+        pub fn node_key() -> MlDsaSigningKey {
+            tenzro_crypto::pq::MlDsaSigningKey::from_seed(&[7u8; 32]).unwrap()
         }
 
         /// Terms under `controller` for an agent served by MACHINE.
         pub fn terms(controller: String, scope: TermsScope) -> AgentTerms {
-            let point = Self::node_key().verifying_key().to_sec1_point(false);
             AgentTerms {
                 controller_did: controller,
                 agent_name: "buyer".into(),
@@ -1791,7 +1702,7 @@ pub(crate) mod tests {
                 serving_nodes: vec![ServingNode {
                     machine_did: MACHINE.into(),
                     operator_did: "did:tenzro:human:op".into(),
-                    dpop_public_key: hex::encode(&point.as_bytes()[1..]),
+                    node_public_key: hex::encode(Self::node_key().verifying_key_bytes()),
                     ..Default::default()
                 }],
                 min_distinct_operators: 1,
@@ -1806,16 +1717,15 @@ pub(crate) mod tests {
             let key = Self::node_key();
             let controller = format!(
                 "did:tenzro:human:{}",
-                tenzro_types::did_derivation::human_id(&passkey().public_key().p256)
+                tenzro_types::did_derivation::human_id(&passkey().public_key().ml_dsa)
             );
             let terms = Self::terms(controller, scope);
             let did = agent_did(&terms.controller_did, &terms.agent_name).unwrap();
             let mut state = crate::StateAdapter::new();
-            enroll(&mut state, &passkey());
             crate::native::economy::count_wei_as_units_for_tests(&mut state);
             let record = StoredAgentTerms {
                 terms,
-                root: RootKind::Passkey,
+                root: RootKind::Human,
                 version: 1,
                 approval_digest: String::new(),
                 updated_at_ms: 0,
@@ -1854,8 +1764,8 @@ pub(crate) mod tests {
         }
 
         pub fn act(&mut self, action: &AgentAction, at_ms: u64) -> std::result::Result<(), String> {
-            let sig: p256::ecdsa::Signature = self.key.sign_prehash(&action.digest()).unwrap();
-            act(&mut self.state, 1, action, &sig.to_bytes(), at_ms as i64)
+            let sig = self.key.sign(tenzro_types::account_signature::AGENT_NODE_PQ_CONTEXT, &action.digest());
+            act(&mut self.state, 1, action, &sig, at_ms as i64)
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         }
@@ -2032,7 +1942,7 @@ pub(crate) mod tests {
         a.act(&a.action(10), 1).unwrap();
         let big = a.act(&a.action(101), 2).unwrap_err();
         assert!(big.contains("step-up required: amount"), "{big}");
-        let stranger = TestHybridSigner::hybrid(4);
+        let stranger = TestAccountSigner::new(4);
         let mut forged = a.action(101);
         forged.step_up = Some(step_up(&forged, &stranger));
         let refused = a.act(&forged, 2).unwrap_err();
@@ -2393,9 +2303,9 @@ pub(crate) mod tests {
 mod machine_root_tests {
     use super::tests::{Agent, controller_approval, machine_approval, passkey};
     use super::*;
-    use crate::account_keys::set_enrolled_pq_key;
-    use tenzro_crypto::composite::HybridSigner;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use crate::account_keys::set_enrolled_slh_dsa_key;
+    use tenzro_crypto::account_signature::AccountSigner;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
     use tenzro_types::agent_terms::TermsScope;
 
     fn scope() -> TermsScope {
@@ -2407,28 +2317,23 @@ mod machine_root_tests {
         }
     }
 
-    /// Register `m` on chain as an autonomous machine, its ML-DSA-65 key
+    /// Register `m` on chain as an autonomous machine, its SLH-DSA key
     /// enrolled when it has one. Returns its DID.
-    fn register(state: &mut crate::StateAdapter, m: &TestHybridSigner) -> String {
-        let xy = m.public_key().p256.clone();
-        let sec1 = [&[0x04u8][..], &xy].concat();
-        let did = tenzro_types::did_derivation::machine_did(&sec1);
+    fn register(state: &mut crate::StateAdapter, m: &TestAccountSigner) -> String {
+        let xy = m.public_key().ml_dsa.clone();
+        let did = tenzro_types::did_derivation::machine_did(&xy);
         let record = tenzro_types::identity::RegisterIdentityPayload {
             did: did.clone(),
             identity_type: "machine".into(),
             display_name: "root".into(),
-            controller_pubkey: sec1,
-            key_type: "P-256".into(),
+            controller_pubkey: xy.clone(),
+            key_type: "ML-DSA-65".into(),
             wallet_id: "w".into(),
             wallet_address: m.address(),
-            pq_verifying_key: m.public_key().pq.clone().unwrap_or_default(),
+            slh_dsa_verifying_key: m.public_key().slh_dsa.clone().unwrap_or_default(),
             metadata: Default::default(),
             proof: tenzro_types::identity::RegistrationProof::Hardware {
-                signature: tenzro_types::account_signature::CompositeSignature::classical(
-                    tenzro_types::account_signature::ClassicalProof::Raw {
-                        signature: Vec::new(),
-                    },
-                ),
+                signature: tenzro_crypto::AccountSignature::new(Vec::new()),
             },
         };
         state.set_storage(
@@ -2441,15 +2346,15 @@ mod machine_root_tests {
             super::super::identity_wallet_index_key(m.address().as_bytes()).as_bytes(),
             did.clone().into_bytes(),
         );
-        if let Some(pq) = m.public_key().pq.clone() {
-            set_enrolled_pq_key(state, &xy, pq, &mut Vec::new());
+        if let Some(slh_dsa) = m.public_key().slh_dsa.clone() {
+            set_enrolled_slh_dsa_key(state, &xy, slh_dsa, &mut Vec::new());
         }
         did
     }
 
     /// A state where `root` is registered and `terms` under `controller` are
     /// bonded and funded, not yet recorded.
-    fn world(root: &TestHybridSigner) -> (crate::StateAdapter, AgentTerms, String) {
+    fn world(root: &TestAccountSigner) -> (crate::StateAdapter, AgentTerms, String) {
         let mut state = crate::StateAdapter::new();
         crate::native::economy::count_wei_as_units_for_tests(&mut state);
         let controller = register(&mut state, root);
@@ -2465,7 +2370,7 @@ mod machine_root_tests {
 
     #[test]
     fn a_machine_rooted_agent_acts_within_its_terms_and_is_refused_beyond_them() {
-        let root = TestHybridSigner::hybrid(21);
+        let root = TestAccountSigner::new(21);
         let (mut state, terms, did) = world(&root);
         let approval = machine_approval(OP_DELEGATE_AGENT, &terms.target(None), &root);
         set_terms(&mut state, &terms, None, &approval, 0).unwrap();
@@ -2538,7 +2443,7 @@ mod machine_root_tests {
     /// switch keeps acting under its terms, and its next change states both.
     #[test]
     fn terms_need_a_ceiling_and_an_expiry_once_the_bounds_rule_is_live() {
-        let root = TestHybridSigner::hybrid(29);
+        let root = TestAccountSigner::new(29);
         let (mut state, mut terms, did) = world(&root);
         // A per-transaction ceiling alone sizes the bond, so these terms were
         // recordable before the rule: no daily ceiling and no expiry.
@@ -2587,7 +2492,7 @@ mod machine_root_tests {
     /// is refused.
     #[test]
     fn a_held_action_proceeds_on_the_machine_roots_step_up_and_nothing_else() {
-        let root = TestHybridSigner::hybrid(28);
+        let root = TestAccountSigner::with_slh_dsa(28);
         let (mut state, mut terms, did) = world(&root);
         terms.delegation_scope.step_up_above = Some("0".into());
         let approval = machine_approval(OP_DELEGATE_AGENT, &terms.target(None), &root);
@@ -2605,16 +2510,16 @@ mod machine_root_tests {
         refused.step_up = Some(machine_approval(
             OP_AGENT_STEP_UP,
             &refused.digest(),
-            &TestHybridSigner::hybrid(29),
+            &TestAccountSigner::new(29),
         ));
         assert!(a.act(&refused, 0).is_err(), "another machine's step-up");
         let mut stripped = a.action(5);
         let mut s = machine_approval(OP_AGENT_STEP_UP, &stripped.digest(), &root);
-        s.signature.pq = None;
+        s.signature.slh_dsa = None;
         stripped.step_up = Some(s);
         assert!(
             a.act(&stripped, 0).is_err(),
-            "a step-up without the enrolled ML-DSA-65 leg"
+            "a step-up without the enrolled SLH-DSA leg"
         );
 
         let mut first = a.action(5);
@@ -2630,21 +2535,21 @@ mod machine_root_tests {
     }
 
     #[test]
-    fn the_ml_dsa_leg_cannot_be_stripped_from_a_machine_roots_approval() {
-        let root = TestHybridSigner::hybrid(22);
+    fn the_slh_dsa_leg_cannot_be_stripped_from_a_machine_roots_approval() {
+        let root = TestAccountSigner::with_slh_dsa(22);
         let (mut state, terms, _) = world(&root);
         let mut approval = machine_approval(OP_DELEGATE_AGENT, &terms.target(None), &root);
-        approval.signature.pq = None;
+        approval.signature.slh_dsa = None;
         let refused = set_terms(&mut state, &terms, None, &approval, 0)
             .unwrap_err()
             .to_string();
-        assert!(refused.contains("ML-DSA-65"), "{refused}");
+        assert!(refused.contains("SLH-DSA"), "{refused}");
     }
 
     #[test]
     fn an_approval_signed_for_another_network_is_refused() {
-        use tenzro_crypto::composite::SignatureContext;
-        let root = TestHybridSigner::hybrid(24);
+        use tenzro_crypto::account_signature::SignatureContext;
+        let root = TestAccountSigner::new(24);
         let (mut state, terms, _) = world(&root);
         state.set_storage(
             &SYSTEM_ADDRESS,
@@ -2661,7 +2566,7 @@ mod machine_root_tests {
             AgentTermsApproval {
                 account,
                 nonce,
-                root_public_key: root.public_key().p256.clone(),
+                root_public_key: root.public_key().ml_dsa.clone(),
                 signature: root.sign(SignatureContext::AccountOwner, &digest).unwrap(),
             }
         };
@@ -2691,7 +2596,7 @@ mod machine_root_tests {
 
     #[test]
     fn a_machine_root_revokes_its_agent_and_the_agent_halts() {
-        let root = TestHybridSigner::hybrid(23);
+        let root = TestAccountSigner::new(23);
         let (mut state, terms, did) = world(&root);
         let approval = machine_approval(OP_DELEGATE_AGENT, &terms.target(None), &root);
         set_terms(&mut state, &terms, None, &approval, 0).unwrap();
@@ -2709,7 +2614,7 @@ mod machine_root_tests {
         }))
         .unwrap();
         // Another account cannot; the machine root's own account can.
-        let stranger = TestHybridSigner::hybrid(24);
+        let stranger = TestAccountSigner::new(24);
         assert!(
             super::super::agent_audit::revoke(
                 &mut a.state,
@@ -2727,8 +2632,8 @@ mod machine_root_tests {
 
     #[test]
     fn a_machine_cannot_approve_terms_for_another_machines_agent() {
-        let owner = TestHybridSigner::hybrid(25);
-        let other = TestHybridSigner::hybrid(26);
+        let owner = TestAccountSigner::new(25);
+        let other = TestAccountSigner::new(26);
         let (mut state, terms, _) = world(&owner);
         register(&mut state, &other);
         let target = terms.target(None);
@@ -2741,18 +2646,20 @@ mod machine_root_tests {
         // The other machine's key presented as the owner's still fails the
         // signature: the key comes from the owner's registration.
         let mut swapped = forged.clone();
-        swapped.root_public_key = owner.public_key().p256.clone();
+        swapped.root_public_key = owner.public_key().ml_dsa.clone();
         assert!(set_terms(&mut state, &terms, None, &swapped, 0).is_err());
 
-        // A passkey assertion cannot stand in for a machine root either.
+        // A human root's signature cannot stand in for a machine root either.
         let mut as_passkey = controller_approval(OP_DELEGATE_AGENT, &target, &passkey());
-        as_passkey.root_public_key = owner.public_key().p256.clone();
+        as_passkey.root_public_key = owner.public_key().ml_dsa.clone();
         assert!(set_terms(&mut state, &terms, None, &as_passkey, 0).is_err());
 
         // Unregistered or revoked machines root nothing.
-        let stranger = TestHybridSigner::hybrid(27);
-        let sec1 = [&[0x04u8][..], &stranger.public_key().p256].concat();
-        let mut stray = Agent::terms(tenzro_types::did_derivation::machine_did(&sec1), scope());
+        let stranger = TestAccountSigner::new(27);
+        let mut stray = Agent::terms(
+            tenzro_types::did_derivation::machine_did(&stranger.public_key().ml_dsa),
+            scope(),
+        );
         stray.agent_name = "stray".into();
         let approval = machine_approval(OP_DELEGATE_AGENT, &stray.target(None), &stranger);
         let refused = set_terms(&mut state, &stray, None, &approval, 0)
@@ -2778,8 +2685,8 @@ mod machine_root_tests {
     }
 
     /// A machine-rooted agent whose terms its root approved at 0.
-    fn approved(seed: u8) -> (Agent, TestHybridSigner, AgentTerms) {
-        let root = TestHybridSigner::hybrid(seed);
+    fn approved(seed: u8) -> (Agent, TestAccountSigner, AgentTerms) {
+        let root = TestAccountSigner::new(seed);
         let (mut state, terms, did) = world(&root);
         let approval = machine_approval(OP_DELEGATE_AGENT, &terms.target(None), &root);
         set_terms(&mut state, &terms, None, &approval, 0).unwrap();
@@ -2819,7 +2726,7 @@ mod machine_root_tests {
         let mut wider = terms.clone();
         wider.delegation_scope.max_transaction_value = Some("1000000000".into());
         wider.delegation_scope.max_daily_spend = Some("1000000000".into());
-        let other = TestHybridSigner::hybrid(42);
+        let other = TestAccountSigner::new(42);
         register(&mut a.state, &other);
         let approval = machine_approval(OP_UPDATE_AGENT_TERMS, &wider.target(Some(false)), &other);
         assert!(set_terms(&mut a.state, &wider, Some(false), &approval, 1).is_err());
@@ -2856,7 +2763,7 @@ mod machine_root_tests {
     fn another(
         state: &mut crate::StateAdapter,
         terms: &AgentTerms,
-        root: &TestHybridSigner,
+        root: &TestAccountSigner,
         name: &str,
     ) -> std::result::Result<String, String> {
         let mut next = terms.clone();
@@ -2988,7 +2895,7 @@ mod machine_root_tests {
     /// Terms authorize nothing from the moment they expire.
     #[test]
     fn an_agent_does_not_act_on_expired_terms() {
-        let root = TestHybridSigner::hybrid(32);
+        let root = TestAccountSigner::new(32);
         let (mut state, mut terms, did) = world(&root);
         terms.expires_at_ms = Some(5);
         let approval = machine_approval(OP_DELEGATE_AGENT, &terms.target(None), &root);
@@ -3010,11 +2917,11 @@ mod machine_root_tests {
     /// names the listed machine but is signed by another node's key.
     #[test]
     fn a_node_the_terms_do_not_name_cannot_act_for_the_agent() {
-        let root = TestHybridSigner::hybrid(33);
+        let root = TestAccountSigner::new(33);
         let (mut state, terms, did) = world(&root);
         let approval = machine_approval(OP_DELEGATE_AGENT, &terms.target(None), &root);
         set_terms(&mut state, &terms, None, &approval, 0).unwrap();
-        let other = p256::ecdsa::SigningKey::from_slice(&[8u8; 32]).unwrap();
+        let other = tenzro_crypto::pq::MlDsaSigningKey::from_seed(&[8u8; 32]).unwrap();
         let mut a = Agent {
             state,
             did,

@@ -413,8 +413,9 @@ pub(crate) fn record_local_manifest(
 /// A `storage` origin attestation for `m`, signed by this machine's hardware
 /// observer key. `None` on a machine without one.
 fn sign_storage_observation(m: &tenzro_trust::ModelManifest) -> Option<Value> {
-    let signer = tenzro_device_key::signer::open_or_create(OBSERVER_KEY_LABEL).ok()?;
-    let pk = signer.public_key_sec1().ok()?;
+    use tenzro_crypto::account_signature::AccountSigner as _;
+    let signer = tenzro_device_key::HardwareAccountSigner::open_or_create(OBSERVER_KEY_LABEL).ok()?;
+    let pk = signer.public_key().ml_dsa.clone();
     let did = tenzro_trust::proof::machine_did(&pk);
     let files: Vec<tenzro_trust::origin::ObservedFile> = m
         .files
@@ -437,14 +438,15 @@ fn sign_storage_observation(m: &tenzro_trust::ModelManifest) -> Option<Value> {
     );
     let opts = tenzro_trust::proof::options(&tenzro_trust::proof::ProofRequest {
         signer_did: did,
-        public_key_sec1: pk,
+        public_key: pk,
         purpose: "assertionMethod".into(),
         created: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        rp_id: None,
     });
     let digest = tenzro_trust::proof::signing_digest(&unsigned, &opts);
-    let sig = signer.sign_prehash(&digest).ok()?;
-    Some(tenzro_trust::proof::attach_hardware(unsigned, opts, &sig))
+    let sig = signer
+        .sign(tenzro_crypto::SignatureContext::Credential, &digest)
+        .ok()?;
+    Some(tenzro_trust::proof::attach_signature(unsigned, opts, &sig.ml_dsa))
 }
 
 /// What a load learned about the provenance of the files it loaded.
@@ -554,26 +556,29 @@ pub(crate) fn peer_hints(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tenzro_crypto::p256::{P256KeyPair, P256Signer};
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
+    use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
     use tenzro_trust::origin::{ObservedFile, OriginAttestation, OriginKind};
 
-    /// An origin observer holding a P-256 key.
+    /// An origin observer holding an ML-DSA-65 key.
     fn observe(seed: u8, locator: &str, name: &str, files: &[ObservedFile]) -> Value {
-        let key = P256Signer::from_keypair(&P256KeyPair::from_secret_bytes(&[seed; 32]).unwrap());
-        let pk = key.public_key_sec1();
+        let key = TestAccountSigner::new(seed);
+        let pk = key.public_key().ml_dsa.clone();
         let did = tenzro_trust::proof::machine_did(&pk);
         let now = chrono::Utc::now();
         let doc = OriginAttestation::unsigned(&did, OriginKind::Mirror, locator, name, files, now);
         let opts = tenzro_trust::proof::options(&tenzro_trust::proof::ProofRequest {
             signer_did: did,
-            public_key_sec1: pk,
+            public_key: pk,
             purpose: "assertionMethod".into(),
             created: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            rp_id: None,
         });
         let digest = tenzro_trust::proof::signing_digest(&doc, &opts);
-        let sig: [u8; 64] = key.sign_prehash(&digest).as_bytes().try_into().unwrap();
-        tenzro_trust::proof::attach_hardware(doc, opts, &sig)
+        let sig = key
+            .sign(SignatureContext::Credential, &digest)
+            .unwrap()
+            .ml_dsa;
+        tenzro_trust::proof::attach_signature(doc, opts, &sig)
     }
 
     #[test]

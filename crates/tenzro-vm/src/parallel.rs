@@ -1247,16 +1247,19 @@ mod tests {
     /// Blocks of signed transactions, where the signature is checked once per
     /// transaction ahead of the speculative executions: a hot recipient forces
     /// re-executions, and a forged signature and a signature stripped of the
-    /// enrolled ML-DSA-65 leg must be rejected exactly as in-order execution rejects them.
+    /// enrolled SLH-DSA leg must be rejected exactly as in-order execution rejects them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::needless_range_loop)] // the loop index also derives the account address
     async fn signed_blocks_equal_sequential_blocks() {
-        use tenzro_crypto::composite::testing::TestHybridSigner;
-        use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+        use tenzro_crypto::account_signature::testing::TestAccountSigner;
+        use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
 
         let runtime = MultiVmRuntime::new(VmConfig::default()).await.unwrap();
-        let signers: Vec<TestHybridSigner> = (0..4)
-            .map(|i| TestHybridSigner::hybrid(i as u8 + 1))
+        let signers: Vec<TestAccountSigner> = (0..4)
+            .map(|i| match i {
+                1 => TestAccountSigner::with_slh_dsa(2),
+                _ => TestAccountSigner::new(i as u8 + 1),
+            })
             .collect();
         let address = |i: usize| signers[i].address().as_bytes().to_vec();
 
@@ -1272,11 +1275,11 @@ mod tests {
                     .sign(SignatureContext::Transaction, &digest)
                     .unwrap();
                 if n == 21 {
-                    // The P-256 leg alone, for an account with ML-DSA-65 enrolled.
-                    sig.pq = None;
+                    // The ML-DSA-65 leg alone, for an account that enrolled an SLH-DSA key.
+                    sig.slh_dsa = None;
                 }
                 tx.signature = Some(sig);
-                tx.public_key = Some(signers[i].public_key().p256.clone());
+                tx.public_key = Some(signers[i].public_key().ml_dsa.clone());
                 tx.signing_digest = Some(digest.to_vec());
                 if n == 13 {
                     tx.signing_digest = Some(vec![0xee; 32]);
@@ -1293,12 +1296,14 @@ mod tests {
             for i in 0..4 {
                 s.set_balance(&address(i), 100 * ONE);
                 let pk = signers[i].public_key();
-                crate::account_keys::set_enrolled_pq_key(
-                    &mut s,
-                    &pk.p256,
-                    pk.pq.clone().unwrap(),
-                    &mut Vec::new(),
-                );
+                if let Some(slh_dsa) = pk.slh_dsa.clone() {
+                    crate::account_keys::set_enrolled_slh_dsa_key(
+                        &mut s,
+                        &pk.ml_dsa,
+                        slh_dsa,
+                        &mut Vec::new(),
+                    );
+                }
             }
             s.record_supply_change(400 * ONE, 0);
             s

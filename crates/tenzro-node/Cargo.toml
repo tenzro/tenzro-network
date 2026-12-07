@@ -1,6 +1,6 @@
 [package]
 name = "tenzro-node"
-version = "0.2.2"
+version = "0.2.4"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -166,6 +166,11 @@ trezor-signer = ["tenzro-wallet/trezor-signer"]
 # is CPU-only unless one of these is enabled; the runtime reports the compiled
 # set via HardwareInfo (compiled_backends / active_backend).
 cuda = ["inference", "tenzro-model/cuda"]
+# Amazon Ergo served in process by the Praecise engine's ds4 backend, instead of
+# through an operator `[connector]` to a separate ds4-server. Off by default;
+# `ds4-cuda` is the NVIDIA build (needs nvcc) and is on in Dockerfile.cuda.
+ds4 = ["inference", "tenzro-model/ds4"]
+ds4-cuda = ["ds4", "tenzro-model/ds4-cuda"]
 cuda-no-vmm = ["inference", "tenzro-model/cuda-no-vmm"]
 rocm = ["inference", "tenzro-model/rocm"]
 vulkan = ["inference", "tenzro-model/vulkan"]

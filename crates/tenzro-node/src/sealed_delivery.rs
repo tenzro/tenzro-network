@@ -301,7 +301,7 @@ mod tests {
 
     fn signer() -> tenzro_crypto::batch::ImmediateRecordSigner {
         tenzro_crypto::batch::ImmediateRecordSigner::new(Arc::new(
-            tenzro_crypto::composite::testing::TestHybridSigner::random(),
+            tenzro_crypto::account_signature::testing::TestAccountSigner::random(),
         ))
     }
 

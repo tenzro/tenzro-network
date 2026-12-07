@@ -1,5 +1,5 @@
 import { TypedTxClient } from "@tenzro/core";
-import type { HybridSigner, RpcClient, TypedTransaction } from "@tenzro/core";
+import type { AccountSigner, RpcClient, TypedTransaction } from "@tenzro/core";
 
 /**
  * Compute rental: provider bonds, compute claims, the observed price feed and
@@ -292,7 +292,7 @@ export class ComputeClient {
 	 * answer. The provider draws each accrued epoch with `ClaimEscrowStream`;
 	 * the renter stops the rental with `RefundEscrow`.
 	 */
-	rent(signer: HybridSigner, request: RentRequest): Promise<unknown> {
+	rent(signer: AccountSigner, request: RentRequest): Promise<unknown> {
 		return new TypedTxClient(this.rpc).send(
 			signer,
 			rentTransaction(request, Date.now()),

@@ -69,7 +69,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
-use tenzro_crypto::composite::{SignatureContext, verify_classical_component};
+use tenzro_crypto::account_signature::{SignatureContext, verify_ml_dsa_component};
 use tenzro_iroh::EndpointId;
 use tenzro_iroh::gossip::{GossipValidator, MAX_GOSSIP_MESSAGE, Verdict};
 use tenzro_onboarding_types::onboarding::Standing as RegistryStanding;
@@ -136,7 +136,7 @@ pub const REGISTRATIONS_PER_MACHINE: u64 = 4;
 fn registers(tx: &Transaction, machine: &str) -> bool {
     match &tx.tx_type {
         TransactionType::AccountKeys {
-            op: AccountKeysOp::EnrollPqKey { .. },
+            op: AccountKeysOp::EnrollSlhDsaKey { .. },
         } => true,
         TransactionType::RegisterIdentity {
             did,
@@ -147,17 +147,17 @@ fn registers(tx: &Transaction, machine: &str) -> bool {
     }
 }
 
-/// Whether the P-256 key `tx` carries names its sender and its P-256
-/// signature over the transaction verifies. The ML-DSA-65 leg is checked
+/// Whether the ML-DSA-65 key `tx` carries names its sender and its
+/// signature over the transaction verifies. An SLH-DSA leg is checked
 /// against chain state by the pool.
 fn signed_by_sender(tx: &SignedTransaction) -> bool {
     tenzro_crypto::controls_account(&tx.public_key, tx.transaction.from.as_bytes())
-        && tx.signature.has_classical_leg()
-        && verify_classical_component(
+        && tx.signature.has_ml_dsa_leg()
+        && verify_ml_dsa_component(
             &tx.public_key,
             SignatureContext::Transaction,
             tx.transaction.hash().as_bytes(),
-            &tx.signature.classical,
+            &tx.signature.ml_dsa,
         )
         .is_ok()
 }
@@ -1237,7 +1237,7 @@ mod tests {
     /// an approval, nested as deep as the message size allows, encoded as
     /// gossip. Each extra level costs four bytes on the wire.
     fn nested_approval_gossip(depth: usize) -> Vec<u8> {
-        use tenzro_types::account_signature::{ClassicalProof, CompositeSignature};
+        use tenzro_types::account_signature::AccountSignature;
         use tenzro_types::primitives::{Address, ChainId, Nonce};
         use tenzro_types::token_op::TokenOp;
         use tenzro_types::transaction::{SignedTransaction, Transaction, TransactionType};
@@ -1263,10 +1263,8 @@ mod tests {
         );
         let signed = SignedTransaction::new(
             tx,
-            vec![4; 64],
-            CompositeSignature::classical(ClassicalProof::Raw {
-                signature: vec![5; 64],
-            }),
+            vec![4; 1952],
+            AccountSignature::new(vec![5; 3309]),
         );
         let flat = NetworkMessage::new(MessagePayload::Transaction(signed))
             .to_bytes()
@@ -1285,7 +1283,7 @@ mod tests {
 
     #[test]
     fn a_deeply_nested_approval_is_rejected_without_exhausting_the_stack() {
-        let bytes = nested_approval_gossip((MAX_GOSSIP_MESSAGE - 4_096) / 4);
+        let bytes = nested_approval_gossip((MAX_GOSSIP_MESSAGE - 8_192) / 4);
         assert!(bytes.len() <= MAX_GOSSIP_MESSAGE);
         // Received gossip is decoded on a runtime worker thread; give the
         // check the same 2 MiB stack a tokio worker has.
@@ -1398,15 +1396,15 @@ mod tests {
         assert!(g.metrics.gossip_shed_unregistered.get() >= 3);
     }
 
-    use tenzro_crypto::HybridSigner;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::AccountSigner;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
     use tenzro_types::primitives::Address;
 
     /// The account of the test key `seed`.
     fn account(seed: u8) -> Address {
-        let key = TestHybridSigner::p256_only(seed);
-        Address::new(tenzro_crypto::composite::account_slot(
-            &key.public_key().p256,
+        let key = TestAccountSigner::new(seed);
+        Address::new(tenzro_crypto::account_signature::account_slot(
+            &key.public_key().ml_dsa,
         ))
     }
 
@@ -1424,7 +1422,7 @@ mod tests {
         gas_price: u64,
         tx_type: TransactionType,
     ) -> SignedTransaction {
-        let key = TestHybridSigner::p256_only(seed);
+        let key = TestAccountSigner::new(seed);
         let transaction = Transaction::new(
             7u64.into(),
             account(seed),
@@ -1437,7 +1435,7 @@ mod tests {
         let signature = key
             .sign(SignatureContext::Transaction, transaction.hash().as_bytes())
             .unwrap();
-        SignedTransaction::new(transaction, key.public_key().p256.clone(), signature)
+        SignedTransaction::new(transaction, key.public_key().ml_dsa.clone(), signature)
     }
 
     fn gossip(tx: SignedTransaction) -> bytes::Bytes {
@@ -1452,8 +1450,8 @@ mod tests {
 
     fn enrol() -> TransactionType {
         TransactionType::AccountKeys {
-            op: AccountKeysOp::EnrollPqKey {
-                ml_dsa_public_key: vec![1; 8],
+            op: AccountKeysOp::EnrollSlhDsaKey {
+                slh_dsa_public_key: vec![1; 8],
                 possession: vec![2; 8],
             },
         }
@@ -1474,7 +1472,7 @@ mod tests {
             key_type: "P-256".to_string(),
             wallet_id: String::new(),
             wallet_address: wallet,
-            pq_verifying_key: Vec::new(),
+            slh_dsa_verifying_key: Vec::new(),
             metadata: Default::default(),
             proof: tenzro_types::identity::RegistrationProof::Hardware {
                 signature: Default::default(),
@@ -1534,7 +1532,7 @@ mod tests {
         assert!(
             !registers(
                 &tx(TransactionType::AccountKeys {
-                    op: AccountKeysOp::RequirePqLeg {},
+                    op: AccountKeysOp::RequireSlhDsaLeg {},
                 }),
                 NEW
             ),
@@ -1592,7 +1590,7 @@ mod tests {
         let (g, [new, ..]) = registered_only_guard();
         // Signed by a key that does not name the sender.
         let mut wrong_key = signed_tx(1, 0, enrol());
-        wrong_key.public_key = TestHybridSigner::p256_only(2).public_key().p256.clone();
+        wrong_key.public_key = TestAccountSigner::new(2).public_key().ml_dsa.clone();
         assert_eq!(g.check(TXS, new, &gossip(wrong_key)), Verdict::Ignore);
         // The sender's key, over another transaction.
         let mut altered = signed_tx(1, 0, enrol());
@@ -1601,7 +1599,7 @@ mod tests {
         // No signature at all.
         let unsigned = SignedTransaction::new(
             signed_tx(1, 0, enrol()).transaction,
-            TestHybridSigner::p256_only(1).public_key().p256.clone(),
+            TestAccountSigner::new(1).public_key().ml_dsa.clone(),
             Default::default(),
         );
         assert_eq!(g.check(TXS, new, &gossip(unsigned)), Verdict::Ignore);

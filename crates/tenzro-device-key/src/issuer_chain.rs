@@ -1,7 +1,7 @@
 //! An [`IssuerResolver`] fed by the chain's record of an identity's keys.
 //!
 //! The chain records, for each identity, the sequence of identity keys it has
-//! had: a version, the Ed25519 and ML-DSA-65 public keys, the time the key
+//! had: a version, the ML-DSA-65 public key, the time the key
 //! took effect, and whether the identity later declared it compromised. It
 //! also records revoked delegation identifiers with the time of revocation.
 //! Anyone who follows the chain can build the same view, so nothing here is
@@ -32,22 +32,23 @@ use crate::delegation::{Clock, DelegationError, DelegationResult, IssuerRecord, 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyEpoch {
     pub version: u64,
-    pub ed25519: [u8; 32],
+    /// The identity's ML-DSA-65 verifying key.
     pub ml_dsa: Vec<u8>,
     /// When the chain recorded this key as the identity's key.
     pub effective_from_ms: u64,
     /// When the identity declared this key compromised, if it did.
     pub compromised_from_ms: Option<u64>,
     /// Digest of the key this one commits to be replaced by
-    /// ([`commitment_of`]). A later epoch whose keys do not match is not a
+    /// ([`commitment_of`]). A later epoch whose key does not match is not a
     /// rotation the identity made; the resolver refuses the history. Set
     /// when a standby provider's key is registered in advance.
     pub next_commitment: Option<[u8; 32]>,
 }
 
-/// The digest an epoch commits to for its successor.
-pub fn commitment_of(ed25519: &[u8; 32], ml_dsa: &[u8]) -> [u8; 32] {
-    tenzro_crypto::identity_key::next_key_commitment(ed25519, ml_dsa)
+/// The digest an epoch commits to for its successor
+/// ([`tenzro_crypto::identity_key::next_key_commitment`]).
+pub fn commitment_of(ml_dsa: &[u8]) -> [u8; 32] {
+    tenzro_crypto::identity_key::next_key_commitment(ml_dsa)
 }
 
 /// The keys an identity has had, oldest first, versions rising by one.
@@ -68,7 +69,7 @@ impl IdentityHistory {
     fn check_commitments(&self) -> DelegationResult<()> {
         for w in self.epochs.windows(2) {
             if let Some(c) = w[0].next_commitment
-                && c != commitment_of(&w[1].ed25519, &w[1].ml_dsa)
+                && c != commitment_of(&w[1].ml_dsa)
             {
                 return Err(DelegationError::WrongIssuer(
                     "a rotation does not match the key the identity committed to".into(),
@@ -159,7 +160,6 @@ impl ChainIssuerResolver {
     fn record(epoch: &KeyEpoch) -> IssuerRecord {
         IssuerRecord {
             version: epoch.version,
-            ed25519: epoch.ed25519,
             ml_dsa: epoch.ml_dsa.clone(),
         }
     }
@@ -167,17 +167,17 @@ impl ChainIssuerResolver {
     /// Checks a batch root signature for a record made at `made_at_ms`, by the
     /// key in force when the root was signed (not the key in force now): the
     /// signature names a key the chain recorded, was made while that key was
-    /// in force, was not made after a compromise or revocation, and both legs
-    /// verify.
+    /// in force, was not made after a compromise or revocation, and it
+    /// verifies.
     pub fn verify_stored(&self, sig: &RootSignature, made_at_ms: u64) -> DelegationResult<()> {
         let now = self.clock.now_ms();
         let history = self.history(&sig.identity, now)?;
         let (i, epoch) = history.epoch(sig.issuer_version).ok_or_else(|| {
             DelegationError::WrongIssuer("the chain has no such key version".into())
         })?;
-        if epoch.ed25519 != sig.issuer_ed25519 || epoch.ml_dsa != sig.issuer_ml_dsa {
+        if epoch.ml_dsa != sig.issuer_ml_dsa {
             return Err(DelegationError::WrongIssuer(
-                "its keys are not the keys the chain records for that version".into(),
+                "its key is not the key the chain records for that version".into(),
             ));
         }
         if sig.signed_at_ms < epoch.effective_from_ms {
@@ -204,7 +204,7 @@ impl ChainIssuerResolver {
         {
             return Err(DelegationError::Revoked);
         }
-        sig.verify_signatures()
+        sig.verify_signature()
     }
 }
 
@@ -306,9 +306,8 @@ mod tests {
                 epochs: keys
                     .iter()
                     .enumerate()
-                    .map(|(i, (ml, ed))| KeyEpoch {
+                    .map(|(i, ml)| KeyEpoch {
                         version: i as u64 + 1,
-                        ed25519: ed.verifying_key().to_bytes(),
                         ml_dsa: ml.verifying_key_bytes().to_vec(),
                         effective_from_ms: eff[i],
                         compromised_from_ms: comp.get(&(i as u64 + 1)).copied(),
@@ -380,16 +379,13 @@ mod tests {
             let mut sig = RootSignature {
                 identity: IDENTITY.to_string(),
                 issuer_version: version,
-                issuer_ed25519: hw.ed25519_public(&label).unwrap(),
                 issuer_ml_dsa: hw.ml_dsa65_public(&label).unwrap(),
                 signed_at_ms,
                 count: 1,
                 root: [version as u8; 32],
-                ed_signature: [0; 64],
                 ml_dsa_signature: Vec::new(),
             };
             let st = sig.statement();
-            sig.ed_signature = hw.ed25519_sign(&label, &st).unwrap();
             sig.ml_dsa_signature = hw.ml_dsa65_sign(&label, context::BATCH_ROOT, &st).unwrap();
             sig
         }
@@ -546,19 +542,12 @@ mod tests {
         let r = Rig::new();
         r.chain.rotate();
         r.ledger.effective.lock().unwrap().push(500);
-        let (ed, ml) = {
-            let keys = r.chain.keys.lock().unwrap();
-            let (m, e) = keys.last().unwrap();
-            (
-                e.verifying_key().to_bytes(),
-                m.verifying_key_bytes().to_vec(),
-            )
-        };
+        let ml = r.chain.keys.lock().unwrap().last().unwrap().verifying_key_bytes().to_vec();
         r.ledger
             .commit
             .lock()
             .unwrap()
-            .insert(1, commitment_of(&ed, &ml));
+            .insert(1, commitment_of(&ml));
         assert_eq!(r.resolver.resolve(IDENTITY).unwrap().version, 2);
 
         let r2 = Rig::new();

@@ -390,15 +390,15 @@ mod tests {
     /// serialized as JSON on both write and read — there is no bincode path.
     #[tokio::test]
     async fn test_block_with_typed_transactions_roundtrip() {
-        use tenzro_crypto::HybridSigner;
-        use tenzro_crypto::composite::testing::TestHybridSigner;
+        use tenzro_crypto::AccountSigner;
+        use tenzro_crypto::account_signature::testing::TestAccountSigner;
         use tenzro_types::primitives::{ChainId, Nonce, Timestamp};
         use tenzro_types::transaction::{SignedTransaction, Transaction, TransactionType};
 
         let kv_store = Arc::new(MemoryStore::new());
         let mut block_store = BlockStoreImpl::new(kv_store).unwrap();
 
-        let signer = TestHybridSigner::hybrid(3);
+        let signer = TestAccountSigner::new(3);
         let tx = Transaction {
             chain_id: ChainId::from(1337u64),
             from: Address::zero(),
@@ -419,7 +419,7 @@ mod tests {
                 tx.hash().as_bytes(),
             )
             .unwrap();
-        let signed = SignedTransaction::new(tx, signer.public_key().p256.clone(), signature);
+        let signed = SignedTransaction::new(tx, signer.public_key().ml_dsa.clone(), signature);
 
         let header = BlockHeader::new(
             BlockHeight::new(7),

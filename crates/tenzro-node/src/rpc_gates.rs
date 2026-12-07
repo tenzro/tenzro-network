@@ -175,7 +175,7 @@ pub const OWNER_METHODS: &[&str] = &[
     "tenzro_agentAct",
     "tenzro_agentVoucher",
     "tenzro_closePaymentChannel",
-    "tenzro_enrollPasskey",
+    "tenzro_enrollAccountKey",
     "tenzro_exchangeToken",
     "tenzro_listMachineAccess",
     "tenzro_moeDisputeReceipt",
@@ -523,7 +523,7 @@ pub const OPEN_METHODS: &[&str] = &[
     "tenzro_resolveDidDocument",
     "tenzro_resolveIdentity",
     "tenzro_resolvePaymentIntent",
-    "tenzro_rotateIdentityToPq",
+    "tenzro_rotateIdentityKey",
     "tenzro_segment",
     "tenzro_sendRawTransaction",
     "tenzro_sendZkProof",
@@ -703,8 +703,8 @@ pub const OPEN_WRITES: &[(&str, &str)] = &[
         "the refresh token presented is the credential, with a DPoP proof from the key it is bound to; each one is spent by its exchange",
     ),
     (
-        "tenzro_rotateIdentityToPq",
-        "rotates only with the current root key's signature and the new key's own proof",
+        "tenzro_rotateIdentityKey",
+        "rotates only with the root key's signature, the enrolled ML-DSA key's once there is one, and the new key's own proof",
     ),
     (
         "tenzro_submitTrustRecord",
@@ -890,7 +890,7 @@ pub const OPEN_WRITE_IDENTITY: &[(&str, IdentityCover)] = &[
     ("tenzro_redeemSealedDelivery", IdentityCover::ActorProof),
     ("tenzro_refreshToken", IdentityCover::ActorProof),
     ("tenzro_requestDeviceCode", IdentityCover::Stateless),
-    ("tenzro_rotateIdentityToPq", IdentityCover::ActorProof),
+    ("tenzro_rotateIdentityKey", IdentityCover::ActorProof),
     ("tenzro_sendRawTransaction", IdentityCover::Mempool),
     ("tenzro_sendZkProof", IdentityCover::Stateless),
     ("tenzro_sponsoredInference", IdentityCover::ActorProof),
@@ -1124,7 +1124,7 @@ mod tests {
     fn known_gates_land_where_they_should() {
         assert_eq!(gate_class("tenzro_setAccessPolicy"), Some(GateClass::Admin));
         assert_eq!(gate_class("eth_blockNumber"), Some(GateClass::Open));
-        assert_ne!(gate_class("tenzro_enrollPasskey"), Some(GateClass::Admin));
+        assert_ne!(gate_class("tenzro_enrollAccountKey"), Some(GateClass::Admin));
         assert_eq!(gate_class("tenzro_pairDevice"), Some(GateClass::Owner));
         assert_eq!(gate_class("tenzro_unpairDevice"), Some(GateClass::Admin));
         assert!(is_classified("eth_blockNumber"));
@@ -1486,7 +1486,7 @@ mod tests {
         "tenant_did(",
         "acting_agent(",
         "verify(&",
-        "verify_composite(",
+        "verify_account_signature(",
         "approve_withdrawal(",
         "update_channel(",
         "PaymentExpectation::Resource",
@@ -1499,7 +1499,7 @@ mod tests {
     fn handler_sources() -> String {
         [
             include_str!("rpc.rs"),
-            include_str!("passkey_rpc.rs"),
+            include_str!("custody_rpc.rs"),
             include_str!("machine_access.rs"),
             include_str!("moe.rs"),
             include_str!("rpc_integrations.rs"),

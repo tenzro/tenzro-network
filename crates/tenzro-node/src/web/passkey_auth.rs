@@ -7,7 +7,7 @@
 //! session's challenge and posts the ceremony outcome back, and the CLI
 //! polls `tenzro_getPasskeySession` until the session is terminal.
 //!
-//! Three endpoints on the public Web API (port 8080):
+//! Endpoints on the public Web API (port 8080):
 //!
 //! - `GET  /auth/passkey` — HTML+JS ceremony page. Reads the session id
 //!   from the `session` query parameter client-side. When the query
@@ -20,10 +20,16 @@
 //!   other devices learn the outcome.
 //! - `GET  /auth/passkey/session/:id` — ceremony parameters for the page:
 //!   kind and challenge.
+//! - `GET  /auth/passkey/pq.js` — the key module the page derives and signs with.
+//! - `POST /auth/passkey/session/:id/challenge` — the enrolment challenge the
+//!   page's new keys sign.
 //! - `POST /auth/passkey/session/:id/complete` — accepts the browser
-//!   payload and drives `passkey_rpc::complete_passkey_session`, which
+//!   payload and drives `custody_rpc::complete_passkey_session`, which
 //!   claims the session single-use and executes the underlying
-//!   enroll handler.
+//!   enrol handler. The payload carries the ML-DSA-65 and SLH-DSA public
+//!   keys of the account and their signatures over the enrolment challenge;
+//!   the passkey registers the credential that unlocks those keys and
+//!   authorises nothing itself.
 //!
 //! The session id itself is the capability: 32 random bytes, 10-minute
 //! TTL, single-use claim — the same trust model as an OAuth device code.
@@ -110,12 +116,83 @@ pub async fn session_complete(
     let Some(node) = state.node.as_ref() else {
         return node_unavailable();
     };
-    match crate::passkey_rpc::complete_passkey_session(node, &session_id, payload).await {
+    match crate::custody_rpc::complete_passkey_session(node, &session_id, payload).await {
         Ok(result) => (
             StatusCode::OK,
             Json(json!({ "status": "completed", "result": result })),
         )
             .into_response(),
+        Err(e) => rpc_error_response(e),
+    }
+}
+
+/// The browser's key module: derives the account keys from the passkey's PRF
+/// output and signs the enrolment challenge. Built from
+/// `web-src/passkey-pq` (`npm run build`).
+const PASSKEY_PQ_JS: &str = include_str!("../../res/web/passkey_pq.js");
+
+/// `GET /auth/passkey/pq.js`.
+pub async fn pq_script() -> Response {
+    (
+        StatusCode::OK,
+        [
+            ("content-type", "text/javascript; charset=utf-8"),
+            ("cache-control", "no-cache"),
+        ],
+        PASSKEY_PQ_JS,
+    )
+        .into_response()
+}
+
+/// `POST /auth/passkey/session/:id/challenge` — the digest the page's new
+/// account keys must sign to be enrolled. Only a pending session may ask, and
+/// only for the `enroll_key` operation over the key and credential it names.
+pub async fn session_challenge(
+    State(state): State<Arc<WebState>>,
+    Path(session_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(node) = state.node.as_ref() else {
+        return node_unavailable();
+    };
+    let Some(store) = node.passkey_sessions() else {
+        return node_unavailable();
+    };
+    match store.get(&session_id) {
+        Ok(Some(s)) if s.status == crate::custody_rpc::AuthSessionStatus::Pending => {}
+        Ok(Some(_)) => {
+            return rpc_error_response(JsonRpcError {
+                code: -32602,
+                message: "auth session is not pending".to_string(),
+                data: None,
+            });
+        }
+        Ok(None) => {
+            return rpc_error_response(JsonRpcError {
+                code: -32404,
+                message: "Unknown or swept auth session".to_string(),
+                data: None,
+            });
+        }
+        Err(e) => return rpc_error_response(e),
+    }
+    let field = |key: &str| body.get(key).and_then(Value::as_str).map(str::to_string);
+    let (Some(account), Some(credential)) =
+        (field("account_public_key_hex"), field("credential_id_hex"))
+    else {
+        return rpc_error_response(JsonRpcError {
+            code: -32602,
+            message: "account_public_key_hex and credential_id_hex are required".to_string(),
+            data: None,
+        });
+    };
+    let params = json!({
+        "account_address": account,
+        "operation": "enroll_key",
+        "target_hex": credential,
+    });
+    match crate::custody_rpc::handle_create_custody_challenge(node, Some(params)).await {
+        Ok(result) => (StatusCode::OK, Json(result)).into_response(),
         Err(e) => rpc_error_response(e),
     }
 }
@@ -144,8 +221,8 @@ pub async fn passkey_page(
         let configured = state
             .node
             .as_ref()
-            .and_then(|node| node.webauthn_validator())
-            .and_then(|v| match v.relying_party() {
+            .and_then(|node| node.login_relying_party())
+            .and_then(|rp| match rp {
                 tenzro_crypto::webauthn::WebAuthnRelyingParty::RegistrableDomain {
                     rp_id, ..
                 } => Some(rp_id.clone()),
@@ -294,6 +371,7 @@ const PASSKEY_PAGE_HTML: &str = r#"<!doctype html>
   <!--QR-->
 </div>
 <!--RPID-->
+<script src="/auth/passkey/pq.js"></script>
 <script>
 (() => {
   const $ = (id) => document.getElementById(id);
@@ -329,42 +407,77 @@ const PASSKEY_PAGE_HTML: &str = r#"<!doctype html>
 
   const infoUrl = `/auth/passkey/session/${encodeURIComponent(sessionId)}`;
 
-  const extractP256 = (cred) => {
-    // response.getPublicKey() returns SPKI DER; the SEC1 point is the
-    // trailing 65 bytes and must start with 0x04 (uncompressed).
-    const spki = new Uint8Array(cred.response.getPublicKey());
-    const sec1 = spki.slice(spki.length - 65);
-    if (sec1[0] !== 0x04) throw new Error('unexpected public-key encoding (want uncompressed P-256)');
-    return bytesToHex(sec1);
-  };
-
   const run = async (info) => {
+    const Pq = window.TenzroPq;
+    if (!Pq) throw new Error('the key module did not load; reload the page');
     const challenge = b64urlToBytes(info.challenge_b64);
-    if (info.kind === 'enroll') {
-      const name = info.display_name || 'Tenzro account';
-      const opts = {
-        challenge,
-        rp: RP_ID ? { name: 'Tenzro', id: RP_ID } : { name: 'Tenzro' },
-        user: {
-          id: hexToBytes(info.session_id).slice(0, 16),
-          name,
-          displayName: name,
+    if (info.kind !== 'enroll') throw new Error(`unsupported session kind ${info.kind}`);
+    const name = info.display_name || 'Tenzro account';
+    const label = Pq.ACCOUNT_KEY_LABEL;
+    const prfSalt = Pq.prfSalt(label);
+    const opts = {
+      challenge,
+      rp: RP_ID ? { name: 'Tenzro', id: RP_ID } : { name: 'Tenzro' },
+      user: {
+        id: hexToBytes(info.session_id).slice(0, 16),
+        name,
+        displayName: name,
+      },
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+      authenticatorSelection: { residentKey: 'preferred', userVerification: 'required' },
+      extensions: { prf: { eval: { first: prfSalt } } },
+      timeout: 120000,
+    };
+    const cred = await navigator.credentials.create({ publicKey: opts });
+    // The passkey only unlocks the account keys: its PRF output is the secret
+    // they derive from. Some authenticators answer the PRF at creation, the
+    // rest at the first assertion.
+    let prf = (cred.getClientExtensionResults().prf || {}).results;
+    if (!prf || !prf.first) {
+      msg('Unlock the passkey once more to derive your account keys…');
+      const assertion = await navigator.credentials.get({
+        publicKey: {
+          challenge: crypto.getRandomValues(new Uint8Array(32)),
+          ...(RP_ID ? { rpId: RP_ID } : {}),
+          allowCredentials: [{ type: 'public-key', id: cred.rawId }],
+          userVerification: 'required',
+          extensions: { prf: { eval: { first: prfSalt } } },
+          timeout: 120000,
         },
-        pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
-        authenticatorSelection: { residentKey: 'preferred', userVerification: 'required' },
-        timeout: 120000,
-      };
-      const cred = await navigator.credentials.create({ publicKey: opts });
-      const out = {
-        credential_id_hex: bytesToHex(cred.rawId),
-        passkey_public_key_hex: extractP256(cred),
-        // The node reads the credential's AAGUID and backup flags from it.
-        registration_authenticator_data_hex: bytesToHex(cred.response.getAuthenticatorData()),
-      };
-      return out;
+      });
+      prf = (assertion.getClientExtensionResults().prf || {}).results;
     }
-    throw new Error(`unsupported session kind ${info.kind}`);
-  };
+    if (!prf || !prf.first) {
+      throw new Error('This passkey cannot unlock Tenzro keys: it has no PRF support. Use another passkey or device.');
+    }
+    const keys = Pq.deriveAccountKeys(new Uint8Array(prf.first), label);
+    const credentialIdHex = bytesToHex(cred.rawId);
+    const accountKeyHex = Pq.toHex(keys.mlDsaPublicKey);
+    // Proof that this page holds both keys: the node issues a challenge for
+    // them and both sign it.
+    const ch = await fetch(`${infoUrl}/challenge`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        account_public_key_hex: accountKeyHex,
+        credential_id_hex: credentialIdHex,
+      }),
+    });
+    const chBody = await ch.json();
+    if (!ch.ok) throw new Error(chBody.error || `challenge failed (${ch.status})`);
+    const signature = Pq.signChallenge(keys, hexToBytes(chBody.challenge_hex));
+    return {
+      credential_id_hex: credentialIdHex,
+      account_public_key_hex: accountKeyHex,
+      slh_dsa_public_key_hex: Pq.toHex(keys.slhDsaPublicKey),
+      authorization: {
+        challenge_id: chBody.challenge_id,
+        credential_id_hex: credentialIdHex,
+        signature,
+      },
+      // The node reads the credential's AAGUID and backup flags from it.
+      registration_authenticator_data_hex: bytesToHex(cred.response.getAuthenticatorData()),
+    };
   };
 
   // Another device (a phone that scanned the QR) may complete the

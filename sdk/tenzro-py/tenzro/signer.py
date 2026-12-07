@@ -2,14 +2,15 @@
 
 The optional native module ``tenzro_device_key`` (``pip install
 tenzro[device]``, built from ``sdk/tenzro-py/native``) drives the TPM 2.0
-(Linux ``/dev/tpmrm0``, Windows TBS) or the Apple Secure Enclave. It reads the
-public key, signs a 32-byte digest, and attests; it cannot import or export a
-key. On a machine with neither, :func:`open_hardware_signer` raises
+(Linux ``/dev/tpmrm0``, Windows TBS) or the Apple Secure Enclave. Its
+``AccountKey`` is the ML-DSA-65 key that signs as Tenzro authority. Its
+``DeviceKey`` is the hardware P-256 key, used only for attestation evidence
+and for ES256 in external protocols (DPoP, HTTP message signatures); nothing
+it signs is Tenzro authority. Neither exports a private key. On a machine
+with neither a TPM nor a Secure Enclave, :func:`open_hardware_signer` raises
 :class:`NoHardwareSigner`. There is no software key.
 
-A passkey signs in a browser; a Python caller holding a passkey assertion
-passes it as :class:`tenzro.wallet.WebAuthnAssertion` from its own
-:class:`tenzro.wallet.HybridSigner`.
+A passkey is a login and unlock device in a browser; it is not a signer here.
 """
 
 from __future__ import annotations
@@ -23,6 +24,8 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
+from .wallet import SIGNATURE_PREFIX, AccountSignatureLegs
+
 NO_HARDWARE = (
     "no hardware signer is available: Python needs the tenzro_device_key module "
     "(pip install tenzro[device]) and a TPM 2.0 or Secure Enclave; there is no software key"
@@ -35,9 +38,12 @@ class NoHardwareSigner(RuntimeError):
 
 @dataclass(frozen=True)
 class HardwareAttestation:
+    """Attestation evidence from the key's hardware, in the vendor's own format (a TPM quote, an
+    enclave binding). It is evidence about the P-256 device key, not authority."""
+
     backend: str
     evidence: bytes
-    #: Uncompressed SEC1 public key (65 bytes).
+    #: Uncompressed SEC1 P-256 public key (65 bytes) the evidence is about.
     public_key: bytes
 
 
@@ -56,57 +62,62 @@ def platform_backend() -> str | None:
 
 
 class DeviceKeySigner:
-    """A :class:`tenzro.wallet.HybridSigner` whose P-256 key lives in this machine's TPM or Secure Enclave.
+    """An :class:`tenzro.wallet.AccountSigner` over this machine's TPM or Secure Enclave.
 
-    The native binding exposes no ML-DSA-65 key, so the post-quantum leg is
-    absent; the node refuses the signature for an account that enrolled one.
+    The ML-DSA-65 ``AccountKey`` signs as authority. The P-256 ``DeviceKey`` gives attestation
+    evidence and ES256 signatures for external protocols only. The hardware key has no SLH-DSA
+    key, so :meth:`slh_dsa_public_key` is ``None``.
     """
 
-    def __init__(self, key: Any):
-        self._key = key
+    def __init__(self, account: Any, device: Any):
+        self._account = account
+        self._device = device
 
     @property
     def backend(self) -> str:
-        return self._key.backend
+        return self._device.backend
 
     @property
     def label(self) -> str:
-        return self._key.label
+        return self._device.label
 
-    def public_key(self) -> bytes:
-        """Uncompressed SEC1 P-256 public key (65 bytes)."""
-        return bytes(self._key.public_key())
+    def ml_dsa_public_key(self) -> bytes:
+        """The ML-DSA-65 verifying key (1952 bytes) that names the account."""
+        return bytes(self._account.public_key())
 
-    def p256_public_key(self) -> bytes:
-        """The P-256 public key as ``x || y`` (64 bytes); it names the account."""
-        return self.public_key()[1:65]
-
-    def ml_dsa_public_key(self) -> bytes | None:
+    def slh_dsa_public_key(self) -> bytes | None:
         return None
 
-    def sign_digest(self, digest: bytes) -> bytes:
-        """ECDSA P-256 over a 32-byte digest: raw low-S ``r || s``."""
-        if len(digest) != 32:
-            raise ValueError(f"expected a 32-byte digest, got {len(digest)} bytes")
-        return bytes(self._key.sign_digest(bytes(digest)))
+    def sign(self, m_prime: bytes) -> AccountSignatureLegs:
+        """The ML-DSA-65 signature over the message representative ``m_prime``; no SLH-DSA leg."""
+        return AccountSignatureLegs(ml_dsa=bytes(self._account.sign(bytes(m_prime))))
 
-    def sign_composite(self, m_prime: bytes) -> tuple[bytes, bytes | None]:
-        """The P-256 leg over ``SHA-256(m_prime)``; no ML-DSA-65 leg."""
-        return self.sign_digest(hashlib.sha256(m_prime).digest()), None
+    def external_public_key(self) -> bytes:
+        """The hardware P-256 public key as ``x || y`` (64 bytes), for external protocols (DPoP,
+        HTTP message signatures). It is not a Tenzro account key."""
+        return bytes(self._device.public_key())[1:65]
+
+    def external_public_key_jwk(self) -> dict[str, str]:
+        """The hardware P-256 public key as a JWK, for DPoP proofs and DID documents."""
+        pk = bytes(self._device.public_key())
+        return {"kty": "EC", "crv": "P-256", "x": _b64url(pk[1:33]), "y": _b64url(pk[33:65])}
+
+    def sign_external(self, data: bytes) -> bytes:
+        """ES256 over ``data`` for an external protocol that fixes that format: raw low-S
+        ``r || s`` over ``SHA-256(data)``. It is never Tenzro authority: ``data`` that begins with
+        the Tenzro signature prefix is refused."""
+        if bytes(data).startswith(SIGNATURE_PREFIX):
+            raise ValueError("a Tenzro message representative is signed with the ML-DSA-65 key, not the P-256 device key")
+        return bytes(self._device.sign_digest(hashlib.sha256(data).digest()))
 
     def attest(self) -> HardwareAttestation:
-        backend, evidence, public_key = self._key.attest()
+        backend, evidence, public_key = self._device.attest()
         return HardwareAttestation(backend=backend, evidence=bytes(evidence), public_key=bytes(public_key))
 
     def describe(self) -> dict[str, str]:
         if self.backend == "secure-enclave":
             return {"kind": "tee", "backend": "apple-secure-enclave"}
         return {"kind": "tee", "backend": "windows-tpm" if sys.platform == "win32" else "linux-tpm"}
-
-    def public_key_jwk(self) -> dict[str, str]:
-        """The P-256 public key as a JWK, for DPoP and DID documents."""
-        pk = self.public_key()
-        return {"kty": "EC", "crv": "P-256", "x": _b64url(pk[1:33]), "y": _b64url(pk[33:65])}
 
 
 def set_key_namespace(namespace: str) -> None:
@@ -130,7 +141,7 @@ def open_hardware_signer(label: str) -> DeviceKeySigner:
     if native is None or native.platform_backend() is None:
         raise NoHardwareSigner(NO_HARDWARE)
     try:
-        return DeviceKeySigner(native.DeviceKey.open(label))
+        return DeviceKeySigner(native.AccountKey.open(label), native.DeviceKey.open(label))
     except Exception as e:  # the binding raises with the hardware's reason
         raise NoHardwareSigner(str(e)) from e
 
@@ -140,7 +151,7 @@ def _b64url(b: bytes) -> str:
 
 
 def jwk_thumbprint(jwk: dict[str, str]) -> str:
-    """RFC 7638 thumbprint of a P-256 JWK."""
+    """RFC 7638 thumbprint of a P-256 JWK (external protocol: DPoP)."""
     canonical = json.dumps(
         {"crv": jwk["crv"], "kty": jwk["kty"], "x": jwk["x"], "y": jwk["y"]}, separators=(",", ":"), sort_keys=True
     )
@@ -148,11 +159,12 @@ def jwk_thumbprint(jwk: dict[str, str]) -> str:
 
 
 class HardwareDpopProver:
-    """Mints ES256 DPoP proofs (RFC 9449) with a hardware P-256 key."""
+    """Mints ES256 DPoP proofs (RFC 9449) with the hardware P-256 device key. DPoP is an external
+    protocol that fixes ES256; the proof is not Tenzro authority."""
 
     def __init__(self, signer: DeviceKeySigner):
         self._signer = signer
-        self._jwk = signer.public_key_jwk()
+        self._jwk = signer.external_public_key_jwk()
 
     def jkt(self) -> str:
         return jwk_thumbprint(self._jwk)
@@ -171,5 +183,5 @@ class HardwareDpopProver:
             + "."
             + _b64url(json.dumps(payload, separators=(",", ":")).encode())
         )
-        signature = self._signer.sign_digest(hashlib.sha256(signing_input.encode()).digest())
+        signature = self._signer.sign_external(signing_input.encode())
         return signing_input + "." + _b64url(signature)

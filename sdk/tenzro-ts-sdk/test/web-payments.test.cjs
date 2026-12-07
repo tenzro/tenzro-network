@@ -97,7 +97,7 @@ test("an agent is asked to pay and nothing runs before it does", async () => {
   assert.equal(h.served(), 0);
   const required = JSON.parse(web.decodeHeaderText(res.headers.get("PAYMENT-REQUIRED")));
   assert.equal(required.x402Version, 2);
-  assert.deepEqual(required.accepts.map((r) => r.scheme), ["batch-settlement", "tenzro-hybrid"]);
+  assert.deepEqual(required.accepts.map((r) => r.scheme), ["batch-settlement", "tenzro-mldsa65"]);
   for (const r of required.accepts) {
     assert.equal(r.amount, "2000000");
     assert.equal(r.network, "tenzro:1337");

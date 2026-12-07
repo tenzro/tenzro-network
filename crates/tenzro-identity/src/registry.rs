@@ -5,16 +5,14 @@
 
 use crate::did::TenzroDid;
 use crate::error::{IdentityError, Result};
-use crate::identity::{
-    IdentityData, IdentityStatus, KeyPurpose, PublicKeyInfo, RevocationEntry, TenzroIdentity,
-};
+use crate::identity::{IdentityData, IdentityStatus, RevocationEntry, TenzroIdentity};
 use crate::wallet_binding::{WalletBinder, WalletBinding};
 use chrono::Utc;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tenzro_crypto::composite::CompositePublicKey;
+use tenzro_crypto::account_signature::AccountPublicKey;
 use tenzro_storage::kv::{CF_IDENTITIES, KvStore};
 use tenzro_types::fees::ServiceFeeSchedule;
 use tenzro_types::identity::{IdentityType as TenzroIdentityType, KycTier};
@@ -144,32 +142,17 @@ pub struct IdentityRegistry {
     kyc_resolver: Option<Arc<dyn KycResolver>>,
 }
 
-/// The key set an identity inherits from the wallet binding that created it.
-///
-/// `key-1` is the binding's own classical key, good for both authenticating as
-/// the identity and signing statements under it.
-///
-/// The single P-256 key (`key-1`) authenticates as the identity and signs
-/// what it asserts (reserve attestations among them), as a composite
-/// signature from the hardware that holds it.
-fn binding_public_keys(binding: &WalletBinding) -> Vec<PublicKeyInfo> {
-    vec![PublicKeyInfo {
-        key_id: "key-1".to_string(),
-        key_type: "P-256".to_string(),
-        public_key: binding.public_key.clone(),
-        purposes: vec![KeyPurpose::Authentication, KeyPurpose::AssertionMethod],
-    }]
-}
-
-/// The wallet key of a passkey or TPM / Secure Enclave P-256 public key, given
-/// as `x || y` or as the SEC1 uncompressed point.
-fn wallet_key(p256: &[u8]) -> Result<CompositePublicKey> {
-    let xy = match p256 {
-        [0x04, rest @ ..] if rest.len() == 64 => rest,
-        _ => p256,
-    };
-    CompositePublicKey::new(xy.to_vec(), None)
-        .map_err(|e| IdentityError::WalletError(format!("not a P-256 hardware key: {e}")))
+/// Refuses a key that cannot root an identity. The key of an identity root (a
+/// human, an autonomous machine) is ML-DSA-65 with an SLH-DSA-SHAKE-192s key
+/// beside it, and both sign its registration and its rotations.
+fn root_key(key: &AccountPublicKey) -> Result<()> {
+    if key.slh_dsa.is_none() {
+        return Err(IdentityError::PermissionDenied(
+            "an identity root's key is ML-DSA-65 with an SLH-DSA-SHAKE-192s key: the SLH-DSA              key is missing"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 impl IdentityRegistry {
@@ -417,18 +400,13 @@ impl IdentityRegistry {
         self
     }
 
-    /// Whether `identity`'s DID provably belongs to its keys: the DID derives
-    /// from one of its public keys, or it derives from a TPM attestation key
-    /// whose recorded quote the evidence verifier accepts. The check every
-    /// record must pass before it is trusted.
+    /// Whether `identity`'s DID provably belongs to its key: the DID derives
+    /// from the ML-DSA-65 key the identity was registered with, or it derives
+    /// from a TPM attestation key whose recorded quote the evidence verifier
+    /// accepts. The check every record must pass before it is trusted.
     pub fn binding_holds(&self, identity: &TenzroIdentity) -> bool {
         use tenzro_types::did_derivation::did_derives_from_key;
-        let did = identity.did.to_string();
-        if identity
-            .public_keys
-            .iter()
-            .any(|k| did_derives_from_key(&did, &k.public_key))
-        {
+        if did_derives_from_key(&identity.did.to_string(), identity.inception_key()) {
             return true;
         }
         self.evidence_verifier
@@ -436,19 +414,18 @@ impl IdentityRegistry {
             .is_some_and(|verify| verify(identity))
     }
 
-    /// Apply a signed post-quantum rotation: from now on `rotation.new_pq_key`
-    /// governs the identity, and its DID is unchanged.
+    /// Apply a signed key rotation: `rotation.new_key` becomes the
+    /// identity's key, and its DID is unchanged.
     ///
-    /// The governing key is the identity's root key until the first rotation
-    /// and the last installed ML-DSA key after it (see
-    /// [`crate::pq_rotation`]). The new key is added as `pq-1` for
-    /// authentication and assertion, and the identity's post-quantum
-    /// verifying key becomes it.
-    pub fn apply_pq_rotation(
+    /// The key in force signs the rotation with both its legs and the new
+    /// key proves possession with both of its own (see
+    /// [`crate::key_rotation`]). Only an identity root rotates: an identity
+    /// with no SLH-DSA key is refused.
+    pub fn apply_key_rotation(
         &self,
-        rotation: &crate::pq_rotation::PqRotation,
+        rotation: &crate::key_rotation::KeyRotation,
     ) -> Result<TenzroIdentity> {
-        use crate::pq_rotation::{Authority, META_PQ_AUTHORITY, META_PQ_BACKEND, META_PQ_SEQUENCE};
+        use crate::key_rotation::KeyRotationRecord;
         let mut entry = self
             .identities
             .get_mut(&rotation.did)
@@ -457,50 +434,27 @@ impl IdentityRegistry {
         if !identity.is_active() {
             return Err(IdentityError::NotActive(rotation.did.clone()));
         }
-        let last_sequence: u64 = identity
-            .metadata
-            .get(META_PQ_SEQUENCE)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let authority_key = identity
-            .metadata
-            .get(META_PQ_AUTHORITY)
-            .and_then(|h| hex::decode(h).ok());
-        let root_key = identity
-            .public_keys
-            .first()
-            .map(|k| k.public_key.clone())
-            .unwrap_or_default();
-        let authority = match authority_key.as_deref() {
-            Some(pq) => crate::pq_rotation::Authority::PqKey(pq),
-            None => Authority::RootKey(&root_key),
-        };
-        rotation.verify(authority, last_sequence)?;
+        let key_in_force = identity.account_key().ok_or_else(|| {
+            IdentityError::PermissionDenied(
+                "key rotation refused: the identity has no key".to_string(),
+            )
+        })?;
+        let last_sequence = identity.key_rotation.as_ref().map_or(0, |r| r.sequence);
+        rotation.verify(&key_in_force, last_sequence)?;
 
-        identity.public_keys.retain(|k| k.key_id != "pq-1");
-        identity.public_keys.push(PublicKeyInfo {
-            key_id: "pq-1".to_string(),
-            key_type: "ML-DSA-65".to_string(),
-            public_key: rotation.new_pq_key.clone(),
-            purposes: vec![KeyPurpose::Authentication, KeyPurpose::AssertionMethod],
+        let inception_key = identity.inception_key().to_vec();
+        identity.ml_dsa_key = rotation.new_key.ml_dsa.clone();
+        identity.slh_dsa_key = rotation.new_key.slh_dsa.clone().unwrap_or_default();
+        identity.key_rotation = Some(KeyRotationRecord {
+            sequence: rotation.sequence,
+            backend: rotation.backend,
+            inception_key,
         });
-        identity.pq_verifying_key = rotation.new_pq_key.clone();
-        identity.metadata.insert(
-            META_PQ_AUTHORITY.to_string(),
-            hex::encode(&rotation.new_pq_key),
-        );
-        identity
-            .metadata
-            .insert(META_PQ_SEQUENCE.to_string(), rotation.sequence.to_string());
-        identity.metadata.insert(
-            META_PQ_BACKEND.to_string(),
-            rotation.backend.as_str().to_string(),
-        );
         identity.updated_at = Utc::now();
         let updated = identity.clone();
         drop(entry);
         self.persist_identity(&rotation.did, &updated);
-        info!(did = %rotation.did, sequence = rotation.sequence, backend = rotation.backend.as_str(), "identity governed by a post-quantum key");
+        info!(did = %rotation.did, sequence = rotation.sequence, backend = rotation.backend.as_str(), "identity key rotated");
         Ok(updated)
     }
 
@@ -701,39 +655,32 @@ impl IdentityRegistry {
     /// Creates a human DID, optionally provisions a wallet, and stores
     /// the identity in the registry. Returns both the identity and the
     /// registration fee required.
-    /// A human identity is rooted in a passkey, so `passkey_credential_id` is
-    /// required alongside its public key. Both come from the WebAuthn ceremony;
-    /// the private half never leaves the authenticator.
+    /// The identity is the person's key: `key` is their ML-DSA-65 key with its
+    /// SLH-DSA key, and the DID derives from the ML-DSA-65 key.
+    /// `passkey_credential_id` names the passkey that unlocks that key on the
+    /// person's device. It is a login factor recorded on the wallet, never
+    /// the identity's authority.
     pub async fn prepare_human(
         &self,
         passkey_credential_id: Vec<u8>,
-        public_key: Vec<u8>,
+        key: AccountPublicKey,
         display_name: String,
     ) -> Result<PendingRegistration> {
-        // The identity is the passkey: derive the DID from the credential key so
-        // the same authenticator always resolves to the same identity.
-        let did = TenzroDid::from_passkey(&public_key);
+        root_key(&key)?;
+        let did = TenzroDid::from_human_key(&key.ml_dsa);
         let did_string = did.to_string();
 
-        let (wallet_address, wallet_id, pq_verifying_key) = self
+        let (wallet_address, wallet_id) = self
             .provision_or_default(
                 &did_string,
-                tenzro_wallet::WalletIdentity::human(
-                    passkey_credential_id.clone(),
-                    wallet_key(&public_key)?,
-                )
+                tenzro_wallet::WalletIdentity::human(passkey_credential_id.clone(), key.clone())
                 .map_err(|e| IdentityError::WalletError(e.to_string()))?,
             )
             .await?;
 
         let identity = TenzroIdentity {
             did,
-            public_keys: vec![PublicKeyInfo {
-                key_id: "key-1".to_string(),
-                key_type: "P-256".to_string(),
-                public_key,
-                purposes: vec![KeyPurpose::Authentication, KeyPurpose::AssertionMethod],
-            }],
+            public_keys: Vec::new(),
             identity_data: IdentityData::Human {
                 display_name: display_name.clone(),
                 controlled_machines: Vec::new(),
@@ -741,7 +688,9 @@ impl IdentityRegistry {
             status: IdentityStatus::Active,
             wallet_address,
             wallet_id,
-            pq_verifying_key,
+            ml_dsa_key: key.ml_dsa.clone(),
+            slh_dsa_key: key.slh_dsa.clone().unwrap_or_default(),
+            key_rotation: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             metadata: HashMap::new(),
@@ -765,42 +714,39 @@ impl IdentityRegistry {
     }
 
     /// Registers a human identity by provisioning the wallet through the
-    /// configured `WalletBinder`, then using that wallet's classical public
-    /// key as the identity's `public_keys[0]`.
+    /// configured `WalletBinder`.
     ///
-    /// This is the production onboarding path used by `tenzro_onboardHuman`,
-    /// `tenzro_participate`, and the desktop Setup flow: a single identity-bound wallet
-    /// is provisioned in the shared `WalletService`, its `wallet_id` is
-    /// stored on the identity, and the same keypair signs both at the
-    /// authentication layer (key purposes Authentication + AssertionMethod)
-    /// and at the wallet-mediated transaction layer. The auth-mediated
-    /// signing path (`AuthEngine::resolve_authority` →
-    /// `find_wallet_id_for_did`) returns the same `wallet_id` that the
-    /// onboarding response carried, so signing succeeds immediately.
+    /// This is the onboarding path of `tenzro_onboardHuman`,
+    /// `tenzro_participate` and the desktop Setup flow: one identity-bound
+    /// wallet is provisioned in the shared `WalletService` and its
+    /// `wallet_id` is stored on the identity, so the auth-mediated signing
+    /// path (`AuthEngine::resolve_authority` → `find_wallet_id_for_did`)
+    /// returns the `wallet_id` the onboarding response carried.
     ///
     /// Returns `IdentityError::WalletError("no wallet binder configured")`
     /// if called on a registry without a binder — production node startup
     /// must wire one via `with_wallet_binder_arc`.
-    /// A **human** identity is rooted in a passkey, so the credential and its
-    /// public key are required. They are not optional and there is no path that
-    /// omits them: a human wallet whose signing key was minted by the service
-    /// would be custodial, and one with no credential could never be
-    /// authenticated by the person it belongs to.
     ///
-    /// Machines do not use this path — they root in a TPM or Secure Enclave;
-    /// see `tenzro_wallet::WalletIdentity::machine`.
+    /// `key` is the person's ML-DSA-65 key with its SLH-DSA key; the DID
+    /// derives from the ML-DSA-65 key and the person's device holds the
+    /// signing keys, so the wallet is never custodial.
+    /// `passkey_credential_id` names the passkey that unlocks them: a login
+    /// factor, never the identity's authority.
+    ///
+    /// Machines do not use this path; see
+    /// `tenzro_wallet::WalletIdentity::machine`.
     pub async fn register_human_via_binder(
         &self,
         passkey_credential_id: Vec<u8>,
-        passkey_public_key: Vec<u8>,
+        key: AccountPublicKey,
         display_name: String,
     ) -> Result<RegistrationResult> {
-        // The identity is the passkey: derive the DID from the credential key so
-        // the same authenticator always resolves to the same identity, even
-        // after a remove-and-re-enrol.
-        let did = TenzroDid::from_passkey(&passkey_public_key);
+        root_key(&key)?;
+        // The identity is the key: the same key always resolves to the same
+        // identity, even after a remove-and-re-enrol.
+        let did = TenzroDid::from_human_key(&key.ml_dsa);
         let did_string = did.to_string();
-        // One passkey, one identity: registering it again would provision a
+        // One key, one identity: registering it again would provision a
         // second wallet and replace the identity that already holds this DID.
         if self.identities.contains_key(&did_string) {
             return Err(IdentityError::AlreadyExists(did_string));
@@ -810,16 +756,13 @@ impl IdentityRegistry {
             .wallet_binder
             .as_ref()
             .ok_or_else(|| IdentityError::WalletError("no wallet binder configured".to_string()))?;
-        let identity = tenzro_wallet::WalletIdentity::human(
-            passkey_credential_id,
-            wallet_key(&passkey_public_key)?,
-        )
-        .map_err(|e| IdentityError::WalletError(e.to_string()))?;
+        let identity = tenzro_wallet::WalletIdentity::human(passkey_credential_id, key.clone())
+            .map_err(|e| IdentityError::WalletError(e.to_string()))?;
         let binding = binder.provision_wallet(&did_string, identity).await?;
 
         let identity = TenzroIdentity {
             did,
-            public_keys: binding_public_keys(&binding),
+            public_keys: Vec::new(),
             identity_data: IdentityData::Human {
                 display_name: display_name.clone(),
                 controlled_machines: Vec::new(),
@@ -827,7 +770,9 @@ impl IdentityRegistry {
             status: IdentityStatus::Active,
             wallet_address: binding.address,
             wallet_id: binding.wallet_id,
-            pq_verifying_key: binding.pq_verifying_key,
+            ml_dsa_key: key.ml_dsa.clone(),
+            slh_dsa_key: key.slh_dsa.clone().unwrap_or_default(),
+            key_rotation: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             metadata: HashMap::new(),
@@ -854,47 +799,48 @@ impl IdentityRegistry {
     /// (device-ceremony self-custody path). Mirror of
     /// [`Self::register_autonomous_machine_with_binding`] for the human class.
     ///
-    /// The caller (node RPC) has already run a device ceremony — a passkey /
-    /// WebAuthn enrollment plus, on TEE-equipped hardware, a sealed key
-    /// derivation — and provisioned a watch-only [`Wallet`] whose address /
-    /// classical pubkey / ML-DSA-65 vk come from device- or
+    /// The caller (node RPC) has already run a device ceremony and provisioned
+    /// a watch-only [`Wallet`] whose address and keys come from device- or
     /// enclave-held material. No wallet is provisioned inside this method: the
     /// binder is not invoked and no server-side share reconstruction occurs.
     /// Signatures are minted by the client-bound signer against the same
     /// `wallet_id`.
     ///
     /// This is the self-custody option for humans. Runners without a device
-    /// ceremony continue to use [`Self::register_human_via_binder`], which
-    /// server-provisions the wallet — a permanent supported tier. Both paths
-    /// coexist; the node selects per enrollment/hardware.
+    /// ceremony use [`Self::register_human_via_binder`], which
+    /// server-provisions the wallet. Both paths coexist; the node selects per
+    /// enrollment/hardware.
     pub async fn register_human_with_binding(
         &self,
         did: TenzroDid,
         display_name: String,
         binding: WalletBinding,
     ) -> Result<RegistrationResult> {
-        // The DID must be the one the bound passkey derives; anything else
-        // would let a caller attach a passkey to someone else's identity.
-        if !did.matches_passkey(&binding.public_key) {
+        root_key(&binding.public_key)?;
+        let did_string = did.to_string();
+        let prior = self.identities.get(&did_string).map(|e| e.value().clone());
+
+        // The DID must be the one the identity's first key derives; anything
+        // else would let a caller attach a key to someone else's identity.
+        let inception_key = prior
+            .as_ref()
+            .map_or(binding.public_key.ml_dsa.as_slice(), |p| p.inception_key());
+        if !did.matches_human_key(inception_key) {
             return Err(IdentityError::PermissionDenied(
-                "the DID does not derive from the bound passkey".to_string(),
+                "the DID does not derive from the bound key".to_string(),
             ));
         }
-        let did_string = did.to_string();
-
-        // Re-enrolling the same passkey keeps what the identity accumulated:
-        // its keys, services, controlled machines,
-        // metadata and creation time. Only the wallet binding is refreshed.
-        // A different post-quantum key is refused: moving the identity's
-        // post-quantum authority is a signed rotation, not an enrolment.
-        let prior = self.identities.get(&did_string).map(|e| e.value().clone());
+        // Re-enrolling the same key keeps what the identity accumulated: its
+        // further keys, controlled machines, metadata and creation time. Only
+        // the wallet binding is refreshed. A different key is refused:
+        // replacing the identity's key is a signed rotation, not an enrolment.
         if let Some(p) = prior.as_ref()
-            && !p.pq_verifying_key.is_empty()
-            && p.pq_verifying_key != binding.pq_verifying_key
+            && (p.ml_dsa_key != binding.public_key.ml_dsa
+                || Some(&p.slh_dsa_key) != binding.public_key.slh_dsa.as_ref())
         {
             return Err(IdentityError::PermissionDenied(
-                "this identity already has a post-quantum key; replacing it needs a signed \
-                 rotation, not a re-enrolment"
+                "this identity already has a key; replacing it needs a signed rotation, not a \
+                 re-enrolment"
                     .to_string(),
             ));
         }
@@ -905,18 +851,10 @@ impl IdentityRegistry {
             }) => controlled_machines.clone(),
             _ => Vec::new(),
         };
-        let public_keys = match prior.as_ref() {
-            Some(p) => {
-                let mut keys = p.public_keys.clone();
-                for k in binding_public_keys(&binding) {
-                    if !keys.iter().any(|e| e.key_id == k.key_id) {
-                        keys.push(k);
-                    }
-                }
-                keys
-            }
-            None => binding_public_keys(&binding),
-        };
+        let public_keys = prior
+            .as_ref()
+            .map(|p| p.public_keys.clone())
+            .unwrap_or_default();
         let identity = TenzroIdentity {
             did,
             public_keys,
@@ -927,7 +865,9 @@ impl IdentityRegistry {
             status: IdentityStatus::Active,
             wallet_address: binding.address,
             wallet_id: binding.wallet_id,
-            pq_verifying_key: binding.pq_verifying_key,
+            ml_dsa_key: binding.public_key.ml_dsa.clone(),
+            slh_dsa_key: binding.public_key.slh_dsa.clone().unwrap_or_default(),
+            key_rotation: prior.as_ref().and_then(|p| p.key_rotation.clone()),
             created_at: prior
                 .as_ref()
                 .map(|p| p.created_at)
@@ -957,32 +897,31 @@ impl IdentityRegistry {
     }
 
     /// Registers a machine identity by provisioning the wallet through the
-    /// configured `WalletBinder`. The binder-provisioned wallet's classical
-    /// public key becomes the identity's `public_keys[0]`, and the binder's
-    /// `wallet_id` is what `find_wallet_id_for_did` returns later — so the
-    /// auth-mediated signing path resolves to a wallet the shared
-    /// `WalletService` can actually sign with.
+    /// configured `WalletBinder`. The binder's `wallet_id` is what
+    /// `find_wallet_id_for_did` returns later, so the auth-mediated signing
+    /// path resolves to a wallet the shared `WalletService` can sign with.
     ///
     /// Pass `controller_did = "self"` for an autonomous machine (the registry
     /// stores `controller_did = None` for self-controlled machines per the
     /// `did:tenzro:machine:<device-key-id>` convention); otherwise pass the human
     /// controller's DID.
-    /// A **machine** identity is rooted in a secure element — TPM 2.0 on
-    /// Linux/Windows, the Secure Enclave on Apple — so the device key is
-    /// required. Machines do not use passkeys: there is no person present to
-    /// satisfy an authenticator ceremony on a node.
-    ///
-    /// `machine_id` and `device_public_key` come from the hardware root; the
-    /// private half cannot be exported from it. See
+    /// `device_key` is the machine's ML-DSA-65 key, which its secure element
+    /// (TPM 2.0 on Linux/Windows, the Secure Enclave on Apple) holds or
+    /// seals; an autonomous machine is an identity root, so its key carries
+    /// an SLH-DSA key too. The TPM or Secure Enclave key that attests the
+    /// machine is evidence for that key, never the identity's authority. See
     /// `tenzro_wallet::WalletIdentity::machine` and `tenzro_secure_enclave`.
     pub async fn register_machine_via_binder(
         &self,
         controller_did: &str,
         machine_id: String,
-        device_public_key: Vec<u8>,
+        device_key: AccountPublicKey,
         capabilities: Vec<String>,
     ) -> Result<RegistrationResult> {
         let is_autonomous = controller_did == "self";
+        if is_autonomous {
+            root_key(&device_key)?;
+        }
 
         // Validate controller (skip for autonomous self-controlled machines,
         // which have none by definition — their DID is derived from the device
@@ -1013,9 +952,9 @@ impl IdentityRegistry {
         // export a key from, so the same hardware always lands on the same DID.
         // Registering twice updates one identity instead of minting a second.
         let did = if is_autonomous {
-            TenzroDid::from_device_key(&device_public_key)?
+            TenzroDid::from_device_key(&device_key.ml_dsa)?
         } else {
-            TenzroDid::delegated_machine(&controller_id, &device_public_key)?
+            TenzroDid::delegated_machine(&controller_id, &device_key.ml_dsa)?
         };
         let did_string = did.to_string();
 
@@ -1024,18 +963,13 @@ impl IdentityRegistry {
             .as_ref()
             .ok_or_else(|| IdentityError::WalletError("no wallet binder configured".to_string()))?;
         let identity =
-            tenzro_wallet::WalletIdentity::machine(machine_id, wallet_key(&device_public_key)?)
+            tenzro_wallet::WalletIdentity::machine(machine_id, device_key.clone())
                 .map_err(|e| IdentityError::WalletError(e.to_string()))?;
         let binding = binder.provision_wallet(&did_string, identity).await?;
 
         let identity = TenzroIdentity {
             did,
-            public_keys: vec![PublicKeyInfo {
-                key_id: "key-1".to_string(),
-                key_type: "P-256".to_string(),
-                public_key: binding.public_key.clone(),
-                purposes: vec![KeyPurpose::Authentication],
-            }],
+            public_keys: Vec::new(),
             identity_data: IdentityData::Machine {
                 capabilities: capabilities.clone(),
                 controller_did: if is_autonomous {
@@ -1050,7 +984,9 @@ impl IdentityRegistry {
             status: IdentityStatus::Active,
             wallet_address: binding.address,
             wallet_id: binding.wallet_id,
-            pq_verifying_key: binding.pq_verifying_key,
+            ml_dsa_key: device_key.ml_dsa.clone(),
+            slh_dsa_key: device_key.slh_dsa.clone().unwrap_or_default(),
+            key_rotation: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             metadata: HashMap::new(),
@@ -1096,7 +1032,7 @@ impl IdentityRegistry {
         })
     }
 
-    /// Registers an agent a human controller delegated with their passkey.
+    /// Registers an agent a controller delegated.
     ///
     /// The agent holds no key of its own: its DID derives from the
     /// controller's identity and the agent's name, so the same controller
@@ -1122,8 +1058,8 @@ impl IdentityRegistry {
                     controller_did, controller.status
                 )));
             }
-            // A root is a human (passkey) or an autonomous machine (its own
-            // TPM or Secure Enclave key); a delegated machine roots nothing.
+            // A root is a human or an autonomous machine; a delegated machine
+            // roots nothing.
             if !(controller.is_human()
                 || (controller.is_machine() && !controller.did.has_controller()))
             {
@@ -1154,7 +1090,9 @@ impl IdentityRegistry {
             status: IdentityStatus::Active,
             wallet_address: Address::new(wallet),
             wallet_id: format!("watch:{did_string}"),
-            pq_verifying_key: Vec::new(),
+            ml_dsa_key: Vec::new(),
+            slh_dsa_key: Vec::new(),
+            key_rotation: None,
             created_at: now,
             updated_at: now,
             metadata,
@@ -1222,7 +1160,7 @@ impl IdentityRegistry {
     pub async fn prepare_machine(
         &self,
         controller_did: &str,
-        public_key: Vec<u8>,
+        key: AccountPublicKey,
         capabilities: Vec<String>,
     ) -> Result<PendingRegistration> {
         // Validate controller exists and is active
@@ -1249,28 +1187,20 @@ impl IdentityRegistry {
             controller.did.id.clone()
         };
 
-        let did = TenzroDid::delegated_machine(&controller_id, &public_key)?;
+        let did = TenzroDid::delegated_machine(&controller_id, &key.ml_dsa)?;
         let did_string = did.to_string();
 
-        let (wallet_address, wallet_id, pq_verifying_key) = self
+        let (wallet_address, wallet_id) = self
             .provision_or_default(
                 &did_string,
-                tenzro_wallet::WalletIdentity::machine(
-                    did_string.clone(),
-                    wallet_key(&public_key)?,
-                )
+                tenzro_wallet::WalletIdentity::machine(did_string.clone(), key.clone())
                 .map_err(|e| IdentityError::WalletError(e.to_string()))?,
             )
             .await?;
 
         let identity = TenzroIdentity {
             did,
-            public_keys: vec![PublicKeyInfo {
-                key_id: "key-1".to_string(),
-                key_type: "P-256".to_string(),
-                public_key,
-                purposes: vec![KeyPurpose::Authentication],
-            }],
+            public_keys: Vec::new(),
             identity_data: IdentityData::Machine {
                 capabilities: capabilities.clone(),
                 controller_did: Some(controller_did.to_string()),
@@ -1281,7 +1211,9 @@ impl IdentityRegistry {
             status: IdentityStatus::Active,
             wallet_address,
             wallet_id,
-            pq_verifying_key,
+            ml_dsa_key: key.ml_dsa.clone(),
+            slh_dsa_key: key.slh_dsa.clone().unwrap_or_default(),
+            key_rotation: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             metadata: HashMap::new(),
@@ -1309,11 +1241,11 @@ impl IdentityRegistry {
     pub async fn register_machine_with_fee(
         &self,
         controller_did: &str,
-        public_key: Vec<u8>,
+        key: AccountPublicKey,
         capabilities: Vec<String>,
     ) -> Result<RegistrationResult> {
         let pending = self
-            .prepare_machine(controller_did, public_key, capabilities)
+            .prepare_machine(controller_did, key, capabilities)
             .await?;
         Ok(self.admit(pending))
     }
@@ -1329,28 +1261,24 @@ impl IdentityRegistry {
     pub async fn register_agent_machine_with_fee(
         &self,
         host_did: &str,
-        agent_public_key: Vec<u8>,
+        agent_key: AccountPublicKey,
         capabilities: Vec<String>,
     ) -> Result<RegistrationResult> {
-        let did = self.agent_did(host_did, &agent_public_key)?;
+        let did = self.agent_did(host_did, &agent_key.ml_dsa)?;
         let did_string = did.to_string();
-        let (wallet_address, wallet_id, pq_verifying_key) = self
+        let (wallet_address, wallet_id) = self
             .provision_or_default(
                 &did_string,
-                tenzro_wallet::WalletIdentity::machine(
-                    did_string.clone(),
-                    wallet_key(&agent_public_key)?,
-                )
+                tenzro_wallet::WalletIdentity::machine(did_string.clone(), agent_key.clone())
                 .map_err(|e| IdentityError::WalletError(e.to_string()))?,
             )
             .await?;
         self.insert_agent_machine(
             host_did,
             did,
-            agent_public_key,
+            agent_key,
             wallet_address,
             wallet_id,
-            pq_verifying_key,
             capabilities,
         )
     }
@@ -1361,30 +1289,23 @@ impl IdentityRegistry {
     pub async fn register_agent_machine_with_keys(
         &self,
         host_did: &str,
-        agent_public_key: Vec<u8>,
-        pq_verifying_key: Vec<u8>,
+        agent_key: AccountPublicKey,
         capabilities: Vec<String>,
     ) -> Result<RegistrationResult> {
-        let did = self.agent_did(host_did, &agent_public_key)?;
-        let hash = tenzro_crypto::sha256(&agent_public_key);
-        let mut addr_bytes = [0u8; 32];
-        addr_bytes.copy_from_slice(hash.as_bytes());
-        let wallet_id = format!("byok-{}", hex::encode(&hash.as_bytes()[..6]));
+        let did = self.agent_did(host_did, &agent_key.ml_dsa)?;
+        let slot = agent_key.account_slot();
+        let wallet_id = format!("byok-{}", hex::encode(&slot[..6]));
         self.insert_agent_machine(
             host_did,
             did,
-            agent_public_key,
-            Address::new(addr_bytes),
+            agent_key,
+            Address::new(slot),
             wallet_id,
-            pq_verifying_key,
             capabilities,
         )
     }
 
-    /// The DID an agent with `agent_public_key` gets under `host_did`, after
-    /// checking the host is an active machine and the DID is not already
-    /// held by another key.
-    fn agent_did(&self, host_did: &str, agent_public_key: &[u8]) -> Result<TenzroDid> {
+    fn agent_did(&self, host_did: &str, agent_ml_dsa_key: &[u8]) -> Result<TenzroDid> {
         let host_id = {
             let host = self
                 .identities
@@ -1403,13 +1324,9 @@ impl IdentityRegistry {
             }
             host.did.id.clone()
         };
-        let did = TenzroDid::delegated_machine(&host_id, agent_public_key)?;
+        let did = TenzroDid::delegated_machine(&host_id, agent_ml_dsa_key)?;
         if let Some(existing) = self.identities.get(&did.to_string())
-            && existing
-                .public_keys
-                .first()
-                .map(|k| k.public_key.as_slice())
-                != Some(agent_public_key)
+            && existing.ml_dsa_key != agent_ml_dsa_key
         {
             return Err(IdentityError::AlreadyExists(did.to_string()));
         }
@@ -1420,21 +1337,15 @@ impl IdentityRegistry {
         &self,
         host_did: &str,
         did: TenzroDid,
-        agent_public_key: Vec<u8>,
+        agent_key: AccountPublicKey,
         wallet_address: Address,
         wallet_id: String,
-        pq_verifying_key: Vec<u8>,
         capabilities: Vec<String>,
     ) -> Result<RegistrationResult> {
         let did_string = did.to_string();
         let identity = TenzroIdentity {
             did,
-            public_keys: vec![PublicKeyInfo {
-                key_id: "key-1".to_string(),
-                key_type: "P-256".to_string(),
-                public_key: agent_public_key,
-                purposes: vec![KeyPurpose::Authentication],
-            }],
+            public_keys: Vec::new(),
             identity_data: IdentityData::Machine {
                 capabilities,
                 controller_did: Some(host_did.to_string()),
@@ -1445,7 +1356,9 @@ impl IdentityRegistry {
             status: IdentityStatus::Active,
             wallet_address,
             wallet_id,
-            pq_verifying_key,
+            ml_dsa_key: agent_key.ml_dsa.clone(),
+            slh_dsa_key: agent_key.slh_dsa.clone().unwrap_or_default(),
+            key_rotation: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             metadata: HashMap::new(),
@@ -1482,14 +1395,15 @@ impl IdentityRegistry {
         capabilities: Vec<String>,
         metadata: HashMap<String, String>,
     ) -> Result<PendingRegistration> {
+        root_key(&binding.public_key)?;
         let did_string = did.to_string();
         let prior = self.identities.get(&did_string).map(|e| e.value().clone());
         if let Some(existing) = prior.as_ref() {
             // Registering the same key again refreshes the machine's
             // capabilities and evidence; it never revives a revoked machine
-            // or moves its wallet or post-quantum key, and it keeps what the
+            // or moves its wallet or its key, and it keeps what the
             // identity accumulated.
-            if existing.public_keys.first().map(|k| &k.public_key) != Some(&binding.public_key) {
+            if existing.ml_dsa_key != binding.public_key.ml_dsa {
                 return Err(IdentityError::AlreadyExists(did_string));
             }
             if existing.status == IdentityStatus::Revoked {
@@ -1498,10 +1412,10 @@ impl IdentityRegistry {
                 ));
             }
             if existing.wallet_address != binding.address
-                || existing.pq_verifying_key != binding.pq_verifying_key
+                || Some(&existing.slh_dsa_key) != binding.public_key.slh_dsa.as_ref()
             {
                 return Err(IdentityError::PermissionDenied(
-                    "registering a machine again does not change its wallet or post-quantum key"
+                    "registering a machine again does not change its wallet or its key"
                         .to_string(),
                 ));
             }
@@ -1530,12 +1444,7 @@ impl IdentityRegistry {
 
         let identity = TenzroIdentity {
             did,
-            public_keys: vec![PublicKeyInfo {
-                key_id: "key-1".to_string(),
-                key_type: "P-256".to_string(),
-                public_key: binding.public_key.clone(),
-                purposes: vec![KeyPurpose::Authentication, KeyPurpose::AssertionMethod],
-            }],
+            public_keys: Vec::new(),
             identity_data: IdentityData::Machine {
                 capabilities: capabilities.clone(),
                 controller_did: None,
@@ -1546,7 +1455,9 @@ impl IdentityRegistry {
             status: IdentityStatus::Active,
             wallet_address: binding.address,
             wallet_id: binding.wallet_id,
-            pq_verifying_key: binding.pq_verifying_key,
+            ml_dsa_key: binding.public_key.ml_dsa.clone(),
+            slh_dsa_key: binding.public_key.slh_dsa.clone().unwrap_or_default(),
+            key_rotation: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             metadata,
@@ -1747,11 +1658,12 @@ impl IdentityRegistry {
         self.identities
             .iter()
             .find(|entry| {
-                entry
-                    .value()
-                    .public_keys
-                    .iter()
-                    .any(|pk| pk.public_key.as_slice() == public_key)
+                let identity = entry.value();
+                identity.ml_dsa_key == public_key
+                    || identity
+                        .public_keys
+                        .iter()
+                        .any(|pk| pk.public_key.as_slice() == public_key)
             })
             .map(|entry| entry.value().clone())
     }
@@ -2300,8 +2212,7 @@ impl IdentityRegistry {
     ///
     /// This is used by trust-chain-traversal tests to patch
     /// identities after `register_*()` so the test can install real
-    /// `AssertionMethod` public keys matching the Ed25519 keypairs the test
-    /// signs with. Production code must not call this — use the typed
+    /// keys matching the keypairs the test signs with. Production code must not call this — use the typed
     /// `register_*` / `update_*` methods instead.
     #[cfg(any(test, feature = "test-support"))]
     pub fn upsert_identity_for_test(&self, identity: TenzroIdentity) {
@@ -2310,35 +2221,9 @@ impl IdentityRegistry {
         self.identities.insert(key, identity);
     }
 
-    /// Record the ML-DSA-65 verifying key a human enrolled with their
-    /// passkey, after the caller checked they hold it. Recording the same key
-    /// again is a no-op; a different key is refused, since moving the
-    /// identity's post-quantum authority is a signed rotation.
-    pub fn record_pq_verifying_key(
-        &self,
-        did: &str,
-        key: &[u8],
-    ) -> crate::error::Result<TenzroIdentity> {
-        let mut entry = self
-            .identities
-            .get_mut(did)
-            .ok_or_else(|| crate::error::IdentityError::NotFound(did.to_string()))?;
-        if !entry.pq_verifying_key.is_empty() && entry.pq_verifying_key != key {
-            return Err(crate::error::IdentityError::PermissionDenied(
-                "this identity already has a post-quantum key; replacing it needs a signed \
-                 rotation, not a re-enrolment"
-                    .to_string(),
-            ));
-        }
-        entry.pq_verifying_key = key.to_vec();
-        entry.updated_at = Utc::now();
-        self.persist_identity(did, entry.value());
-        Ok(entry.value().clone())
-    }
-
     /// Append a free-form metadata key/value to an existing identity.
-    /// Used by the passkey-first onboarding path to record
-    /// `smart_account_address` / `passkey_credential_id` against the
+    /// Used by onboarding to record `smart_account_address` and the
+    /// `passkey_credential_id` login factor against the
     /// freshly-registered human identity. Updates both the in-memory
     /// cache AND writes through to `CF_IDENTITIES` so subsequent
     /// `resolve()` calls and restarts both see the binding.
@@ -2376,28 +2261,45 @@ impl IdentityRegistry {
     /// `Ok(true)` when a new record was landed, `Ok(false)` when the DID was
     /// already known.
     ///
-    /// Fail-closed on malformed keys: the identity's ML-DSA-65 verifying key
-    /// must be present and exactly 1952 bytes. Consensus refuses to register an
-    /// identity whose hardware holds none, so a record without one is not
-    /// landed, and a short or long key would fail to hydrate from its own
-    /// canonical bytes on restart.
+    /// Fail-closed on malformed keys. The payload's `controller_pubkey` is
+    /// the identity's ML-DSA-65 key, exactly 1952 bytes, and its `key_type`
+    /// says so; `slh_dsa_verifying_key` is its SLH-DSA-SHAKE-192s key, exactly
+    /// 48 bytes. Every identity class registers with both.
     pub fn upsert_from_chain(
         &self,
         payload: &tenzro_types::identity::RegisterIdentityPayload,
     ) -> Result<bool> {
-        use crate::identity::ML_DSA_65_VERIFYING_KEY_LEN;
+        use crate::identity::{
+            KEY_TYPE_ML_DSA_65, ML_DSA_65_VERIFYING_KEY_LEN, SLH_DSA_VERIFYING_KEY_LEN,
+        };
 
         if self.identities.contains_key(&payload.did) {
             return Ok(false);
         }
 
-        if payload.pq_verifying_key.len() != ML_DSA_65_VERIFYING_KEY_LEN {
+        if payload.controller_pubkey.len() != ML_DSA_65_VERIFYING_KEY_LEN
+            || payload.key_type != KEY_TYPE_ML_DSA_65
+        {
             return Err(IdentityError::InvalidPublicKey(format!(
-                "replicated identity {} has malformed ML-DSA-65 verifying key ({} bytes)",
+                "replicated identity {} has no ML-DSA-65 key ({} bytes of type '{}')",
                 payload.did,
-                payload.pq_verifying_key.len()
+                payload.controller_pubkey.len(),
+                payload.key_type
             )));
         }
+        if payload.slh_dsa_verifying_key.len() != SLH_DSA_VERIFYING_KEY_LEN {
+            return Err(IdentityError::InvalidPublicKey(format!(
+                "replicated identity {} has no SLH-DSA key ({} bytes)",
+                payload.did,
+                payload.slh_dsa_verifying_key.len()
+            )));
+        }
+        let metadata: HashMap<String, String> = payload
+            .metadata
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let slh_dsa_key = payload.slh_dsa_verifying_key.clone();
 
         let did = TenzroDid::parse(&payload.did)
             .map_err(|e| IdentityError::InvalidDid(format!("{}: {e}", payload.did)))?;
@@ -2431,29 +2333,22 @@ impl IdentityRegistry {
 
         let identity = TenzroIdentity {
             did,
-            public_keys: vec![PublicKeyInfo {
-                key_id: "key-1".to_string(),
-                key_type: payload.key_type.clone(),
-                public_key: payload.controller_pubkey.clone(),
-                purposes: vec![KeyPurpose::Authentication, KeyPurpose::AssertionMethod],
-            }],
+            public_keys: Vec::new(),
             identity_data,
             status: IdentityStatus::Active,
             wallet_address: payload.wallet_address,
             wallet_id: payload.wallet_id.clone(),
-            pq_verifying_key: payload.pq_verifying_key.clone(),
+            ml_dsa_key: payload.controller_pubkey.clone(),
+            slh_dsa_key,
+            key_rotation: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
-            metadata: payload
-                .metadata
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
+            metadata,
         };
 
         if !self.binding_holds(&identity) {
             return Err(IdentityError::PermissionDenied(format!(
-                "replicated identity {} does not derive from its controller key",
+                "replicated identity {} does not derive from its ML-DSA-65 key",
                 payload.did
             )));
         }
@@ -2464,33 +2359,17 @@ impl IdentityRegistry {
         Ok(true)
     }
 
-    /// Provisions a wallet or returns default values if no binder is configured.
-    ///
-    /// Returns `(address, wallet_id, pq_verifying_key_bytes)`. Under the hybrid
-    /// migration, every identity carries a mandatory ML-DSA-65 verifying key.
-    /// When a `WalletBinder` is configured, the key comes from the wallet's
-    /// keystore; otherwise we generate an ephemeral one so the identity still
-    /// satisfies the structural invariant (test/no-binder paths only).
     /// Provision this identity a wallet, or refuse to register it.
     ///
-    /// This used to fall back, with no binder configured, to a "deterministic
-    /// placeholder address" hashed from the DID, paired with freshly generated
-    /// PQ keys that were then dropped. The registry documents that
-    /// fallback as "useful for tests but never correct for a live node", and
-    /// the node only wires a binder `if let Some(wallet_service)` — so a node
-    /// that came up without one logged a warning and then handed every identity
-    /// a wallet address no key in existence can sign for. Anything paid to one
-    /// is unrecoverable, and it looks like a perfectly ordinary account until
-    /// someone tries to spend from it.
-    ///
-    /// Refusing is the honest failure. A registration that cannot produce a
-    /// signable wallet has not succeeded, and reporting that lets an operator
-    /// fix the wiring instead of discovering it through lost funds.
+    /// Returns `(address, wallet_id)`. A registry with no binder cannot
+    /// produce a wallet any key signs for, and a placeholder address would
+    /// look like an ordinary account until someone tried to spend from it, so
+    /// the registration is refused and the operator can fix the wiring.
     async fn provision_or_default(
         &self,
         did: &str,
         identity: tenzro_wallet::WalletIdentity,
-    ) -> Result<(Address, String, Vec<u8>)> {
+    ) -> Result<(Address, String)> {
         let Some(ref binder) = self.wallet_binder else {
             return Err(IdentityError::WalletError(format!(
                 "cannot register {did}: no wallet binder is configured, so this registry \
@@ -2499,7 +2378,7 @@ impl IdentityRegistry {
             )));
         };
         let binding = binder.provision_wallet(did, identity).await?;
-        Ok((binding.address, binding.wallet_id, binding.pq_verifying_key))
+        Ok((binding.address, binding.wallet_id))
     }
 }
 
@@ -2523,16 +2402,22 @@ impl Default for IdentityRegistry {
 mod tests {
     use super::*;
 
-    fn test_pubkey(seed: u8) -> Vec<u8> {
-        use tenzro_crypto::HybridSigner;
-        tenzro_crypto::composite::testing::TestHybridSigner::p256_only(seed)
-            .public_key()
-            .p256
-            .clone()
+    use tenzro_crypto::account_signature::AccountSigner as _;
+    use tenzro_crypto::testing::TestAccountSigner;
+
+    /// The key of an identity root: the ML-DSA-65 key of seed `seed` and an
+    /// SLH-DSA key. These tests sign nothing with the SLH-DSA key, so its
+    /// bytes stand for one.
+    fn test_pubkey(seed: u8) -> AccountPublicKey {
+        AccountPublicKey::new(
+            TestAccountSigner::new(seed).public_key().ml_dsa.clone(),
+            Some(vec![seed; crate::identity::SLH_DSA_VERIFYING_KEY_LEN]),
+        )
+        .unwrap()
     }
 
     /// An agent that leaves the partner it was delegated under keeps its DID,
-    /// keys, post-quantum key and wallet, and the partner's later revocation
+    /// key and wallet, and the partner's later revocation
     /// no longer reaches it.
     #[test]
     fn an_agent_leaves_its_partner_with_its_identity_intact() {
@@ -2542,17 +2427,14 @@ mod tests {
         const AGENT: &str = "did:tenzro:machine:7b0c2f3e-5d2a-4d55-9a3e-1c2b3d4e5f63";
         let identity = |did: &str, data: IdentityData, seed: u8| TenzroIdentity {
             did: TenzroDid::parse(did).unwrap(),
-            public_keys: vec![PublicKeyInfo {
-                key_id: "key-1".into(),
-                key_type: "P-256".into(),
-                public_key: test_pubkey(seed),
-                purposes: vec![KeyPurpose::Authentication],
-            }],
+            public_keys: Vec::new(),
             identity_data: data,
             status: IdentityStatus::Active,
             wallet_address: Address::new([seed; 32]),
             wallet_id: String::new(),
-            pq_verifying_key: vec![seed; 4],
+            ml_dsa_key: test_pubkey(seed).ml_dsa,
+            slh_dsa_key: Vec::new(),
+            key_rotation: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             metadata: HashMap::new(),
@@ -2583,11 +2465,8 @@ mod tests {
         registry.set_machine_controller(AGENT, OWNER).unwrap();
         let after = registry.resolve(AGENT).unwrap();
         assert_eq!(after.did.to_string(), before.did.to_string());
-        assert_eq!(
-            after.public_keys[0].public_key,
-            before.public_keys[0].public_key
-        );
-        assert_eq!(after.pq_verifying_key, before.pq_verifying_key);
+        assert_eq!(after.ml_dsa_key, before.ml_dsa_key);
+        assert!(!after.ml_dsa_key.is_empty());
         assert_eq!(after.wallet_address, before.wallet_address);
         assert!(matches!(
             &after.identity_data,
@@ -2757,7 +2636,7 @@ mod tests {
     async fn test_autonomous(registry: &IdentityRegistry, key: u8) -> Result<TenzroIdentity> {
         registry
             .register_autonomous_machine_with_binding(
-                TenzroDid::from_device_key(&test_pubkey(key))?,
+                TenzroDid::from_device_key(&test_pubkey(key).ml_dsa)?,
                 test_binding(key),
                 vec!["monitoring".to_string()],
                 HashMap::new(),
@@ -2771,7 +2650,6 @@ mod tests {
             wallet_id: format!("wallet-{key}"),
             address: Address::new([key; 32]),
             public_key: test_pubkey(key),
-            pq_verifying_key: vec![key; crate::identity::ML_DSA_65_VERIFYING_KEY_LEN],
         }
     }
 
@@ -2791,7 +2669,7 @@ mod tests {
         let registry = IdentityRegistry::new();
         let err = registry
             .register_autonomous_machine_with_binding(
-                TenzroDid::from_device_key(&test_pubkey(2)).unwrap(),
+                TenzroDid::from_device_key(&test_pubkey(2).ml_dsa).unwrap(),
                 test_binding(1),
                 vec![],
                 HashMap::new(),
@@ -2855,8 +2733,8 @@ mod tests {
             Err(IdentityError::AlreadyExists(_))
         ));
         assert_eq!(
-            registry.resolve(&first.did_string()).unwrap().public_keys[0].public_key,
-            test_pubkey(1)
+            registry.resolve(&first.did_string()).unwrap().ml_dsa_key,
+            test_pubkey(1).ml_dsa
         );
         assert!(
             registry
@@ -2873,7 +2751,7 @@ mod tests {
     }
 
     /// Registering a machine's key again neither revives a revoked machine
-    /// nor replaces its wallet, post-quantum key or what it accumulated.
+    /// nor replaces its wallet, its key or what it accumulated.
     #[tokio::test]
     async fn re_registering_a_machine_keeps_its_state_and_revocation() {
         let registry = IdentityRegistry::new();
@@ -2888,18 +2766,24 @@ mod tests {
         other_wallet.address = Address::new([9; 32]);
         let reregister = |binding: WalletBinding| {
             registry.register_autonomous_machine_with_binding(
-                TenzroDid::from_device_key(&test_pubkey(1)).unwrap(),
+                TenzroDid::from_device_key(&test_pubkey(1).ml_dsa).unwrap(),
                 binding,
                 vec!["monitoring".to_string()],
                 HashMap::new(),
             )
         };
         assert!(reregister(other_wallet).await.is_err(), "another wallet");
-        let mut other_pq = test_binding(1);
-        other_pq.pq_verifying_key = vec![9; crate::identity::ML_DSA_65_VERIFYING_KEY_LEN];
+        let mut other_slh_dsa = test_binding(1);
+        other_slh_dsa.public_key.slh_dsa = Some(vec![9; 48]);
         assert!(
-            reregister(other_pq).await.is_err(),
-            "another post-quantum key"
+            reregister(other_slh_dsa).await.is_err(),
+            "another SLH-DSA key"
+        );
+        let mut no_slh_dsa = test_binding(1);
+        no_slh_dsa.public_key.slh_dsa = None;
+        assert!(
+            reregister(no_slh_dsa).await.is_err(),
+            "a root key without its SLH-DSA key"
         );
         let again = reregister(test_binding(1)).await.unwrap().identity;
         assert!(matches!(
@@ -2917,29 +2801,27 @@ mod tests {
         );
     }
 
-    /// Re-enrolling a passkey keeps the identity's KYC tier and keys, and a
-    /// re-enrolment carrying a different post-quantum key is refused.
+    /// Re-enrolling a key keeps what the identity accumulated, and a
+    /// re-enrolment carrying a different key is refused.
     #[tokio::test]
     async fn re_enrolment_keeps_what_the_identity_accumulated() {
-        use crate::pq_rotation::tests::root;
         let registry = IdentityRegistry::new();
-        let (_, raw) = root(8);
-        let did = TenzroDid::from_passkey(&raw);
-        let binding = |pq: u8| WalletBinding {
+        let key = test_pubkey(8);
+        let did = TenzroDid::from_human_key(&key.ml_dsa);
+        let binding = |public_key: AccountPublicKey| WalletBinding {
             wallet_id: "w".to_string(),
             address: Address::new([8; 32]),
-            public_key: raw.clone(),
-            pq_verifying_key: vec![pq; crate::identity::ML_DSA_65_VERIFYING_KEY_LEN],
+            public_key,
         };
         registry
-            .register_human_with_binding(did.clone(), "a".into(), binding(1))
+            .register_human_with_binding(did.clone(), "a".into(), binding(key.clone()))
             .await
             .unwrap();
         if let Some(mut entry) = registry.identities.get_mut(&did.to_string()) {
             entry.metadata.insert("accumulated".into(), "kept".into());
         }
         let again = registry
-            .register_human_with_binding(did.clone(), "a".into(), binding(1))
+            .register_human_with_binding(did.clone(), "a".into(), binding(key.clone()))
             .await
             .unwrap()
             .identity;
@@ -2949,58 +2831,173 @@ mod tests {
         );
         assert!(
             registry
-                .register_human_with_binding(did, "a".into(), binding(2))
+                .register_human_with_binding(did.clone(), "a".into(), binding(test_pubkey(9)))
                 .await
                 .is_err(),
-            "a different post-quantum key must not replace the enrolled one"
+            "a different key must not replace the identity's key"
+        );
+        let mut other_slh_dsa = key.clone();
+        other_slh_dsa.slh_dsa = Some(vec![1; 48]);
+        assert!(
+            registry
+                .register_human_with_binding(did, "a".into(), binding(other_slh_dsa))
+                .await
+                .is_err(),
+            "a different SLH-DSA key must not replace the identity's"
         );
     }
 
-    /// A human's identity moves to an ML-DSA key through the registry and
-    /// keeps its DID; afterwards the passkey alone cannot rotate it again.
+    /// A human root registers with an ML-DSA-65 key and an SLH-DSA key; a key
+    /// with no SLH-DSA key roots no human and no autonomous machine, and a
+    /// machine under a controller takes one.
     #[tokio::test]
-    async fn a_pq_rotation_keeps_the_did_and_takes_authority_from_the_passkey() {
-        use crate::pq_rotation::tests::{pq, root, rotation_by_root};
+    async fn an_identity_root_needs_its_slh_dsa_key() {
         let registry = IdentityRegistry::new();
-        let (passkey, raw) = root(7);
-        let did = TenzroDid::from_passkey(&raw);
-        let binding = WalletBinding {
+        let bare = |seed: u8| TestAccountSigner::new(seed).public_key().clone();
+        assert!(
+            registry
+                .register_human_via_binder(b"cred".to_vec(), bare(1), "Alice".to_string())
+                .await
+                .is_err()
+        );
+        assert!(
+            registry
+                .register_human_with_binding(
+                    TenzroDid::from_human_key(&bare(1).ml_dsa),
+                    "Alice".into(),
+                    WalletBinding {
+                        wallet_id: "w".to_string(),
+                        address: Address::new([1; 32]),
+                        public_key: bare(1),
+                    },
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            registry
+                .register_machine_via_binder("self", "m".to_string(), bare(2), vec![])
+                .await
+                .is_err()
+        );
+        let human = registry
+            .register_human_via_binder(b"cred".to_vec(), test_pubkey(1), "Alice".to_string())
+            .await
+            .unwrap()
+            .identity;
+        assert_eq!(human.ml_dsa_key, test_pubkey(1).ml_dsa);
+        assert_eq!(human.slh_dsa_key, vec![1; 48]);
+        assert!(human.public_keys.is_empty());
+        let machine = registry
+            .register_machine_with_fee(&human.did_string(), bare(3), vec![])
+            .await
+            .unwrap()
+            .identity;
+        assert!(machine.slh_dsa_key.is_empty());
+    }
+
+    /// A rotation signed by the key in force and the new key, both legs of
+    /// each, replaces the identity's key and keeps its DID; afterwards the
+    /// replaced key rotates nothing, a rotation cannot be replayed, and the
+    /// DID still binds through the key it was registered with.
+    #[tokio::test]
+    async fn a_key_rotation_keeps_the_did_and_takes_both_legs_of_both_keys() {
+        use crate::key_rotation::tests::rotation;
+        let registry = IdentityRegistry::new();
+        let (first, second, third) = (
+            TestAccountSigner::with_slh_dsa(7),
+            TestAccountSigner::with_slh_dsa(2),
+            TestAccountSigner::with_slh_dsa(3),
+        );
+        let did = TenzroDid::from_human_key(&first.public_key().ml_dsa);
+        let binding = |signer: &TestAccountSigner| WalletBinding {
             wallet_id: "w".to_string(),
             address: Address::new([7; 32]),
-            public_key: raw.clone(),
-            pq_verifying_key: vec![1; crate::identity::ML_DSA_65_VERIFYING_KEY_LEN],
+            public_key: signer.public_key().clone(),
         };
         registry
-            .register_human_with_binding(did.clone(), "alice".into(), binding)
+            .register_human_with_binding(did.clone(), "alice".into(), binding(&first))
             .await
             .unwrap();
+        let did_string = did.to_string();
 
-        let first = pq(2);
-        let rotated = registry
-            .apply_pq_rotation(&rotation_by_root(&passkey, &did.to_string(), &first, 1))
-            .unwrap();
-        assert_eq!(rotated.did, did);
+        // The ML-DSA-65 leg alone, of either key, rotates nothing.
+        let valid = rotation(&first, &second, &did_string, 1);
+        let mut without_replaced_slh_dsa = valid.clone();
+        without_replaced_slh_dsa.replaced_key_signature.slh_dsa = None;
+        assert!(registry.apply_key_rotation(&without_replaced_slh_dsa).is_err());
+        let mut without_new_slh_dsa = valid.clone();
+        without_new_slh_dsa.new_key_signature.slh_dsa = None;
+        assert!(registry.apply_key_rotation(&without_new_slh_dsa).is_err());
         assert_eq!(
-            rotated.pq_verifying_key,
-            first.verifying_key_bytes().to_vec()
+            registry.resolve(&did_string).unwrap().ml_dsa_key,
+            first.public_key().ml_dsa
         );
-        assert!(rotated.public_keys.iter().any(|k| k.key_id == "pq-1"));
+
+        let rotated = registry.apply_key_rotation(&valid).unwrap();
+        assert_eq!(rotated.did, did);
+        assert_eq!(rotated.account_key().as_ref(), Some(second.public_key()));
+        let record = rotated.key_rotation.as_ref().unwrap();
+        assert_eq!(record.sequence, 1);
+        assert_eq!(record.inception_key, first.public_key().ml_dsa);
+        assert!(registry.binding_holds(&rotated));
 
         assert!(
-            registry
-                .apply_pq_rotation(&rotation_by_root(&passkey, &did.to_string(), &pq(3), 2))
-                .is_err(),
-            "the P-256 passkey no longer governs"
+            registry.apply_key_rotation(&valid).is_err(),
+            "a rotation cannot be replayed"
         );
         assert!(
             registry
-                .apply_pq_rotation(&rotation_by_root(&passkey, &did.to_string(), &first, 1))
+                .apply_key_rotation(&rotation(&first, &third, &did_string, 2))
                 .is_err(),
-            "a rotation cannot be replayed"
+            "the replaced key rotates nothing"
+        );
+
+        // Re-enrolling takes the key in force, not the one it replaced.
+        assert!(
+            registry
+                .register_human_with_binding(did.clone(), "alice".into(), binding(&first))
+                .await
+                .is_err()
+        );
+        let again = registry
+            .register_human_with_binding(did.clone(), "alice".into(), binding(&second))
+            .await
+            .unwrap()
+            .identity;
+        assert_eq!(again.key_rotation, rotated.key_rotation);
+    }
+
+    /// An identity with no SLH-DSA key is no root: its key does not rotate.
+    #[tokio::test]
+    async fn a_key_without_an_slh_dsa_key_does_not_rotate() {
+        use crate::key_rotation::tests::rotation;
+        let registry = IdentityRegistry::new();
+        let human = registry
+            .register_human_via_binder(b"cred".to_vec(), test_pubkey(1), "Alice".to_string())
+            .await
+            .unwrap()
+            .identity;
+        let (machine_key, next) = (
+            TestAccountSigner::new(5),
+            TestAccountSigner::with_slh_dsa(6),
+        );
+        let machine = registry
+            .register_machine_with_fee(
+                &human.did_string(),
+                machine_key.public_key().clone(),
+                vec![],
+            )
+            .await
+            .unwrap()
+            .identity;
+        assert!(
+            registry
+                .apply_key_rotation(&rotation(&machine_key, &next, &machine.did_string(), 1))
+                .is_err()
         );
     }
 
-    /// Two agents on one host get two DIDs, each derived from its own key.
     #[tokio::test]
     async fn agents_on_one_host_do_not_collapse() {
         let registry = IdentityRegistry::new();
@@ -3018,11 +3015,11 @@ mod tests {
         assert_ne!(a.did, b.did);
         assert!(tenzro_types::did_derivation::did_derives_from_key(
             &a.did_string(),
-            &test_pubkey(10)
+            &test_pubkey(10).ml_dsa
         ));
         assert_eq!(
-            registry.resolve(&host.did_string()).unwrap().public_keys[0].public_key,
-            test_pubkey(1)
+            registry.resolve(&host.did_string()).unwrap().ml_dsa_key,
+            test_pubkey(1).ml_dsa
         );
         assert!(registry.binding_holds(&a) && registry.binding_holds(&b));
     }
@@ -3603,25 +3600,27 @@ mod tests {
 
     // ----- multiple wallets per identity + from-aware resolution -----
 
+    /// The registration payload of the human whose key is `test_pubkey(9)`.
     fn chain_identity_payload(did: &str) -> tenzro_types::identity::RegisterIdentityPayload {
+        let key = test_pubkey(9);
         tenzro_types::identity::RegisterIdentityPayload {
             did: did.to_string(),
             identity_type: "human".to_string(),
             display_name: "Remote Alice".to_string(),
-            controller_pubkey: vec![9u8; 32],
-            key_type: "Ed25519".to_string(),
+            controller_pubkey: key.ml_dsa.clone(),
+            key_type: crate::identity::KEY_TYPE_ML_DSA_65.to_string(),
             wallet_id: "remote-wallet".to_string(),
             wallet_address: Address::from_bytes(&[3u8; 32]).unwrap(),
-            pq_verifying_key: vec![1u8; 1952],
+            slh_dsa_verifying_key: key.slh_dsa.unwrap(),
             metadata: Default::default(),
             proof: tenzro_types::identity::RegistrationProof::Hardware {
-                signature: tenzro_types::account_signature::CompositeSignature::classical(
-                    tenzro_types::account_signature::ClassicalProof::Raw {
-                        signature: vec![0u8; 64],
-                    },
-                ),
+                signature: tenzro_crypto::account_signature::AccountSignature::with_slh_dsa(vec![0u8; 3309], vec![0u8; 16224]),
             },
         }
+    }
+
+    fn chain_did() -> String {
+        TenzroDid::from_human_key(&test_pubkey(9).ml_dsa).to_string()
     }
 
     #[tokio::test]
@@ -3630,7 +3629,7 @@ mod tests {
         // consensus log for a DID it has never seen: the identity
         // becomes resolvable locally.
         let registry = IdentityRegistry::new();
-        let did_owned = TenzroDid::from_passkey(&[9u8; 32]).to_string();
+        let did_owned = chain_did();
         let did = did_owned.as_str();
         assert!(
             registry.resolve(did).is_err(),
@@ -3645,10 +3644,11 @@ mod tests {
         let resolved = registry.resolve(did).unwrap();
         assert_eq!(resolved.did_string(), did);
         assert_eq!(resolved.wallet_id, "remote-wallet");
+        assert_eq!(resolved.account_key(), Some(test_pubkey(9)));
     }
 
-    /// A replicated record whose DID its controller key does not derive is
-    /// refused, so no node mirrors a squatted DID.
+    /// A replicated record whose DID its key does not derive is refused, so
+    /// no node mirrors a squatted DID.
     #[tokio::test]
     async fn upsert_from_chain_refuses_a_did_its_key_does_not_derive() {
         let registry = IdentityRegistry::new();
@@ -3659,7 +3659,7 @@ mod tests {
                 .is_err()
         );
         assert!(registry.resolve(did).is_err());
-        let mut payload = chain_identity_payload(&TenzroDid::from_passkey(&[9u8; 32]).to_string());
+        let mut payload = chain_identity_payload(&chain_did());
         payload.identity_type = "robot".to_string();
         assert!(
             registry.upsert_from_chain(&payload).is_err(),
@@ -3696,18 +3696,41 @@ mod tests {
     #[tokio::test]
     async fn upsert_from_chain_rejects_malformed_keys() {
         let registry = IdentityRegistry::new();
-        let mut payload = chain_identity_payload("did:tenzro:human:badkey");
-        payload.pq_verifying_key = vec![1u8; 10]; // wrong length
+        let did = chain_did();
+        let mut payload = chain_identity_payload(&did);
+        payload.controller_pubkey.truncate(10);
         assert!(
             registry.upsert_from_chain(&payload).is_err(),
-            "a record with a malformed PQ key must be rejected fail-closed"
+            "a record with a malformed key must be rejected fail-closed"
         );
+
+        let mut payload = chain_identity_payload(&did);
+        payload.slh_dsa_verifying_key = test_pubkey(8).ml_dsa;
+        assert!(
+            registry.upsert_from_chain(&payload).is_err(),
+            "an ML-DSA-65 key in the SLH-DSA field must be rejected"
+        );
+
+        let mut payload = chain_identity_payload(&did);
+        payload.slh_dsa_verifying_key = Vec::new();
+        assert!(
+            registry.upsert_from_chain(&payload).is_err(),
+            "a record without the SLH-DSA key must be rejected"
+        );
+
+        let mut payload = chain_identity_payload(&did);
+        payload.slh_dsa_verifying_key = vec![0x00, 0xff];
+        assert!(
+            registry.upsert_from_chain(&payload).is_err(),
+            "a record with a malformed SLH-DSA key must be rejected"
+        );
+        assert!(registry.resolve(&did).is_err());
     }
 
-    /// Hardware that holds no ML-DSA-65 key registers nothing: the mirror
-    /// refuses a record that names none.
+    /// A P-256 hardware key registers nothing: the mirror refuses a record
+    /// whose key is not ML-DSA-65, whatever DID that key derives.
     #[tokio::test]
-    async fn upsert_from_chain_refuses_an_identity_without_an_ml_dsa_key() {
+    async fn upsert_from_chain_refuses_a_p256_key() {
         let registry = IdentityRegistry::new();
         let sec1: Vec<u8> = [&[0x04u8][..], &[7u8; 64][..]].concat();
         let did = tenzro_types::did_derivation::machine_did(&sec1);
@@ -3715,18 +3738,15 @@ mod tests {
         payload.identity_type = "machine".to_string();
         payload.key_type = "P-256".to_string();
         payload.controller_pubkey = sec1;
-        payload.pq_verifying_key = Vec::new();
+        payload.slh_dsa_verifying_key = Vec::new();
 
         assert!(registry.upsert_from_chain(&payload).is_err());
         assert!(registry.resolve(&did).is_err());
-    }
 
-    #[tokio::test]
-    async fn upsert_from_chain_rejects_a_wrong_length_ml_dsa_key_on_a_valid_did() {
-        let registry = IdentityRegistry::new();
-        let did = TenzroDid::from_passkey(&[9u8; 32]).to_string();
+        // An ML-DSA-65 key labelled as another type is refused too.
+        let did = chain_did();
         let mut payload = chain_identity_payload(&did);
-        payload.pq_verifying_key = vec![1u8; 10];
+        payload.key_type = "P-256".to_string();
         assert!(registry.upsert_from_chain(&payload).is_err());
         assert!(registry.resolve(&did).is_err());
     }

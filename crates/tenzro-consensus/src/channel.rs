@@ -5,7 +5,7 @@
 //! channel runs over one stream of the node's existing QUIC connection to the
 //! peer. The transport's own key is not trusted for consensus: the channel is
 //! set up by a handshake both validators authenticate with their session
-//! keys (composite keys made at boot, each certified by the validator's
+//! keys (ML-DSA keys made at boot, each certified by the validator's
 //! hardware key in its endpoint announcement, see [`crate::session`]), and
 //! every frame on it carries a MAC under a key derived from that handshake.
 //! A handshake therefore costs no hardware signature.
@@ -15,15 +15,15 @@
 //! ```text
 //! I -> R  Hello      chain, genesis, epoch, I, R, X25519 share, ML-KEM-768 key, nonce
 //! R -> I  Challenge  X25519 share, ML-KEM-768 ciphertext, nonce
-//! I -> R  Proof      I's composite signature over (transcript, "initiator")
-//! R -> I  Accept     R's composite signature over (transcript, "responder")
+//! I -> R  Proof      I's signature over (transcript, "initiator")
+//! R -> I  Accept     R's signature over (transcript, "responder")
 //! ```
 //!
 //! The transcript is the hash of Hello and Challenge. The session keys come
 //! from HKDF over both shared secrets (X25519 and ML-KEM-768) salted with the
 //! transcript, one key per direction, so forging a frame needs both key
-//! exchanges broken and impersonating a validator needs both ML-DSA-65 and
-//! ECDSA-P256 broken. R signs only after I has proven it is a committee
+//! exchanges broken and impersonating a validator needs ML-DSA-65 broken.
+//! R signs only after I has proven it is a committee
 //! member, so an unauthenticated dialer costs R no signature.
 //!
 //! Keys live only in memory for the life of the channel. A channel is bound
@@ -41,7 +41,7 @@ use zeroize::Zeroizing;
 
 use crate::committee::{Committee, ValidatorIndex};
 use crate::error::{ConsensusError, Result};
-use crate::validator_key::{CompositeSignature, ValidatorSigner};
+use crate::validator_key::{ValidatorSignature, ValidatorSigner};
 use crate::vertex::Digest;
 
 /// Domain separator of handshake signatures.
@@ -131,11 +131,11 @@ pub struct Challenge {
     pub nonce: [u8; 32],
 }
 
-/// A composite signature over the transcript and the signer's role.
+/// A session-key signature over the transcript and the signer's role.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptSignature {
     /// The signature.
-    pub signature: CompositeSignature,
+    pub signature: ValidatorSignature,
 }
 
 /// Each side's view of the one bidirectional channel.

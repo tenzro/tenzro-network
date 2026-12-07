@@ -9,7 +9,7 @@ use crate::history::{HistoryFilter, TxRecord};
 use crate::identity_binding::WalletIdentity;
 use crate::wallet::{Wallet, WalletId};
 use async_trait::async_trait;
-use tenzro_crypto::CompositeSignature;
+use tenzro_crypto::AccountSignature;
 use tenzro_types::AssetId;
 use tenzro_types::primitives::{Address, Hash, Nonce};
 use tenzro_types::transaction::Transaction;
@@ -31,14 +31,13 @@ pub trait WalletService: Send + Sync {
     /// Provision a wallet for an identity.
     ///
     /// **A wallet cannot be provisioned without one.** `identity` carries the
-    /// public key the wallet's signatures verify against — a passkey for a
-    /// human, a TPM or Secure Enclave key for a machine — and there is no
-    /// overload that omits it.
+    /// ML-DSA-65 public key the wallet's signatures verify against — its seed
+    /// unlocked by a passkey for a human, sealed to a TPM or Secure Enclave
+    /// for a machine — and there is no overload that omits it.
     ///
     /// The service never generates that key. A signing secret minted here would
-    /// sit in process memory and be custodial, which is precisely the design
-    /// this replaced; the private half stays with the identity holder, and the
-    /// wallet signs by binding a [`crate::signing::HybridSigner`].
+    /// sit in process memory and be custodial; the private half stays with the identity holder, and the
+    /// wallet signs by binding a [`crate::signing::AccountSigner`].
     async fn provision_wallet(&self, identity: WalletIdentity) -> Result<Wallet>;
 
     /// Get a wallet by its ID.
@@ -71,20 +70,22 @@ pub trait WalletService: Send + Sync {
         &self,
         wallet_id: &WalletId,
         tx: &Transaction,
-    ) -> Result<CompositeSignature>;
+    ) -> Result<AccountSignature>;
 
-    /// Sign `data` for the protocol named by `context`, producing a composite
-    /// signature that verifies only under that context.
+    /// Sign `data` for the protocol named by `context`, producing an
+    /// ML-DSA-65 account signature that verifies only under that context.
     async fn sign_data(
         &self,
         wallet_id: &WalletId,
         context: tenzro_crypto::SignatureContext,
         data: &[u8],
-    ) -> Result<CompositeSignature>;
+    ) -> Result<AccountSignature>;
 
     /// A plain P-256 (ES256) signature over `SHA-256(data)` for external
     /// protocols that verify their own canonical bytes (HTTP message
-    /// signatures, JWS). Refuses input that begins with the composite prefix.
+    /// signatures, JWS). External format only: nothing on Tenzro accepts it
+    /// as authority. Refuses input that begins with the Tenzro signature
+    /// prefix.
     async fn sign_external(&self, wallet_id: &WalletId, data: &[u8]) -> Result<Vec<u8>>;
 
     // === Nonce ===

@@ -243,7 +243,7 @@ report-data field and are refused for TEE-bound proofs.
 
 The `pq-qc` AIR is deleted. It let the prover write `verified[i] = 1` for any
 signer and so proved nothing about ML-DSA signatures. Quorum certificates
-carry composite ML-DSA-65 + P-256 signatures (see consensus.md); per-vote ML-DSA binding is unchanged. A value-binding PQ
+carry ML-DSA-65 signatures (see consensus.md); per-vote ML-DSA binding is unchanged. A value-binding PQ
 certificate needs either in-circuit signature verification (ML-DSA in-circuit
 is expensive; hash-based signatures of the XMSS/leanSig family are the
 STARK-friendly option) or native re-verification of every vote.

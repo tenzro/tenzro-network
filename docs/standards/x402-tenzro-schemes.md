@@ -16,8 +16,8 @@ chain registers; `payTo` is the payee's 32-byte account in lowercase hex;
 
 | Scheme | The payer signs | Settles by | Receipt `transaction` |
 |---|---|---|---|
-| `tenzro-hybrid` | Ed25519 + ML-DSA-65 composite over the challenge authorization (context `tenzro/payment/authorization`) | a `PayerSettle` transaction carrying that authorization, executed before the resource is served | the ledger transaction hash |
-| `upto` | the same authorization over a maximum; the charge is the actual amount at or below it, bound to a meter-signed usage record when the challenge names a meter key | as `tenzro-hybrid`, for the actual amount | the ledger transaction hash |
+| `tenzro-mldsa65` | ML-DSA-65 account signature over the challenge authorization (context `tenzro/payment/authorization`) | a `PayerSettle` transaction carrying that authorization, executed before the resource is served | the ledger transaction hash |
+| `upto` | the same authorization over a maximum; the charge is the actual amount at or below it, bound to a meter-signed usage record when the challenge names a meter key | as `tenzro-mldsa65`, for the actual amount | the ledger transaction hash |
 | `batch-settlement` | a cumulative voucher on an escrow the payer funded | nothing at request time: the voucher is checked against the escrow in chain state, and the payee claims the advance of the latest voucher later with `ClaimEscrow` | the reference the node's voucher rail returns once it accepted the voucher |
 
 A payment may carry AP2 mandates in its payload `extensions` under the key
@@ -41,7 +41,7 @@ the payer SDKs are tested against the same bytes.
 
 | File | Pins |
 |---|---|
-| `sdk/fixtures/payments/x402_hybrid_authorization.json` | the message a payer signs for a `tenzro-hybrid` requirement, as the facilitator rebuilds it from the requirement and the payload's resource |
+| `sdk/fixtures/payments/x402_hybrid_authorization.json` | the message a payer signs for a `tenzro-mldsa65` requirement, as the facilitator rebuilds it from the requirement and the payload's resource |
 | `sdk/fixtures/payments/challenge_authorization.json` | the authorization for a quoted, metered challenge with a developer margin (`upto`) |
 | `sdk/fixtures/payments/x402_agent_voucher.json` | an agent's `batch-settlement` voucher as the SDKs send it and the facilitator decodes it |
 | `sdk/fixtures/ap2_terms/vectors.json` | AP2 mandates presented with a payment, and the Terms decision for each |

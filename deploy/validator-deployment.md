@@ -243,8 +243,8 @@ tenzro-node init --data-dir /var/lib/tenzro
 tenzro-node validator-entry --data-dir /var/lib/tenzro --stake <STAKE>
 ```
 
-The entry holds `address`, `ml_dsa_public_key`, `p256_public_key`,
-`node_key`, `proof_of_possession`, `node_key_proof`, `vrf_key`,
+The entry holds `address`, `ml_dsa_public_key`, `slh_dsa_public_key`,
+`slh_dsa_proof`, `node_key`, `proof_of_possession`, `node_key_proof`, `vrf_key`,
 `vrf_key_proof` and `stake`; the first proof is signed by the hardware
 consensus key, the second by the node key derived from the same hardware, and
 the third is a VRF proof by the VRF key, which the same hardware derives

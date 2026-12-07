@@ -16,7 +16,7 @@
 use crate::error::{SdkError, SdkResult};
 use crate::rpc::RpcClient;
 use crate::typed_tx::{TxKind, TypedTransaction, TypedTxClient};
-use crate::wallet::HybridSigner;
+use crate::wallet::AccountSigner;
 use std::sync::Arc;
 
 /// The `Bridge` transaction fields that send `amount` base units to
@@ -135,7 +135,7 @@ impl BridgeClient {
     /// `asset` names a carried asset (`USDC`); `None` moves TNZO.
     pub async fn send(
         &self,
-        signer: &dyn HybridSigner,
+        signer: &dyn AccountSigner,
         target_chain: &str,
         recipient: &str,
         amount: u128,

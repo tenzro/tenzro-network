@@ -68,7 +68,7 @@ final class FixtureTests: XCTestCase {
         let id = expect["identity"] as! [String: Any]
         let proven = try XCTUnwrap(lc.resolveIdentity(transport: transport, did: id["did"] as! String, clock: clock))
         XCTAssertEqual(hex(proven.controllerKey), id["controller_key"] as! String)
-        XCTAssertEqual(hex(proven.mlDsaKey), id["ml_dsa_key"] as! String)
+        XCTAssertEqual(hex(proven.slhDsaKey), id["slh_dsa_key"] as! String)
         XCTAssertEqual(hex(proven.keyDigest), id["key_digest"] as! String)
         XCTAssertEqual(proven.revoked, id["revoked"] as! Bool)
 
@@ -86,7 +86,6 @@ final class FixtureTests: XCTestCase {
         XCTAssertEqual(hex(history.head()), want["head"] as! String)
         let key = try XCTUnwrap(history.keyAt(timeMs: cp.timestampMs))
         XCTAssertEqual(key.version, (want["version"] as! NSNumber).uint64Value)
-        XCTAssertEqual(hex(key.ed25519), want["ed25519"] as! String)
         XCTAssertNil(history.keyAt(timeMs: key.effectiveFromMs - 1))
     }
 

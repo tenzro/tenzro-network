@@ -126,12 +126,12 @@ ARG CARGO_BUILD_JOBS
 RUN set -eux; \
     # RUSTFLAGS replaces .cargo/config.toml's target flags, so they are repeated here.
     case "$(uname -m)" in \
-      x86_64) cpu="-C target-cpu=x86-64-v3 -C target-feature=+pclmulqdq" ;; \
-      *) cpu="" ;; \
+      x86_64) cpu="-C target-cpu=x86-64-v3 -C target-feature=+pclmulqdq"; feat="tenzro-node/cuda" ;; \
+      *) cpu=""; feat="tenzro-node/cuda,tenzro-node/ds4-cuda" ;; \
     esac; \
     export RUSTFLAGS="$cpu --remap-path-prefix=/build=/tenzro --remap-path-prefix=/root/.cargo=/cargo"; \
     cargo build --release --locked -j "${CARGO_BUILD_JOBS:-$(nproc)}" \
-      -p tenzro-node --features "tenzro-node/cuda"; \
+      -p tenzro-node --features "$feat"; \
     ! ldd target/release/tenzro-node | grep -q 'libonnxruntime\.so'; \
     cp /opt/onnxruntime/pinned/libonnxruntime_providers_*.so target/release/; \
     cargo build --release --locked -j "${CARGO_BUILD_JOBS:-$(nproc)}" -p tenzro-cli; \

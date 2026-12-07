@@ -56,12 +56,12 @@ mod discovery {
     use std::time::Duration;
 
     use futures::StreamExt;
-    use tenzro_cluster::membership::testing::{Key, RP_ID, custody_digest, membership};
+    use tenzro_cluster::membership::testing::{Key, custody_digest, membership};
     use tenzro_cluster::{MembershipBook, VerifiedMembership};
     use tenzro_iroh::discovery::{DiscoveryRequest, DiscoveryResponse, ask};
     use tenzro_iroh::identity_record::{EndpointRecord, RecordScope};
     use tenzro_iroh::identity_transport::{endpoint_addr, iroh_endpoint_key};
-    use tenzro_iroh::lan_discovery::{LanBinding, LanDiscovery};
+    use tenzro_iroh::lan_discovery::{LanBinding, LanDiscovery, fetch_binding};
 
     use crate::cluster::{Cluster, STEP};
 
@@ -255,7 +255,6 @@ mod discovery {
         book.offer(
             VerifiedMembership::verify(
                 membership(&operator, "lab", 1, &[&listener_key, &member_key]),
-                RP_ID,
                 custody_digest,
             )
             .unwrap(),
@@ -276,9 +275,15 @@ mod discovery {
 
         let (listening, member, impostor) =
             (&cluster.nodes[0], &cluster.nodes[1], &cluster.nodes[2]);
-        let listener = LanDiscovery::start(listening.id()).unwrap();
-        let announcing = LanDiscovery::start(member.id()).unwrap();
-        let faking = LanDiscovery::start(impostor.id()).unwrap();
+        let listener =
+            LanDiscovery::start(listening.id(), listening.identity().transport.store().clone())
+                .unwrap();
+        let announcing =
+            LanDiscovery::start(member.id(), member.identity().transport.store().clone())
+                .unwrap();
+        let faking =
+            LanDiscovery::start(impostor.id(), impostor.identity().transport.store().clone())
+                .unwrap();
         let mut sightings = listener.sightings().await;
         announcing
             .announce(local(member), &binding(&member_key, &member.id()))
@@ -296,11 +301,15 @@ mod discovery {
             else {
                 continue;
             };
+            // The signed binding is asked of the sighted endpoint itself.
+            let Ok(binding) = fetch_binding(&listening.endpoint, &s).await else {
+                continue;
+            };
             let found = book.verify_lan_peer(
                 &listener_key.machine_did(),
-                &s.binding.member_id,
+                &binding.member_id,
                 s.endpoint_id.as_bytes(),
-                &s.binding.signature,
+                &binding.signature,
             );
             if s.endpoint_id == member.id() {
                 verified = found.map(|did| (did, s));

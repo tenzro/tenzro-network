@@ -194,6 +194,27 @@ const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
 /// once, naming it, instead of queueing behind the one still waiting.
 static UNANSWERED: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
+/// One call into the enclave at a time in this process. The node signs from several tasks at
+/// once (consensus, batch signing, machine registration); each call is a round trip to the
+/// system's authentication daemon, and concurrent calls cancel each other there
+/// (LocalAuthentication -4, "Canceled by another authentication"). Every path that reaches
+/// the shim takes this lock, whether it runs on a worker thread under a deadline
+/// ([`answered`]) or on the caller's thread ([`serialised`]).
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Run one shim call on this thread, alone. After the enclave has failed to answer, every
+/// call refuses at once, as [`answered`] does.
+fn serialised<T>(f: impl FnOnce() -> T) -> Result<T> {
+    if let Some(first) = UNANSWERED.get() {
+        return Err(no_access(first));
+    }
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(first) = UNANSWERED.get() {
+        return Err(no_access(first));
+    }
+    Ok(f())
+}
+
 fn no_access(call: &str) -> DeviceKeyError {
     DeviceKeyError::Enclave(format!(
         "no Secure Enclave access in this environment: the enclave did not answer `{call}` \
@@ -211,6 +232,11 @@ fn answered<T: Send + 'static>(
     call: &'static str,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T> {
+    if let Some(first) = UNANSWERED.get() {
+        return Err(no_access(first));
+    }
+    // The 10 s answer window starts when the call does, not when it queued.
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(first) = UNANSWERED.get() {
         return Err(no_access(first));
     }
@@ -275,7 +301,7 @@ impl DeviceKey for SeKey {
     fn public_key(&self) -> Result<DevicePublicKey> {
         let d = self.cdir()?;
         let mut out = [0u8; 64];
-        let rc = unsafe { tzdk_public_key(d.as_ptr(), out.as_mut_ptr()) };
+        let rc = serialised(|| unsafe { tzdk_public_key(d.as_ptr(), out.as_mut_ptr()) })?;
         if rc != TZDK_OK {
             return Err(err(rc, "public_key"));
         }
@@ -285,7 +311,9 @@ impl DeviceKey for SeKey {
     fn sign_prehash(&self, hash: &[u8; 32]) -> Result<DeviceSignature> {
         let d = self.cdir()?;
         let mut out = [0u8; 64];
-        let rc = unsafe { tzdk_sign_prehash(d.as_ptr(), hash.as_ptr(), out.as_mut_ptr()) };
+        let rc = serialised(|| unsafe {
+            tzdk_sign_prehash(d.as_ptr(), hash.as_ptr(), out.as_mut_ptr())
+        })?;
         if rc != TZDK_OK {
             return Err(err(rc, "sign_prehash"));
         }
@@ -301,7 +329,7 @@ impl DeviceKey for SeKey {
         // any future framing without a second call.
         let mut out = vec![0u8; secret.len() + 128];
         let mut n = 0usize;
-        let rc = unsafe {
+        let rc = serialised(|| unsafe {
             tzdk_wrap_secret(
                 d.as_ptr(),
                 secret.as_ptr(),
@@ -310,7 +338,7 @@ impl DeviceKey for SeKey {
                 out.len(),
                 &mut n,
             )
-        };
+        })?;
         if rc != TZDK_OK {
             return Err(err(rc, "wrap_secret"));
         }
@@ -324,7 +352,7 @@ impl DeviceKey for SeKey {
         // ephemeral public key, nonce and tag.
         let mut out = zeroize::Zeroizing::new(vec![0u8; ciphertext.len()]);
         let mut n = 0usize;
-        let rc = unsafe {
+        let rc = serialised(|| unsafe {
             tzdk_unwrap_secret(
                 d.as_ptr(),
                 ciphertext.as_ptr(),
@@ -333,7 +361,7 @@ impl DeviceKey for SeKey {
                 out.len(),
                 &mut n,
             )
-        };
+        })?;
         if rc != TZDK_OK {
             return Err(err(rc, "unwrap_secret"));
         }
@@ -354,7 +382,7 @@ impl DeviceKey for SeKey {
 pub fn agreement_public_key(label: &str) -> Result<DevicePublicKey> {
     let d = c_dir(&dir_for(label))?;
     let mut out = [0u8; 64];
-    let rc = unsafe { tzdk_agreement_public_key(d.as_ptr(), out.as_mut_ptr()) };
+    let rc = serialised(|| unsafe { tzdk_agreement_public_key(d.as_ptr(), out.as_mut_ptr()) })?;
     if rc != TZDK_OK {
         return Err(err(rc, "agreement_public_key"));
     }
@@ -412,7 +440,7 @@ pub fn create(label: &str) -> Result<Box<dyn DeviceKey>> {
 
 pub fn delete(label: &str) -> Result<()> {
     let d = c_dir(&dir_for(label))?;
-    let rc = unsafe { tzdk_delete(d.as_ptr()) };
+    let rc = serialised(|| unsafe { tzdk_delete(d.as_ptr()) })?;
     if rc != TZDK_OK {
         return Err(err(rc, "delete"));
     }
@@ -441,6 +469,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         unsafe { std::env::remove_var("TENZRO_DEVICE_KEY_DIR") };
         out
+    }
+
+    #[test]
+    fn every_enclave_path_is_safe_to_call_from_many_threads_at_once() {
+        with_root("concurrent", |label| {
+            let key = create_with_presence(label, false).expect("create");
+            let pk = key.public_key().expect("public key");
+            let key: std::sync::Arc<dyn DeviceKey> = std::sync::Arc::from(key);
+            let mut joins = Vec::new();
+            for i in 0..8u8 {
+                let key = key.clone();
+                joins.push(std::thread::spawn(move || {
+                    for round in 0..3u8 {
+                        let h = [i.wrapping_mul(31).wrapping_add(round); 32];
+                        let sig = key.sign_prehash(&h).expect("sign");
+                        assert_eq!(sig.len(), 64);
+                        let secret = [i; 24];
+                        let wrapped = key.wrap_secret(&secret).expect("wrap");
+                        assert_eq!(
+                            &key.unwrap_secret(&wrapped).expect("unwrap")[..],
+                            &secret[..]
+                        );
+                        key.public_key().expect("public key");
+                        agreement_public_key(key.label()).expect("agreement key");
+                        agreement_public_key_sec1(key.label()).expect("sec1 agreement key");
+                    }
+                }));
+            }
+            for j in joins {
+                j.join().expect("a worker panicked");
+            }
+            assert_eq!(key.public_key().expect("public key"), pk);
+        });
     }
 
     #[test]
@@ -754,7 +815,8 @@ mod tests {
 pub fn agreement_public_key_sec1(label: &str) -> Result<[u8; 65]> {
     let d = c_dir(&dir_for(label))?;
     let mut out = [0u8; 65];
-    let rc = unsafe { tzdk_agreement_public_key_sec1(d.as_ptr(), out.as_mut_ptr()) };
+    let rc =
+        serialised(|| unsafe { tzdk_agreement_public_key_sec1(d.as_ptr(), out.as_mut_ptr()) })?;
     if rc != TZDK_OK {
         return Err(err(rc, "agreement_public_key_sec1"));
     }
@@ -805,14 +867,15 @@ impl crate::envelope::Decapsulator for EnclaveDecapsulator {
         }
         let d = c_dir(&self.dir).map_err(|_| EnvelopeError::BadRecipientKey)?;
         let mut out = [0u8; 32];
-        let rc = unsafe {
+        let rc = serialised(|| unsafe {
             tzdk_ecdh(
                 d.as_ptr(),
                 peer_enc.as_ptr(),
                 peer_enc.len(),
                 out.as_mut_ptr(),
             )
-        };
+        })
+        .map_err(|_| EnvelopeError::BadRecipientKey)?;
         if rc != TZDK_OK {
             return Err(EnvelopeError::BadRecipientKey);
         }

@@ -292,7 +292,7 @@ rpc tenzro_deriveClusterMembership R model-serving
 rpc tenzro_detect R model-serving
 rpc tenzro_detectTee R tee-attestation
 rpc tenzro_discoverModels R model-serving
-rpc tenzro_enrollPasskey P identity-access
+rpc tenzro_enrollAccountKey P identity-access
 rpc tenzro_estimateGas P chain-core
 rpc tenzro_eventStatus P chain-core
 rpc tenzro_exchangeToken P identity-access
@@ -597,7 +597,7 @@ rpc tenzro_revokeIdentity P identity-access
 rpc tenzro_revokeJwt P identity-access
 rpc tenzro_revokeKeyRelease P tee-attestation
 rpc tenzro_revokeMachineAccess P identity-access
-rpc tenzro_rotateIdentityToPq P identity-access
+rpc tenzro_rotateIdentityKey P identity-access
 rpc tenzro_scanModelFiles R model-serving
 rpc tenzro_sealModel R model-serving
 rpc tenzro_segment R model-serving

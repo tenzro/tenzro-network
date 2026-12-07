@@ -4,7 +4,10 @@
 //! owns: the key never leaves that machine's TPM, and the TPM-less machine
 //! holds no key at all, only the right to ask. Three parts:
 //!
-//! - [`RemoteTpmSigner`] is a [`HardwareSigner`] whose signatures come from a
+//! - [`RemoteTpmSigner`] is a [`HardwareSigner`] (the hardware P-256 key:
+//!   attestation evidence and external formats, never Tenzro authority; the
+//!   authority key is the ML-DSA-65 key the provider's root derives, reached
+//!   through [`RemoteDeriveClient`]) whose signatures come from a
 //!   [`Provider`] over a [`Transport`]. It checks every signature against the
 //!   provider's public key before returning it, so a faulty or hostile
 //!   provider cannot hand back anything that does not verify.
@@ -28,7 +31,7 @@ use zeroize::Zeroizing;
 
 use crate::batch_signer::{RootSignature, RootSigner};
 use crate::delegation::{
-    Clock, DelegationError, DelegationResult, IssuerVersions, SystemClock, issuer_publics,
+    Clock, DelegationError, DelegationResult, IssuerVersions, SystemClock, issuer_public,
 };
 use crate::derive::RemoteDerive;
 use crate::signer::{HardwareBackend, HardwareSigner, verify_p256, verify_p256_prehash};
@@ -65,6 +68,15 @@ const KIND_SIGN_ROOT: u8 = 22;
 /// The provider's TPM attests for the key it holds under the label (see
 /// [`Attestor`]).
 const KIND_ATTEST: u8 = 23;
+const KIND_SLHDSA_PUBLIC: u8 = 24;
+const KIND_SLHDSA_SIGN: u8 = 25;
+
+/// Whether `kind` runs on a key derived in the provider's root.
+fn is_derived_kind(kind: u8) -> bool {
+    (KIND_ED_PUBLIC..=KIND_KEM_DECAPSULATE).contains(&kind)
+        || kind == KIND_SLHDSA_PUBLIC
+        || kind == KIND_SLHDSA_SIGN
+}
 
 /// The refusal of a request kind the provider does not know.
 const UNKNOWN_KIND: &str = "unknown request kind";
@@ -398,7 +410,7 @@ pub struct Provider<K: KeyStore, A: Audit> {
 /// What a provider needs to sign batch roots for an identity.
 struct Issuance {
     versions: Arc<dyn IssuerVersions>,
-    publics: Mutex<HashMap<String, ([u8; 32], Vec<u8>)>>,
+    publics: Mutex<HashMap<String, Vec<u8>>>,
 }
 
 impl<K: KeyStore, A: Audit> Provider<K, A> {
@@ -524,7 +536,7 @@ impl<K: KeyStore, A: Audit> Provider<K, A> {
             KIND_PUBLIC_KEY => "public-key",
             KIND_SIGN => "sign",
             KIND_SIGN_PREHASH => "sign-prehash",
-            KIND_ED_PUBLIC..=KIND_P256_SIGN => "derived",
+            k if is_derived_kind(k) => "derived",
             KIND_SIGN_ROOT => "sign-root",
             KIND_ATTEST => "attest",
             _ => return refuse("unknown", UNKNOWN_KIND),
@@ -576,7 +588,7 @@ impl<K: KeyStore, A: Audit> Provider<K, A> {
         if req.kind == KIND_SIGN_ROOT {
             return self.handle_sign_root(client, grant, req);
         }
-        if (KIND_ED_PUBLIC..=KIND_P256_SIGN).contains(&req.kind) {
+        if is_derived_kind(req.kind) {
             return Ok(self.handle_derived(client, grant, req));
         }
         if req.kind == KIND_ATTEST {
@@ -730,7 +742,7 @@ impl<K: KeyStore, A: Audit> Provider<K, A> {
             return Ok(refuse("rate limit"));
         }
         let label = format!("{}/{}", grant.label, sub);
-        let (ed, ml) = {
+        let ml = {
             let cached = issuance
                 .publics
                 .lock()
@@ -740,7 +752,7 @@ impl<K: KeyStore, A: Audit> Provider<K, A> {
             match cached {
                 Some(p) => p,
                 None => {
-                    let p = issuer_publics(root_key.as_ref(), &label)?;
+                    let p = issuer_public(root_key.as_ref(), &label)?;
                     issuance
                         .publics
                         .lock()
@@ -753,16 +765,13 @@ impl<K: KeyStore, A: Audit> Provider<K, A> {
         let mut sig = RootSignature {
             identity: request.identity,
             issuer_version: version,
-            issuer_ed25519: ed,
             issuer_ml_dsa: ml,
             signed_at_ms: self.clock.now_ms(),
             count: request.count,
             root: request.root,
-            ed_signature: [0; 64],
             ml_dsa_signature: Vec::new(),
         };
         let statement = sig.statement();
-        sig.ed_signature = root_key.ed25519_sign(&label, &statement)?;
         sig.ml_dsa_signature =
             root_key.ml_dsa65_sign(&label, tenzro_crypto::pq::context::BATCH_ROOT, &statement)?;
         self.audit.record(client, "sign-root", "ok");
@@ -848,7 +857,7 @@ impl<T: Transport> RootSigner for RemoteRootSigner<T> {
                 "the provider signed another batch".into(),
             ));
         }
-        sig.verify_signatures()?;
+        sig.verify_signature()?;
         Ok(sig)
     }
 }
@@ -891,6 +900,7 @@ impl<K: KeyStore, A: Audit> Provider<K, A> {
                 | KIND_VRF_PROVE
                 | KIND_X_AGREE
                 | KIND_MLDSA_SIGN
+                | KIND_SLHDSA_SIGN
                 | KIND_P256_SIGN
                 | KIND_KEM_DECAPSULATE
         );
@@ -908,6 +918,17 @@ impl<K: KeyStore, A: Audit> Provider<K, A> {
                 Err(_) => return refuse("peer key is not 32 bytes"),
             },
             KIND_MLDSA_PUBLIC => root.ml_dsa65_public(&label),
+            KIND_SLHDSA_PUBLIC => root.slh_dsa_public(&label),
+            KIND_SLHDSA_SIGN => {
+                let Some((&ctx_len, rest)) = args.split_first() else {
+                    return refuse("short SLH-DSA request");
+                };
+                if rest.len() < ctx_len as usize {
+                    return refuse("short SLH-DSA request");
+                }
+                let (ctx, message) = rest.split_at(ctx_len as usize);
+                root.slh_dsa_sign(&label, ctx, message)
+            }
             KIND_KEM_PUBLIC => root.ml_kem768_public(&label),
             KIND_KEM_DECAPSULATE => root.ml_kem768_decapsulate(&label, args).map(|s| s.to_vec()),
             KIND_MLDSA_SIGN => {
@@ -1022,6 +1043,21 @@ impl<T: Transport> RemoteDerive for RemoteDeriveClient<T> {
             .map_err(|_| remote("agreement is not 32 bytes"))?;
         zeroize::Zeroize::zeroize(&mut raw);
         Ok(Zeroizing::new(out))
+    }
+
+    fn slh_dsa_public(&self, label: &str) -> Result<Vec<u8>> {
+        self.public(KIND_SLHDSA_PUBLIC, label)
+    }
+
+    fn slh_dsa_sign(&self, label: &str, ctx: &[u8], message: &[u8]) -> Result<Vec<u8>> {
+        if ctx.len() > 255 {
+            return Err(remote("context too long"));
+        }
+        let mut args = Vec::with_capacity(1 + ctx.len() + message.len());
+        args.push(ctx.len() as u8);
+        args.extend_from_slice(ctx);
+        args.extend_from_slice(message);
+        self.ask(KIND_SLHDSA_SIGN, label, &args)
     }
 
     fn ml_dsa65_public(&self, label: &str) -> Result<Vec<u8>> {
@@ -1575,6 +1611,13 @@ mod tests {
         fn ml_dsa65_public(&self, label: &str) -> Result<Vec<u8>> {
             Ok(self.seed(label).to_vec())
         }
+        fn slh_dsa_public(&self, label: &str) -> Result<Vec<u8>> {
+            Ok(self.seed(label).to_vec())
+        }
+        fn slh_dsa_sign(&self, label: &str, ctx: &[u8], message: &[u8]) -> Result<Vec<u8>> {
+            self.seed(label);
+            Ok([b"slh".as_slice(), ctx, message].concat())
+        }
         fn ml_kem768_public(&self, label: &str) -> Result<Vec<u8>> {
             Ok(self.seed(label).to_vec())
         }
@@ -1624,6 +1667,10 @@ mod tests {
         assert_eq!(sig.len(), 64);
         let hash = [3u8; 32];
         assert!(client.p256_sign_prehash("tenzro/access", &hash).is_ok());
+        assert_eq!(
+            client.slh_dsa_sign("tenzro/v/slh", b"ctx", b"msg").unwrap(),
+            b"slhctxmsg".to_vec()
+        );
         assert_eq!(
             client.ml_dsa65_sign("tenzro/v/ml", b"ctx", b"msg").unwrap(),
             b"ctxmsg"
@@ -1849,6 +1896,12 @@ mod delegation_tests {
         fn ml_dsa65_public(&self, l: &str) -> Result<Vec<u8>> {
             self.command(|| self.inner.ml_dsa65_public(l))
         }
+        fn slh_dsa_public(&self, l: &str) -> Result<Vec<u8>> {
+            self.command(|| self.inner.slh_dsa_public(l))
+        }
+        fn slh_dsa_sign(&self, l: &str, c: &[u8], m: &[u8]) -> Result<Vec<u8>> {
+            self.command(|| self.inner.slh_dsa_sign(l, c, m))
+        }
         fn ml_kem768_public(&self, l: &str) -> Result<Vec<u8>> {
             self.inner.ml_kem768_public(l)
         }
@@ -1954,7 +2007,7 @@ mod delegation_tests {
             1,
             "one TPM command at a time"
         );
-        assert!(root.ops.load(Ordering::SeqCst) >= 50 * 2);
+        assert!(root.ops.load(Ordering::SeqCst) >= 50);
         assert_eq!(p.queue_waiting(), 0);
     }
 

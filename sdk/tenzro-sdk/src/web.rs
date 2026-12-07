@@ -30,7 +30,7 @@ pub const PAYMENT_RESPONSE_HEADER: &str = "PAYMENT-RESPONSE";
 /// The protocol version Tenzro facilitators speak.
 pub const X402_VERSION: u32 = 2;
 /// The default scheme order: a channel voucher, then a signed payment.
-pub const DEFAULT_SCHEMES: [&str; 2] = ["batch-settlement", "tenzro-hybrid"];
+pub const DEFAULT_SCHEMES: [&str; 2] = ["batch-settlement", "tenzro-mldsa65"];
 
 /// One way to pay, as a resource server offers it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -761,8 +761,7 @@ impl PayingClient {
 /// The voucher a serving node signed for an agent (`tenzro_agentVoucher`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct SignedAgentVoucher {
-    /// The serving node's composite signature (hardware P-256 leg, plus the
-    /// ML-DSA-65 leg when it has one), as JSON.
+    /// The serving node's account signature, `{"ml_dsa": hex, "slh_dsa"?: hex}`.
     pub signature: serde_json::Value,
     pub agent: AgentVoucherSigner,
 }

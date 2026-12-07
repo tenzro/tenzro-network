@@ -43,8 +43,8 @@ Every `id` is **derived** from a public key, never drawn at random: the first
 
 | Form | `id` is derived from |
 |---|---|
-| `human:{id}` | the passkey credential's P-256 public key (`x \|\| y`) |
-| `machine:{id}` (device key) | the machine's TPM or Secure Enclave P-256 device key |
+| `human:{id}` | the holder's ML-DSA-65 public key, which its passkey unlocks (unverified) |
+| `machine:{id}` (device key) | the machine's ML-DSA-65 device key |
 | `machine:{id}` (machine root) | the machine root folded from its TPM endorsement key's name |
 | `machine:{controller}:{id}` | the controller id and the machine's own device key |
 | `institution:{lei}:{id}` | the LEI and the institution's controller key |
@@ -85,9 +85,10 @@ A record fetched from another node is dropped, not cached, when it fails.
 
 ### 3.1 Create
 
-1. The key is created inside the holder's hardware: a passkey authenticator
-   for a human, the TPM or Secure Enclave for a machine
-   (`tenzro_device_key::signer`). The private key never leaves it.
+1. The ML-DSA-65 key (and an SLH-DSA-SHAKE-192s key for a root) is derived
+   from hardware-held secret material: in the browser from the passkey's
+   WebAuthn PRF output for a human, from the TPM or Secure Enclave for a
+   machine (`tenzro_device_key::signer`).
 2. The DID is derived from that key (section 2).
 3. Registration proves possession: a passkey enrols by answering a
    node-issued, single-use custody challenge with user verification from a
@@ -106,8 +107,8 @@ Resolve via RPC:
 The node returns a W3C DID Document with `verificationMethod`, `authentication`,
 `assertionMethod`, `keyAgreement`, and `service` entries. A node's own
 document (`tenzro_nodeDidDocument`) lists the node's ML-DSA-65 key as the
-`#pq-key-1` method, ahead of the classical ones, and carries an
-`ecdsa-jcs-2019` Data Integrity proof by its hardware key.
+`#pq-key-1` method and carries an
+`mldsa65-jcs-2024` Data Integrity proof by that key.
 
 ### 3.3 Update
 
@@ -116,16 +117,17 @@ binding or revoking a device, moving a machine to a new owner) each answer a
 node-issued challenge naming the exact change, signed by a key the identity
 already holds. Node administration authorises none of them by itself.
 
-An identity's governing key can move to ML-DSA-65 with
-`tenzro_rotateIdentityToPq`, signed by the current governing key and the new
-key; the DID does not change, and after the first rotation the P-256 key no
-longer governs.
+An identity enrols an ML-DSA-65 key with `tenzro_rotateIdentityKey`, signed
+by the new key and, for a replacement, the enrolled key, each also with its
+SLH-DSA-SHAKE-192s signature; the DID does not change. The next key is
+committed in advance: `SHA-256("tenzro/identity/next-key/v2" || len(ml_dsa) u32
+BE || ml_dsa)`.
 
 ### 3.4 Revoke (Deactivate)
 
 Obtain the root's approval of a `revoke_identity` custody challenge over
-`revocation_target(did, reason)`: a human approves with its passkey, an
-autonomous machine with its hardware key, a delegated agent is revoked by the
+`revocation_target(did, reason)`: a human approves with its ML-DSA-65 key, an
+autonomous machine with its machine key, a delegated agent is revoked by the
 controller its terms name, and a machine a root registered by the root its DID
 is derived under. Put the approval in a `RevokeIdentity` transaction, sign it
 with any account and submit it with `tenzro_revokeIdentity`; the node checks the
@@ -156,8 +158,8 @@ to a document with `deactivated: true`.
 
 `did:tenzro` subjects may be the subject of W3C VC Data Model v2.0
 credentials: KYC certifications, audits, ratings and capability grants. A
-credential is signed by its issuer's hardware key or passkey with an
-`ecdsa-jcs-2019` Data Integrity proof, the issuer's DID must derive from that
+credential is signed by its issuer's ML-DSA-65 key with an
+`mldsa65-jcs-2024` Data Integrity proof, the issuer's DID must derive from that
 key, and revocation is a Bitstring Status List entry signed by the same
 issuer. Any issuer may issue; relying parties decide which issuers they
 recognize in their own trust lists. The credential model, revocation and

@@ -5,7 +5,7 @@
 #include "tz_hash.h"
 #include "tz_json.h"
 
-static const char PREFIX[] = "CompositeAlgorithmSignatures2025";
+static const char PREFIX[] = "TenzroSignature2026";
 static const char VOUCHER_DOMAIN[] = "tenzro/escrow-voucher";
 static const char READING_DOMAIN[] = "tenzro/sensor-reading";
 
@@ -16,7 +16,7 @@ tz_status tz_message_representative(const char *context,
 {
     static const uint8_t empty = 0;
     const size_t prefix_len = sizeof(PREFIX) - 1;
-    const size_t label_len = sizeof(TZ_LABEL_MLDSA65_P256) - 1;
+    const size_t label_len = sizeof(TZ_LABEL_MLDSA65) - 1;
     size_t context_len;
     size_t total;
     uint8_t *p = out;
@@ -35,7 +35,7 @@ tz_status tz_message_representative(const char *context,
     }
     memcpy(p, PREFIX, prefix_len);
     p += prefix_len;
-    memcpy(p, TZ_LABEL_MLDSA65_P256, label_len);
+    memcpy(p, TZ_LABEL_MLDSA65, label_len);
     p += label_len;
     *p++ = (uint8_t)context_len;
     memcpy(p, context, context_len);
@@ -45,26 +45,6 @@ tz_status tz_message_representative(const char *context,
     }
     *out_len = total;
     return TZ_OK;
-}
-
-tz_status tz_signing_digest(const char *context,
-                            const uint8_t *message, size_t message_len,
-                            uint8_t digest[32])
-{
-    uint8_t representative[TZ_REPRESENTATIVE_MAX];
-    size_t len = 0;
-    tz_status status;
-
-    if (digest == NULL) {
-        return TZ_ERR_ARGUMENT;
-    }
-    status = tz_message_representative(context, message, message_len,
-                                       representative, sizeof(representative),
-                                       &len);
-    if (status != TZ_OK) {
-        return status;
-    }
-    return tz_sha256(representative, len, digest) == 0 ? TZ_OK : TZ_ERR_HASH;
 }
 
 void tz_escrow_voucher_bytes(uint64_t chain_id, const uint8_t escrow_id[32],
@@ -172,9 +152,7 @@ static void put_u64(struct tz_writer *w, uint64_t value)
 tz_status tz_sensor_reading_evidence(const char *device_did,
                                      const uint8_t payload_digest[32],
                                      uint64_t measured_at_ms,
-                                     const uint8_t p256_signature[64],
-                                     const uint8_t *ml_dsa_signature,
-                                     size_t ml_dsa_len,
+                                     const uint8_t ml_dsa_signature[TZ_MLDSA65_SIGNATURE_LEN],
                                      char *out, size_t out_capacity,
                                      size_t *out_len)
 {
@@ -182,9 +160,8 @@ tz_status tz_sensor_reading_evidence(const char *device_did,
     size_t did_len;
     size_t i;
 
-    if (device_did == NULL || payload_digest == NULL || p256_signature == NULL ||
-        out == NULL || out_len == NULL || out_capacity == 0 ||
-        (ml_dsa_signature == NULL) != (ml_dsa_len == 0)) {
+    if (device_did == NULL || payload_digest == NULL || ml_dsa_signature == NULL ||
+        out == NULL || out_len == NULL || out_capacity == 0) {
         return TZ_ERR_ARGUMENT;
     }
     did_len = strlen(device_did);
@@ -207,15 +184,9 @@ tz_status tz_sensor_reading_evidence(const char *device_did,
     put_hex(&w, payload_digest, 32);
     put_text(&w, "\",\"measured_at_ms\":");
     put_u64(&w, measured_at_ms);
-    put_text(&w, ",\"signature\":{\"classical\":{\"form\":\"raw\",\"signature\":\"");
-    put_hex(&w, p256_signature, 64);
-    put_text(&w, "\"}");
-    if (ml_dsa_len != 0) {
-        put_text(&w, ",\"pq\":\"");
-        put_hex(&w, ml_dsa_signature, ml_dsa_len);
-        put_text(&w, "\"");
-    }
-    put_text(&w, "}}}");
+    put_text(&w, ",\"signature\":{\"ml_dsa\":\"");
+    put_hex(&w, ml_dsa_signature, TZ_MLDSA65_SIGNATURE_LEN);
+    put_text(&w, "\"}}}");
     if (w.full) {
         return TZ_ERR_SPACE;
     }
@@ -338,10 +309,9 @@ tz_status tz_transaction_hash(const tz_tx_header *header,
 
 tz_status tz_transfer_request(uint64_t id, const tz_tx_header *header,
                               const uint8_t amount_le[16],
-                              const uint8_t public_key[64],
-                              const uint8_t p256_signature[64],
-                              const uint8_t *ml_dsa_signature,
-                              size_t ml_dsa_len, char *out,
+                              const uint8_t public_key[TZ_MLDSA65_PUBLIC_KEY_LEN],
+                              const uint8_t ml_dsa_signature[TZ_MLDSA65_SIGNATURE_LEN],
+                              char *out,
                               size_t out_capacity, size_t *out_len)
 {
     struct tz_writer w;
@@ -352,8 +322,8 @@ tz_status tz_transfer_request(uint64_t id, const tz_tx_header *header,
     tz_status status;
 
     if (header == NULL || amount_le == NULL || public_key == NULL ||
-        p256_signature == NULL || out == NULL || out_len == NULL ||
-        out_capacity == 0 || (ml_dsa_signature == NULL) != (ml_dsa_len == 0) ||
+        ml_dsa_signature == NULL || out == NULL || out_len == NULL ||
+        out_capacity == 0 ||
         header->timestamp_ms < 0 || header->valid_until_ms < 0) {
         return TZ_ERR_ARGUMENT;
     }
@@ -389,16 +359,10 @@ tz_status tz_transfer_request(uint64_t id, const tz_tx_header *header,
     put_text(&w, ",\"tx_type\":");
     put(&w, type, type_len);
     put_text(&w, ",\"public_key\":\"");
-    put_hex(&w, public_key, 64);
-    put_text(&w, "\",\"signature\":{\"classical\":{\"form\":\"raw\",\"signature\":\"");
-    put_hex(&w, p256_signature, 64);
-    put_text(&w, "\"}");
-    if (ml_dsa_len != 0) {
-        put_text(&w, ",\"pq\":\"");
-        put_hex(&w, ml_dsa_signature, ml_dsa_len);
-        put_text(&w, "\"");
-    }
-    put_text(&w, "}}}");
+    put_hex(&w, public_key, TZ_MLDSA65_PUBLIC_KEY_LEN);
+    put_text(&w, "\",\"signature\":{\"ml_dsa\":\"");
+    put_hex(&w, ml_dsa_signature, TZ_MLDSA65_SIGNATURE_LEN);
+    put_text(&w, "\"}}}");
     if (w.full) {
         return TZ_ERR_SPACE;
     }
@@ -409,9 +373,9 @@ tz_status tz_transfer_request(uint64_t id, const tz_tx_header *header,
 
 static const char ACCOUNT_DOMAIN[] = "tenzro/account";
 
-tz_status tz_account_slot(const uint8_t public_key[64], uint8_t slot[32])
+tz_status tz_account_slot(const uint8_t public_key[TZ_MLDSA65_PUBLIC_KEY_LEN], uint8_t slot[32])
 {
-    uint8_t preimage[sizeof(ACCOUNT_DOMAIN) - 1 + 2 + 64];
+    uint8_t preimage[sizeof(ACCOUNT_DOMAIN) - 1 + 1 + TZ_MLDSA65_PUBLIC_KEY_LEN];
     uint8_t digest[32];
     size_t n = sizeof(ACCOUNT_DOMAIN) - 1;
 
@@ -419,9 +383,8 @@ tz_status tz_account_slot(const uint8_t public_key[64], uint8_t slot[32])
         return TZ_ERR_ARGUMENT;
     }
     memcpy(preimage, ACCOUNT_DOMAIN, n);
-    preimage[n++] = 0x02; /* the P-256 account key */
-    preimage[n++] = 64;
-    memcpy(preimage + n, public_key, 64);
+    preimage[n++] = 0x03; /* an ML-DSA-65 account key */
+    memcpy(preimage + n, public_key, TZ_MLDSA65_PUBLIC_KEY_LEN);
     if (tz_sha256(preimage, sizeof(preimage), digest) != 0) {
         return TZ_ERR_HASH;
     }
@@ -455,8 +418,8 @@ static int plain_word(const char *text, int comma)
 
 tz_status tz_enrolment_command(const char *name, const char *controller_did,
                                const char *capabilities,
-                               const uint8_t public_key[64], char *out,
-                               size_t out_capacity, size_t *out_len)
+                               const uint8_t public_key[TZ_MLDSA65_PUBLIC_KEY_LEN],
+                               char *out, size_t out_capacity, size_t *out_len)
 {
     struct tz_writer w;
 
@@ -474,7 +437,7 @@ tz_status tz_enrolment_command(const char *name, const char *controller_did,
     put_text(&w, " --controller ");
     put_text(&w, controller_did);
     put_text(&w, " --public-key ");
-    put_hex(&w, public_key, 64);
+    put_hex(&w, public_key, TZ_MLDSA65_PUBLIC_KEY_LEN);
     put_text(&w, " --capabilities ");
     put_text(&w, capabilities);
     if (w.full) {

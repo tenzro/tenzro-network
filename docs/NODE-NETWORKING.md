@@ -312,7 +312,7 @@ each node's own key, directly or through relays. Nothing a node, the
 installer or the operations scripts in this repository do depends on a VPN
 or private overlay network, or on SSH carried over one.
 
-Between Tenzro endpoints the key exchange is the hybrid only: a peer offering a classical share alone, on a fresh or a resumed session, is refused. Relay HTTPS, relay records and address lookup keep X25519 as a fallback for TLS terminators without the hybrid. Beside iroh's Ed25519 endpoint key, each node makes an ML-DSA-65 endpoint key every boot, bound to its endpoint record by the machine's hardware ML-DSA key; on every connection each side signs the TLS exporter with it, and nodes keep pins of each identity's hardware ML-DSA key across restarts, refusing a later record without the binding or bound by another key.
+Between Tenzro endpoints the key exchange is the hybrid only: a peer offering an X25519 share alone, on a fresh or a resumed session, is refused, and so are relays, relay records and address lookup. iroh's Ed25519 endpoint key is a transport id. The machine's ML-DSA-65 key signs the endpoint record that binds the identity to it; on every connection each side signs the TLS exporter with that key, and nodes keep pins of each identity's ML-DSA-65 key across restarts, refusing a later record without the binding or bound by another key.
 
 An operator may still run such a network for their own administrative
 access, or forward a port over it for convenience. That stays outside the

@@ -36,9 +36,7 @@
 //!    index it already sent in the epoch, nor a record the chain's tally
 //!    or its own pool already covers, so it sends none it can know will be
 //!    refused. Two members can still send the same record at the same
-//!    moment, each before the other's has reached it: a member kept from
-//!    its turn because its own key enrolment had not executed sends as soon
-//!    as it has, whatever turn it is by then. The chain takes the first and
+//!    moment, each before the other's has reached it. The chain takes the first and
 //!    refuses the second, so the checkpoint is counted once either way. The
 //!    queue lives in memory: a restarted node starts with none, which costs
 //!    credit for the certificates it held and nothing else.
@@ -473,7 +471,7 @@ enum Sent {
 /// The recorder of one validator.
 pub struct CheckpointRecorder {
     consensus: Arc<ConsensusHandle>,
-    signer: Arc<dyn tenzro_crypto::composite::HybridSigner>,
+    signer: Arc<dyn tenzro_crypto::account_signature::AccountSigner>,
     storage: Arc<RocksDbStore>,
     chain_id: u64,
     nonces: Arc<crate::payment_rails::NonceReservation>,
@@ -494,7 +492,7 @@ impl CheckpointRecorder {
     /// is how long each rank behind the first waits (see [`rank_step_for`]).
     pub fn new(
         consensus: Arc<ConsensusHandle>,
-        signer: Arc<dyn tenzro_crypto::composite::HybridSigner>,
+        signer: Arc<dyn tenzro_crypto::account_signature::AccountSigner>,
         storage: Arc<RocksDbStore>,
         chain_id: u64,
         nonces: Arc<crate::payment_rails::NonceReservation>,
@@ -543,42 +541,6 @@ impl CheckpointRecorder {
 
     async fn handle(self: Arc<Self>, cert: Certificate, rank: u64) {
         let cp = &cert.checkpoint;
-        // A validator's first transaction is the enrolment of its ML-DSA-65
-        // key, and nothing else is admitted from its account before that has
-        // executed. It is sent here, ahead of the work check, so a chain
-        // that is idle from genesis still seats its validators' keys (once;
-        // a retry interval inside spaces any repeat) instead of waiting for
-        // the first real transaction.
-        {
-            let this = self.clone();
-            let enrolled = tokio::task::spawn_blocking(move || {
-                let kv: Arc<dyn tenzro_storage::KvStore> = this.storage.clone();
-                crate::node::ensure_pq_key_enrolled(
-                    &this.consensus,
-                    &this.signer,
-                    &kv,
-                    this.chain_id,
-                    &this.nonces,
-                    &this.gossip,
-                )
-            })
-            .await;
-            match enrolled {
-                // Enrolled, or the enrolment is on its way: the record is
-                // held all the same and sent once the enrolment has executed
-                // (see `send`), so a checkpoint certified meanwhile is not
-                // lost to this member's turn.
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => {
-                    warn!(error = %e, "validator key enrolment not submitted");
-                    return;
-                }
-                Err(e) => {
-                    warn!(error = %e, "enrolment task failed");
-                    return;
-                }
-            }
-        }
         // Whether the checkpoint certifies work comes first: the last
         // checkpoints of an epoch are often certified after the core has
         // moved to the next one, and one of them that certifies no work is
@@ -804,15 +766,9 @@ impl CheckpointRecorder {
         })
         .await;
         match submitted {
-            Ok(Ok(Some(_))) => {
+            Ok(Ok(_)) => {
                 self.stats.submitted.fetch_add(1, Ordering::AcqRel);
                 Sent::Yes
-            }
-            // The key enrolment of the account is on its way: nothing was
-            // submitted, so a later attempt is still allowed.
-            Ok(Ok(None)) => {
-                self.gate.forget(cp.epoch, cp.index);
-                Sent::Later
             }
             Ok(Err(e)) => {
                 self.gate.forget(cp.epoch, cp.index);

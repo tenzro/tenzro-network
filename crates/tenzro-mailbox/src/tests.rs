@@ -4,15 +4,15 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
-use tenzro_crypto::testing::TestHybridSigner;
-use tenzro_crypto::{CompositeSignature, HybridSigner, SignatureContext};
+use tenzro_crypto::testing::TestAccountSigner;
+use tenzro_crypto::{AccountPublicKey, AccountSignature, AccountSigner, SignatureContext};
 use tenzro_types::payment_authorization::{EscrowVoucher, escrow_voucher_preimage};
 
 use crate::service::entry_id;
 use crate::store::faults::fail_writes;
 use crate::{
     Action, Auth, Capability, Deposit, DepositPolicy, EscrowView, Ledger, Mailbox, MailboxConfig,
-    MailboxError, SenderProof, SigningKey, auth_preimage, deposit_binding, sender_preimage,
+    MailboxError, SenderProof, auth_preimage, deposit_binding, sender_preimage,
 };
 
 const CHAIN: u64 = 13380;
@@ -26,14 +26,14 @@ const CAROL: &str = "did:tenzro:human:carol";
 #[derive(Default)]
 struct FakeLedger {
     /// The keys that act for each DID.
-    dids: Mutex<HashMap<String, Vec<SigningKey>>>,
+    dids: Mutex<HashMap<String, Vec<AccountPublicKey>>>,
     /// The keys that act for each account.
-    accounts: Mutex<HashMap<[u8; 32], Vec<SigningKey>>>,
+    accounts: Mutex<HashMap<[u8; 32], Vec<AccountPublicKey>>>,
     escrows: Mutex<HashMap<[u8; 32], EscrowView>>,
 }
 
-fn key_among(keys: Option<&Vec<SigningKey>>, public_key: &[u8]) -> Option<SigningKey> {
-    keys?.iter().find(|k| k.key.p256 == public_key).cloned()
+fn key_among(keys: Option<&Vec<AccountPublicKey>>, public_key: &[u8]) -> Option<AccountPublicKey> {
+    keys?.iter().find(|k| k.ml_dsa == public_key).cloned()
 }
 
 #[async_trait]
@@ -42,7 +42,7 @@ impl Ledger for FakeLedger {
         &self,
         public_key: &[u8],
         account: &[u8; 32],
-    ) -> Result<Option<SigningKey>, MailboxError> {
+    ) -> Result<Option<AccountPublicKey>, MailboxError> {
         Ok(key_among(self.accounts.lock().get(account), public_key))
     }
 
@@ -50,7 +50,7 @@ impl Ledger for FakeLedger {
         &self,
         did: &str,
         public_key: &[u8],
-    ) -> Result<Option<SigningKey>, MailboxError> {
+    ) -> Result<Option<AccountPublicKey>, MailboxError> {
         Ok(key_among(self.dids.lock().get(did), public_key))
     }
 
@@ -59,39 +59,36 @@ impl Ledger for FakeLedger {
     }
 }
 
-/// An operator, a payer with an escrow for the operator and a passkey its
+/// An operator, a payer with an escrow for the operator and a second key its
 /// keystore links, a recipient with a root key and two more devices, and a
 /// third party.
 struct World {
     ledger: Arc<FakeLedger>,
-    operator: Arc<TestHybridSigner>,
-    payer: TestHybridSigner,
-    payer_passkey: TestHybridSigner,
-    bob_root: TestHybridSigner,
-    bob_phone: TestHybridSigner,
-    bob_passkey: TestHybridSigner,
-    carol: TestHybridSigner,
+    operator: Arc<TestAccountSigner>,
+    payer: TestAccountSigner,
+    payer_linked_key: TestAccountSigner,
+    bob_root: TestAccountSigner,
+    bob_phone: TestAccountSigner,
+    bob_linked_key: TestAccountSigner,
+    carol: TestAccountSigner,
     dir: tempfile::TempDir,
 }
 
-fn signing_key(signer: &TestHybridSigner) -> SigningKey {
-    SigningKey {
-        key: signer.public_key().clone(),
-        rp_id: None,
-    }
+fn signing_key(signer: &TestAccountSigner) -> AccountPublicKey {
+    signer.public_key().clone()
 }
 
 impl World {
     fn new() -> Self {
         let world = Self {
             ledger: Arc::new(FakeLedger::default()),
-            operator: Arc::new(TestHybridSigner::hybrid(1)),
-            payer: TestHybridSigner::hybrid(2),
-            payer_passkey: TestHybridSigner::hybrid(7),
-            bob_root: TestHybridSigner::hybrid(3),
-            bob_phone: TestHybridSigner::p256_only(4),
-            bob_passkey: TestHybridSigner::p256_only(5),
-            carol: TestHybridSigner::hybrid(6),
+            operator: Arc::new(TestAccountSigner::new(1)),
+            payer: TestAccountSigner::new(2),
+            payer_linked_key: TestAccountSigner::new(7),
+            bob_root: TestAccountSigner::new(3),
+            bob_phone: TestAccountSigner::new(4),
+            bob_linked_key: TestAccountSigner::new(5),
+            carol: TestAccountSigner::new(6),
             dir: tempfile::tempdir().expect("tempdir"),
         };
         world.ledger.dids.lock().insert(
@@ -99,7 +96,7 @@ impl World {
             vec![
                 signing_key(&world.bob_root),
                 signing_key(&world.bob_phone),
-                signing_key(&world.bob_passkey),
+                signing_key(&world.bob_linked_key),
             ],
         );
         world
@@ -111,10 +108,7 @@ impl World {
             world.payer.public_key().account_slot(),
             vec![
                 signing_key(&world.payer),
-                SigningKey {
-                    key: world.payer_passkey.public_key().clone(),
-                    rp_id: Some("tenzro.com".to_string()),
-                },
+                signing_key(&world.payer_linked_key),
             ],
         );
         world.ledger.escrows.lock().insert(
@@ -147,7 +141,7 @@ impl World {
 
     fn voucher_by(
         &self,
-        signer: &TestHybridSigner,
+        signer: &TestAccountSigner,
         cumulative_amount: u128,
         binding: [u8; 32],
     ) -> EscrowVoucher {
@@ -156,7 +150,7 @@ impl World {
             escrow_id: ESCROW,
             cumulative_amount,
             binding,
-            public_key: signer.public_key().p256.clone(),
+            public_key: signer.public_key().ml_dsa.clone(),
             signature: signer
                 .sign(SignatureContext::EscrowVoucher, &message)
                 .expect("sign"),
@@ -184,16 +178,16 @@ impl World {
     }
 
     /// `deposit` with a proof that `signer` is `did`.
-    fn sent_by(&self, mut deposit: Deposit, signer: &TestHybridSigner, did: &str) -> Deposit {
+    fn sent_by(&self, mut deposit: Deposit, signer: &TestAccountSigner, did: &str) -> Deposit {
         let message = sender_preimage(
-            &operator_p256(),
+            &operator_key(),
             did,
             &deposit.voucher.escrow_id,
             &deposit.voucher.binding,
         );
         deposit.sender = Some(SenderProof {
             did: did.to_string(),
-            public_key: signer.public_key().p256.clone(),
+            public_key: signer.public_key().ml_dsa.clone(),
             signature: signer
                 .sign(SignatureContext::Mailbox, &message)
                 .expect("sign"),
@@ -202,28 +196,28 @@ impl World {
     }
 }
 
-/// The operator's P-256 key: `World::operator`'s.
-fn operator_p256() -> Vec<u8> {
-    TestHybridSigner::hybrid(1).public_key().p256.clone()
+/// The operator's ML-DSA-65 key: `World::operator`'s.
+fn operator_key() -> Vec<u8> {
+    TestAccountSigner::new(1).public_key().ml_dsa.clone()
 }
 
 /// A capability for `recipient` at this mailbox under `epoch`, signed by
 /// `signer`.
 fn capability(
-    signer: &TestHybridSigner,
+    signer: &TestAccountSigner,
     recipient: &str,
     depositor: Option<&str>,
     epoch: u64,
     expires_at_ms: u64,
 ) -> Capability {
     let mut capability = Capability {
-        operator_key: operator_p256(),
+        operator_key: operator_key(),
         recipient_did: recipient.to_string(),
         policy_epoch: epoch,
         depositor_did: depositor.map(str::to_string),
         expires_at_ms,
-        public_key: signer.public_key().p256.clone(),
-        signature: CompositeSignature::default(),
+        public_key: signer.public_key().ml_dsa.clone(),
+        signature: AccountSignature::default(),
     };
     capability.signature = signer
         .sign(SignatureContext::Mailbox, &capability.preimage())
@@ -231,12 +225,12 @@ fn capability(
     capability
 }
 
-fn auth(signer: &TestHybridSigner, action: Action, did: &str, id: &str, nonce: u8) -> Auth {
+fn auth(signer: &TestAccountSigner, action: Action, did: &str, id: &str, nonce: u8) -> Auth {
     auth_at(signer, action, did, id, nonce, NOW)
 }
 
 fn auth_at(
-    signer: &TestHybridSigner,
+    signer: &TestAccountSigner,
     action: Action,
     did: &str,
     id: &str,
@@ -248,11 +242,11 @@ fn auth_at(
         did: did.to_string(),
         timestamp_ms,
         nonce,
-        public_key: signer.public_key().p256.clone(),
+        public_key: signer.public_key().ml_dsa.clone(),
         signature: signer
             .sign(
                 SignatureContext::Mailbox,
-                &auth_preimage(&operator_p256(), action, did, id, timestamp_ms, &nonce),
+                &auth_preimage(&operator_key(), action, did, id, timestamp_ms, &nonce),
             )
             .expect("sign"),
     }
@@ -327,7 +321,7 @@ async fn a_deposit_is_collected_from_another_device_and_the_operator_is_paid() {
 }
 
 #[tokio::test]
-async fn a_bound_passkey_collects() {
+async fn a_linked_key_collects() {
     let w = World::new();
     let mailbox = w.mailbox();
     let receipt = mailbox
@@ -336,7 +330,7 @@ async fn a_bound_passkey_collects() {
         .expect("deposit");
     let nonce = [9u8; 16];
     let message = auth_preimage(
-        &operator_p256(),
+        &operator_key(),
         Action::Collect,
         BOB,
         &receipt.id,
@@ -347,18 +341,16 @@ async fn a_bound_passkey_collects() {
         did: BOB.to_string(),
         timestamp_ms: NOW,
         nonce,
-        public_key: w.bob_passkey.public_key().p256.clone(),
-        signature: CompositeSignature {
-            classical: w
-                .bob_passkey
-                .sign_passkey(0x05, SignatureContext::Mailbox, &message),
-            pq: None,
-        },
+        public_key: w.bob_linked_key.public_key().ml_dsa.clone(),
+        signature: w
+            .bob_linked_key
+            .sign(SignatureContext::Mailbox, &message)
+            .expect("sign"),
     };
     let (_, bytes) = mailbox
         .collect(&assertion, &receipt.id, NOW)
         .await
-        .expect("collect with a passkey");
+        .expect("collect with a linked key");
     assert_eq!(bytes, sealed());
 }
 
@@ -604,31 +596,28 @@ async fn each_deposit_needs_the_voucher_to_cover_the_running_total() {
 }
 
 #[tokio::test]
-async fn a_passkey_the_payers_keystore_links_pays() {
+async fn a_key_the_payers_keystore_links_pays() {
     let w = World::new();
     let mailbox = w.mailbox();
     let sha: [u8; 32] = Sha256::digest(sealed()).into();
     let binding = deposit_binding(BOB, &sha, LIFETIME_S);
     let message = escrow_voucher_preimage(CHAIN, &ESCROW, CHARGE, &binding);
     let mut deposit = w.deposit(&sealed(), CHARGE);
-    deposit.voucher.public_key = w.payer_passkey.public_key().p256.clone();
-    deposit.voucher.signature =
-        w.payer_passkey
-            .sign_passkey_composite(0x05, SignatureContext::EscrowVoucher, &message);
+    deposit.voucher.public_key = w.payer_linked_key.public_key().ml_dsa.clone();
+    deposit.voucher.signature = w
+        .payer_linked_key
+        .sign(SignatureContext::EscrowVoucher, &message)
+        .expect("sign");
     mailbox.deposit(&deposit, NOW).await.expect("deposit");
 
-    // The same passkey without its ML-DSA-65 leg does not.
+    // A P-256 signature by the same holder pays for nothing.
     let other: [u8; 32] = Sha256::digest([9u8; 100]).into();
     let binding = deposit_binding(BOB, &other, LIFETIME_S);
     let message = escrow_voucher_preimage(CHAIN, &ESCROW, CHARGE * 2, &binding);
     let mut deposit = w.deposit(&[9; 100], CHARGE * 2);
-    deposit.voucher.public_key = w.payer_passkey.public_key().p256.clone();
-    deposit.voucher.signature = CompositeSignature {
-        classical: w
-            .payer_passkey
-            .sign_passkey(0x05, SignatureContext::EscrowVoucher, &message),
-        pq: None,
-    };
+    deposit.voucher.public_key = w.payer_linked_key.public_key().ml_dsa.clone();
+    deposit.voucher.signature =
+        AccountSignature::new(w.payer_linked_key.sign_external(&message).expect("p256"));
     assert!(unpaid(mailbox.deposit(&deposit, NOW).await));
 }
 
@@ -1496,11 +1485,10 @@ async fn serve_node(node: FakeNode) -> crate::RpcLedger {
     crate::RpcLedger::new(url)
 }
 
-fn key_answer(signer: &TestHybridSigner, rp_id: Option<&str>) -> serde_json::Value {
+fn key_answer(signer: &TestAccountSigner) -> serde_json::Value {
     serde_json::json!({
-        "p256": hex::encode(&signer.public_key().p256),
-        "ml_dsa": signer.public_key().pq.as_ref().map(hex::encode),
-        "rp_id": rp_id,
+        "ml_dsa": hex::encode(&signer.public_key().ml_dsa),
+        "slh_dsa": signer.public_key().slh_dsa.as_ref().map(hex::encode),
     })
 }
 
@@ -1508,7 +1496,7 @@ fn key_answer(signer: &TestHybridSigner, rp_id: Option<&str>) -> serde_json::Val
 async fn the_ledger_is_read_through_a_nodes_open_methods() {
     let w = World::new();
     let payer = w.payer.public_key();
-    let root_account = hex::encode(tenzro_crypto::account_slot(&w.bob_root.public_key().p256));
+    let root_account = hex::encode(tenzro_crypto::account_slot(&w.bob_root.public_key().ml_dsa));
     let mut node = FakeNode {
         escrow: Some(serde_json::json!({
             "escrow_id": format!("0x{}", hex::encode(ESCROW)),
@@ -1523,26 +1511,26 @@ async fn the_ledger_is_read_through_a_nodes_open_methods() {
             "id": BOB,
             "verificationMethod": [{
                 "id": format!("{BOB}#key-1"),
-                "type": "EcdsaSecp256r1VerificationKey2019",
+                "type": "MlDsa65VerificationKey2026",
                 "controller": BOB,
                 "publicKeyMultibase": format!(
                     "z{}",
-                    bs58::encode([&[4u8][..], &w.bob_root.public_key().p256].concat()).into_string()
+                    bs58::encode(&w.bob_root.public_key().ml_dsa).into_string()
                 ),
             }],
         })),
         keys: HashMap::new(),
     };
     node.keys.insert(
-        (hex::encode(&payer.p256), hex::encode(payer.account_slot())),
-        key_answer(&w.payer, None),
+        (hex::encode(&payer.ml_dsa), hex::encode(payer.account_slot())),
+        key_answer(&w.payer),
     );
     node.keys.insert(
         (
-            hex::encode(&w.bob_phone.public_key().p256),
+            hex::encode(&w.bob_phone.public_key().ml_dsa),
             root_account.clone(),
         ),
-        key_answer(&w.bob_phone, Some("tenzro.com")),
+        key_answer(&w.bob_phone),
     );
     let ledger = serve_node(node.clone()).await;
 
@@ -1553,16 +1541,15 @@ async fn the_ledger_is_read_through_a_nodes_open_methods() {
     assert_eq!(escrow.expires_at_ms, NOW);
 
     let key = ledger
-        .account_key(&payer.p256, &payer.account_slot())
+        .account_key(&payer.ml_dsa, &payer.account_slot())
         .await
         .expect("read")
         .expect("key");
-    assert_eq!(key.key, *payer);
-    assert!(key.rp_id.is_none());
+    assert_eq!(key, *payer);
     // A key the account does not know: the node answers with an error.
     assert!(
         ledger
-            .account_key(&w.carol.public_key().p256, &payer.account_slot())
+            .account_key(&w.carol.public_key().ml_dsa, &payer.account_slot())
             .await
             .expect("read")
             .is_none()
@@ -1570,15 +1557,14 @@ async fn the_ledger_is_read_through_a_nodes_open_methods() {
 
     // A device acts for the DID through the account the DID's own key names.
     let device = ledger
-        .did_key(BOB, &w.bob_phone.public_key().p256)
+        .did_key(BOB, &w.bob_phone.public_key().ml_dsa)
         .await
         .expect("read")
         .expect("device key");
-    assert_eq!(device.key, *w.bob_phone.public_key());
-    assert_eq!(device.rp_id.as_deref(), Some("tenzro.com"));
+    assert_eq!(device, *w.bob_phone.public_key());
     assert!(
         ledger
-            .did_key(BOB, &w.carol.public_key().p256)
+            .did_key(BOB, &w.carol.public_key().ml_dsa)
             .await
             .expect("read")
             .is_none()
@@ -1592,7 +1578,7 @@ async fn the_ledger_is_read_through_a_nodes_open_methods() {
     assert!(ledger.escrow(&ESCROW).await.expect("read").is_none());
     assert!(
         ledger
-            .did_key(BOB, &w.bob_phone.public_key().p256)
+            .did_key(BOB, &w.bob_phone.public_key().ml_dsa)
             .await
             .expect("read")
             .is_none()
@@ -1602,12 +1588,12 @@ async fn the_ledger_is_read_through_a_nodes_open_methods() {
     // refused, not believed.
     let mut lying = node;
     lying.keys.insert(
-        (hex::encode(&payer.p256), hex::encode(payer.account_slot())),
-        key_answer(&w.carol, None),
+        (hex::encode(&payer.ml_dsa), hex::encode(payer.account_slot())),
+        key_answer(&w.carol),
     );
     let ledger = serve_node(lying).await;
     assert!(matches!(
-        ledger.account_key(&payer.p256, &payer.account_slot()).await,
+        ledger.account_key(&payer.ml_dsa, &payer.account_slot()).await,
         Err(MailboxError::Ledger(_))
     ));
     // A node that cannot be reached is a failure, not an absent record.
@@ -1644,7 +1630,7 @@ async fn only(w: &World, mailbox: &Mailbox, dids: &[&str], nonce: u8) -> u64 {
 #[tokio::test]
 async fn a_recipient_that_names_its_depositors_takes_mail_only_from_them() {
     let w = World::new();
-    let dave = TestHybridSigner::hybrid(8);
+    let dave = TestAccountSigner::new(8);
     w.ledger
         .dids
         .lock()
@@ -1717,7 +1703,7 @@ async fn a_recipient_that_names_its_depositors_takes_mail_only_from_them() {
 #[tokio::test]
 async fn a_capability_the_recipient_signed_lets_its_holder_deposit() {
     let w = World::new();
-    let dave = TestHybridSigner::hybrid(8);
+    let dave = TestAccountSigner::new(8);
     w.ledger
         .dids
         .lock()
@@ -1819,7 +1805,7 @@ async fn a_capability_counts_only_at_its_mailbox_under_its_policy_and_within_its
     // For another mailbox: the same capability signed over another
     // operator's key.
     let mut elsewhere = capability(&w.bob_phone, BOB, None, epoch, later);
-    elsewhere.operator_key = w.carol.public_key().p256.clone();
+    elsewhere.operator_key = w.carol.public_key().ml_dsa.clone();
     elsewhere.signature = w
         .bob_phone
         .sign(SignatureContext::Mailbox, &elsewhere.preimage())
@@ -1873,14 +1859,14 @@ async fn a_sender_proof_counts_only_at_its_mailbox() {
     only(&w, &mailbox, &[CAROL], 1).await;
     let mut deposit = w.deposit(&[1; 100], CHARGE);
     let elsewhere = sender_preimage(
-        &w.carol.public_key().p256,
+        &w.carol.public_key().ml_dsa,
         CAROL,
         &deposit.voucher.escrow_id,
         &deposit.voucher.binding,
     );
     deposit.sender = Some(SenderProof {
         did: CAROL.to_string(),
-        public_key: w.carol.public_key().p256.clone(),
+        public_key: w.carol.public_key().ml_dsa.clone(),
         signature: w
             .carol
             .sign(SignatureContext::Mailbox, &elsewhere)
@@ -1915,7 +1901,7 @@ async fn a_refused_deposit_sent_again_and_again_uses_up_its_payers_allowance() {
 
 #[test]
 fn a_sender_proof_names_the_escrow_that_pays() {
-    let operator = operator_p256();
+    let operator = operator_key();
     let binding = [7u8; 32];
     assert_ne!(
         sender_preimage(&operator, CAROL, &[1; 32], &binding),
@@ -2050,7 +2036,7 @@ async fn a_node_that_answers_with_another_escrow_or_too_much_is_refused() {
     assert!(matches!(
         serve_node(huge)
             .await
-            .did_key(BOB, &w.bob_root.public_key().p256)
+            .did_key(BOB, &w.bob_root.public_key().ml_dsa)
             .await,
         Err(MailboxError::Ledger(_))
     ));
@@ -2067,7 +2053,7 @@ fn fetch(w: &World, nonce: u8, total: u128) -> crate::PrekeyFetch {
         voucher: w.voucher_by(
             &w.payer,
             total,
-            crate::fetch_binding(&operator_p256(), BOB, &nonce),
+            crate::fetch_binding(&operator_key(), BOB, &nonce),
         ),
     }
 }
@@ -2159,7 +2145,7 @@ async fn a_fetch_that_is_not_paid_or_not_bound_to_it_is_refused() {
         voucher: w.voucher_by(
             &w.payer,
             PRICE,
-            crate::fetch_binding(&w.carol.public_key().p256, BOB, &[1; 16]),
+            crate::fetch_binding(&w.carol.public_key().ml_dsa, BOB, &[1; 16]),
         ),
     };
     assert!(unpaid_prekey(mailbox.fetch_prekey(&elsewhere, NOW).await));
@@ -2179,7 +2165,7 @@ async fn a_fetch_that_is_not_paid_or_not_bound_to_it_is_refused() {
     nobody.voucher = w.voucher_by(
         &w.payer,
         PRICE * 2,
-        crate::fetch_binding(&operator_p256(), CAROL, &[5; 16]),
+        crate::fetch_binding(&operator_key(), CAROL, &[5; 16]),
     );
     assert!(matches!(
         mailbox.fetch_prekey(&nobody, NOW).await,
@@ -2733,7 +2719,7 @@ mod group {
     /// Bob, Carol and Dave, each with the key its DID document names.
     struct Three {
         w: World,
-        dave: TestHybridSigner,
+        dave: TestAccountSigner,
         bob: GroupMember,
         carol: GroupMember,
         dave_member: GroupMember,
@@ -2742,7 +2728,7 @@ mod group {
     impl Three {
         fn new() -> Self {
             let w = World::new();
-            let dave = TestHybridSigner::hybrid(9);
+            let dave = TestAccountSigner::new(9);
             w.ledger
                 .dids
                 .lock()
@@ -2756,7 +2742,7 @@ mod group {
             }
         }
 
-        async fn vouched(&self, member: &GroupMember, key: &TestHybridSigner) -> VerifiedPackage {
+        async fn vouched(&self, member: &GroupMember, key: &TestAccountSigner) -> VerifiedPackage {
             let bytes = member
                 .package(key)
                 .expect("package")
@@ -2849,7 +2835,7 @@ mod group {
 
         // Signed by another DID's key.
         let mut stolen = package.clone();
-        stolen.public_key = t.w.bob_root.public_key().p256.clone();
+        stolen.public_key = t.w.bob_root.public_key().ml_dsa.clone();
         assert!(matches!(
             stolen.verify(t.w.ledger.as_ref()).await,
             Err(MailboxError::Unauthorized(_))
@@ -2858,7 +2844,7 @@ mod group {
         // Bob vouches, under his own DID, for a package naming Carol.
         let forged = MemberPackage {
             did: BOB.to_string(),
-            public_key: t.w.bob_root.public_key().p256.clone(),
+            public_key: t.w.bob_root.public_key().ml_dsa.clone(),
             signature: t
                 .w
                 .bob_root
@@ -2956,7 +2942,7 @@ mod files {
     /// its document names.
     struct Sharing {
         w: World,
-        dave: TestHybridSigner,
+        dave: TestAccountSigner,
         carol_key: HybridSecretKey,
         dave_key: HybridSecretKey,
     }
@@ -2964,7 +2950,7 @@ mod files {
     impl Sharing {
         fn new() -> Self {
             let w = World::new();
-            let dave = TestHybridSigner::hybrid(9);
+            let dave = TestAccountSigner::new(9);
             w.ledger
                 .dids
                 .lock()
@@ -3138,14 +3124,13 @@ async fn a_recipient_addressed_by_tag_collects_with_the_tag_key_alone() {
         crate::MailboxClient::new(&base, w.operator.public_key().clone(), terms()).expect("client");
 
     // This epoch's tag key: no DID document names it.
-    let tag_key = TestHybridSigner::hybrid(21);
-    let tag = crate::recipient_tag(tag_key.public_key()).expect("a hybrid key has a tag");
+    let tag_key = TestAccountSigner::new(21);
+    let tag = crate::recipient_tag(tag_key.public_key());
     assert!(tag.starts_with(crate::TAG_PREFIX));
     assert_ne!(
-        crate::recipient_tag(TestHybridSigner::hybrid(22).public_key()),
-        Some(tag.clone())
+        crate::recipient_tag(TestAccountSigner::new(22).public_key()),
+        tag
     );
-    assert_eq!(crate::recipient_tag(w.bob_phone.public_key()), None);
 
     let receipt = client
         .deposit(
@@ -3165,7 +3150,7 @@ async fn a_recipient_addressed_by_tag_collects_with_the_tag_key_alone() {
     assert_eq!(receipt.recipient_did, tag);
 
     // Another key, even a DID's own, does not act for the tag.
-    for other in [&w.bob_root, &TestHybridSigner::hybrid(22)] {
+    for other in [&w.bob_root, &TestAccountSigner::new(22)] {
         assert!(matches!(
             client.list(other, &tag).await,
             Err(MailboxError::Unauthorized(_))
@@ -3212,16 +3197,16 @@ async fn a_recipient_addressed_by_tag_collects_with_the_tag_key_alone() {
 
 #[test]
 fn only_the_key_a_tag_names_acts_for_it() {
-    let key = TestHybridSigner::hybrid(21);
-    let tag = crate::recipient_tag(key.public_key()).expect("tag");
-    let bytes = crate::tag_key_bytes(key.public_key());
+    let key = TestAccountSigner::new(21);
+    let tag = crate::recipient_tag(key.public_key());
+    let bytes = key.public_key().ml_dsa.clone();
     assert_eq!(
         crate::wire::tag_key(&tag, &bytes).as_ref(),
         Some(key.public_key())
     );
-    // The P-256 half alone, another key's bytes, or a DID instead of a tag.
-    assert!(crate::wire::tag_key(&tag, &key.public_key().p256).is_none());
-    let other = crate::tag_key_bytes(TestHybridSigner::hybrid(22).public_key());
+    // A P-256 key, another key's bytes, or a DID instead of a tag.
+    assert!(crate::wire::tag_key(&tag, key.external_public_key()).is_none());
+    let other = TestAccountSigner::new(22).public_key().ml_dsa.clone();
     assert!(crate::wire::tag_key(&tag, &other).is_none());
     assert!(crate::wire::tag_key(BOB, &bytes).is_none());
 }

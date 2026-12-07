@@ -11,13 +11,15 @@ hardware. It carries:
 - **Typed transactions** for every consensus transaction type, built
   client-side, checked against the node's signing payload and signed with the
   caller's hardware key.
-- **Hardware signing only**: P-256 from the TPM 2.0 (Linux, Windows) or the
-  Apple Secure Enclave through the `tenzro-device-key` native module, and the
-  ML-DSA-65 leg the hardware derives; the network requires both legs. An
-  account signs nothing until it has enrolled an ML-DSA-65 key, and
-  `AccountKeysClient.send_enrolling` enrols it on the first send. There is no
-  software key and no software fallback.
-- **x402 payers** (`tenzro-hybrid` with the payer's key, `batch-settlement`
+- **Hardware signing only**: the ML-DSA-65 account key from the TPM 2.0
+  (Linux, Windows) or the Apple Secure Enclave through the
+  `tenzro-device-key` native module is the sole authority of an account; its
+  address commits to that key. A key that signs rarely (an identity root) has
+  an SLH-DSA-SHAKE-192s key as a second required leg
+  (`AccountKeysClient.enroll_slh_dsa_key`). The hardware's P-256 key only
+  attests and signs for external protocols (DPoP). There is no software key and
+  no software fallback.
+- **x402 payers** (`tenzro-mldsa65` with the payer's key, `batch-settlement`
   from a delegated agent's channel), an HTTP client that pays, and the
   publisher gate as ASGI and WSGI middleware.
 - **Settlement plans**: the split engine, plan builders and the x402 `plan`
@@ -94,13 +96,14 @@ with NetworkRpcClient.connect() as node:
 ```
 
 `TypedTxClient` asks the node for the signing payload, checks it is the
-transaction it built (the node never signs), signs the composite message
-representative with the hardware key and submits it. `TX_KINDS` lists every
+transaction it built (the node never signs), signs the message
+representative with the ML-DSA-65 hardware key and submits it. `TX_KINDS` lists every
 transaction type the network decodes. `TypedTxClient(node).prepare(account, tx)` is a dry
 run of the same steps up to the signature: it signs and submits nothing
 (`examples/local_node.py` runs one).
 
-Sign in with a DPoP-bound access token minted for the same hardware key:
+Sign in with a DPoP-bound access token. DPoP is an external protocol that fixes ES256, so its
+proofs are signed by the hardware's P-256 device key, never by the ML-DSA-65 account key:
 
 ```python
 from tenzro import AccessCredential, HardwareDpopProver, RpcClient
@@ -112,9 +115,9 @@ node = RpcClient(node_url, credential=AccessCredential(token=access_token, prove
 Pay for a resource over x402:
 
 ```python
-from tenzro.payments import HybridPayer, PayingClient
+from tenzro.payments import AccountPayer, PayingClient
 
-client = PayingClient(HybridPayer(signer, payer_did="did:tenzro:human:..."), max_amount=10**15)
+client = PayingClient(AccountPayer(signer, payer_did="did:tenzro:human:..."), max_amount=10**15)
 article = client.get("https://pub.example/articles/2")
 ```
 
@@ -281,8 +284,8 @@ modules (`device`).
 
 | Import | What it holds |
 | --- | --- |
-| `tenzro` (core) | `RpcClient`, `AsyncRpcClient`, `RpcError`, `ApiError`, `AccessCredential`, `SseDecoder`; the signer interface and hardware signer (`tenzro.signer`), `tenzro.wallet`, the typed transaction builders (`tenzro.typed_tx`), ML-DSA-65 enrollment (`tenzro.account_keys`) |
-| `tenzro.payments` | x402 payers (`HybridPayer`, `AgentChannelPayer`, `PayingClient`), the publisher gate (`PublisherGate`, `AsyncPublisherGate`, `tenzro.payments.asgi`, `tenzro.payments.wsgi`), `PublisherPolicy`, `rsl_xml` |
+| `tenzro` (core) | `RpcClient`, `AsyncRpcClient`, `RpcError`, `ApiError`, `AccessCredential`, `SseDecoder`; the signer interface and hardware signer (`tenzro.signer`), `tenzro.wallet`, the typed transaction builders (`tenzro.typed_tx`), SLH-DSA enrollment (`tenzro.account_keys`) |
+| `tenzro.payments` | x402 payers (`AccountPayer`, `AgentChannelPayer`, `PayingClient`), the publisher gate (`PublisherGate`, `AsyncPublisherGate`, `tenzro.payments.asgi`, `tenzro.payments.wsgi`), `PublisherPolicy`, `rsl_xml` |
 | `tenzro.settlement` | `preview_split`, `split_rule_hash`, `PlanBuilder`, plan payments, refunds, payee split rules; `get_plan`, `get_plan_decision`, `get_leg_receipt`, `list_plans` |
 | `tenzro.agents` | `AgentTerms`, `delegate_agent`, `update_agent_terms`, `agent_act`, `agent_voucher`; `kill_switch_receipt`, `kill_switches_by_agent`, `kill_switches_by_controller`, `agent_quarantine`; NVIDIA OpenShell: `openshell_terms`, `mint_openshell_credential`, `openshell_session_id`, `parse_openshell_entries`, `verify_openshell_session`, `openshell_payments` |
 | `tenzro.admin` | `audit_log`, `verify_audit_log` (operator only) |
@@ -296,7 +299,7 @@ capability) and the Rust SDK (one cargo feature per capability).
 ## Development
 
 ```sh
-pip install -e . --group dev       # the SDK plus the test dependencies (pytest, cryptography); pip 25.1+
+pip install -e . --group dev       # the SDK plus the test dependencies (pytest, cryptography 50+, slh-dsa); pip 25.1+
 python tools/generate_methods.py   # after the node's method table changes
 pytest                             # tests, including the shared vectors in sdk/fixtures
 ```

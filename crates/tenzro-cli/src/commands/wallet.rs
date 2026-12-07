@@ -158,6 +158,20 @@ pub struct WalletSendCmd {
     no_wait: bool,
 }
 
+/// When the block at `height` was made, ms since the epoch, as the node at
+/// `rpc` reports it; `None` when it does not say.
+async fn block_time_ms(rpc: &crate::rpc::RpcClient, height: u64) -> Option<u64> {
+    let block: serde_json::Value = rpc
+        .call(
+            "eth_getBlockByNumber",
+            serde_json::json!([format!("0x{height:x}"), false]),
+        )
+        .await
+        .ok()?;
+    let secs = block.get("timestamp")?.as_str()?.strip_prefix("0x")?;
+    u64::from_str_radix(secs, 16).ok()?.checked_mul(1000)
+}
+
 /// Evaluate the governed sending ceiling and step-up amount for `amount_wei`
 /// against what this account already sent in the window.
 pub(crate) async fn transfer_policy_check(
@@ -179,10 +193,6 @@ pub(crate) async fn transfer_policy_check(
         governed(rpc, tp::STEP_UP_THRESHOLD_PARAM).await,
         governed(rpc, tp::WINDOW_PARAM).await,
     );
-    let head: String = rpc.call("eth_blockNumber", serde_json::json!([])).await?;
-    let head = u64::from_str_radix(head.trim_start_matches("0x"), 16).unwrap_or(0);
-    let window_blocks = policy.window_ms / tenzro_types::constants::BLOCK_TIME_MS;
-    let from_floor = head.saturating_sub(window_blocks);
     let history: serde_json::Value = rpc
         .call(
             "tenzro_getTransactionHistory",
@@ -190,30 +200,26 @@ pub(crate) async fn transfer_policy_check(
         )
         .await?;
     let me = crate::keystore::address32(from_hex)?;
-    let mut sent = 0u128;
-    for tx in history
-        .get("transactions")
-        .and_then(|v| v.as_array())
-        .into_iter()
-        .flatten()
-    {
-        let from = tx
-            .get("from")
-            .and_then(|v| v.as_str())
-            .and_then(|s| crate::keystore::address32(s).ok());
-        let height = tx.get("block_height").and_then(|v| v.as_u64()).unwrap_or(0);
-        let value = tx
-            .get("value")
-            .and_then(|v| v.as_str())
-            .and_then(|s| match s.strip_prefix("0x") {
-                Some(h) => u128::from_str_radix(h, 16).ok(),
-                None => s.parse().ok(),
-            })
-            .unwrap_or(0);
-        if from == Some(me) && height >= from_floor {
-            sent = sent.saturating_add(value);
+    let transfers = tp::sent_transfers(&history, &me);
+    // The window is time: each transfer counts by its block's own timestamp.
+    let mut block_times = std::collections::HashMap::new();
+    for transfer in &transfers {
+        if let std::collections::hash_map::Entry::Vacant(unread) =
+            block_times.entry(transfer.block_height)
+        {
+            unread.insert(block_time_ms(rpc, transfer.block_height).await);
         }
     }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(u64::MAX);
+    let sent = tp::sent_in_window(
+        &transfers,
+        |height| block_times.get(&height).copied().flatten(),
+        now_ms,
+        policy.window_ms,
+    );
     match tp::evaluate_transfer(amount_wei, sent, &policy) {
         tp::TransferDecision::Allow => Ok(()),
         tp::TransferDecision::Refuse { reason } => anyhow::bail!("{reason}; nothing was signed"),
@@ -565,7 +571,7 @@ impl WalletCreateLocalCmd {
         println!();
         output::print_field("Key namespace", &self.key_namespace);
         output::print_field("Account", &account);
-        output::print_field("P-256 public key", &hex::encode(&public.p256));
+        output::print_field("ML-DSA-65 public key", &hex::encode(&public.ml_dsa));
         println!();
         output::print_warning(
             "The account's keys are derived inside this machine's hardware for each \
@@ -579,22 +585,9 @@ impl WalletCreateLocalCmd {
         }
 
         println!();
-        match &self.rpc {
-            Some(url) => {
-                let rpc = crate::rpc::RpcClient::new(url);
-                match crate::keystore::enroll_client_pq_key(&rpc, &self.key_namespace).await {
-                    Ok(_) => output::print_success("ML-DSA-65 key enrolled for the account"),
-                    Err(e) => output::print_warning(&format!(
-                        "The ML-DSA-65 key is not enrolled yet ({e}). The account needs funds for the \
-                         gas of the enrolment; run `tenzro pq-hybrid enroll` once it has them."
-                    )),
-                }
-            }
-            None => output::print_info(
-                "The account signs nothing until its ML-DSA-65 key is enrolled: the first \
-                 transaction it sends enrolls it, or run `tenzro pq-hybrid enroll`.",
-            ),
-        }
+        output::print_info(
+            "The account signs with its ML-DSA-65 key from its first transaction; nothing is enrolled first.",
+        );
 
         Ok(())
     }
@@ -720,9 +713,9 @@ impl WalletSetSettlementPreferenceRpcCmd {
             &self.asset,
             timestamp_ms,
         );
-        let (public_key, signature) = crate::keystore::sign_composite(
+        let (public_key, signature) = crate::keystore::sign_as_client(
             &self.key_namespace,
-            tenzro_crypto::composite::SignatureContext::AccountOwner,
+            tenzro_crypto::account_signature::SignatureContext::AccountOwner,
             &preimage,
         )?;
         let rpc = crate::rpc::RpcClient::new(&self.rpc);

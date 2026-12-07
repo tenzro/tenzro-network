@@ -18,14 +18,14 @@ pub const MAX_TX_DATA_SIZE: usize = 131_072;
 pub const MAX_ZK_PROOF_SIZE: usize = 4 * 1024 * 1024;
 
 /// Most bytes the certificate of a `RecordCheckpointSigners` carries: the
-/// largest for which the signed transaction, as an account with its
-/// ML-DSA-65 leg signs it, still travels in one gossip message (1,048,576
-/// bytes, of which the message's own framing takes 56) and so also fits the
-/// 1,048,564 bytes a batch part carries (the transaction's fields and
-/// signatures take 3,655 bytes beyond the certificate). A transaction the
+/// largest for which the signed transaction, with its ML-DSA-65 key and
+/// signature, still travels in one gossip message (1,048,576 bytes, of which
+/// the message's own framing takes 56) and so also fits the 1,048,564 bytes
+/// a batch part carries (the transaction's fields, key and signature take
+/// 7,355 bytes beyond the certificate). A transaction the
 /// network cannot carry is in no block, so a certificate above this could
 /// never be recorded, and none below it is refused that a block could hold.
-pub const MAX_CHECKPOINT_RECORD_BYTES: usize = 1_044_865;
+pub const MAX_CHECKPOINT_RECORD_BYTES: usize = 1_041_165;
 
 /// Validity window [`Transaction::new`] gives a transaction: five minutes,
 /// inside both governed caps (`tx.max_validity_ms` and
@@ -44,9 +44,9 @@ pub const DEFAULT_TX_VALIDITY_MS: i64 = 300_000;
 ///
 /// # Keys
 ///
-/// A transaction names no key: the signature in [`SignedTransaction`] carries
-/// the sender's P-256 key, and an ML-DSA-65 key the account has enrolled
-/// lives in account state, not in the transaction.
+/// A transaction names no key: [`SignedTransaction`] carries the sender's
+/// ML-DSA-65 key, and an SLH-DSA key the account has enrolled lives in
+/// account state, not in the transaction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transaction {
     /// The chain ID this transaction is valid for
@@ -486,7 +486,7 @@ pub enum TransactionType {
     /// Vote on a governance proposal with a validator's bond, cast by the
     /// validator's root. A validator whose identity is rooted in a person
     /// votes by its operator signing the transaction with that person's
-    /// passkey identity, and `root_approval` is `None`. A validator whose
+    /// account key, and `root_approval` is `None`. A validator whose
     /// identity is an autonomous machine votes by `root_approval`: the
     /// hardware key its machine DID derives from approving exactly this
     /// ballot, which anyone may then submit. One ballot per validator.
@@ -500,7 +500,7 @@ pub enum TransactionType {
         /// The machine root's approval of the ballot
         /// ([`crate::agent_terms::governance_vote_target`] under
         /// [`crate::agent_terms::OP_ROOT_BALLOT`]); `None` for a
-        /// passkey-signed ballot.
+        /// ballot the operator signs.
         #[serde(default)]
         root_approval: Option<crate::agent_terms::AgentTermsApproval>,
     },
@@ -824,23 +824,22 @@ pub enum TransactionType {
         escrow_id: [u8; 32],
     },
     /// Lock `amount` from the sender behind a usage meter. The meter is
-    /// named by the account slot of its hardware P-256 key, and that key
+    /// named by the account slot of its ML-DSA-65 key, and that key
     /// signs its consent to the sender as the bond's owner
     /// ([`crate::metering::meter_bond_consent`]).
     PostMeterBond {
-        /// The meter's P-256 public key (`x || y`, 64 bytes).
+        /// The meter's ML-DSA-65 public key (1952 bytes).
         meter_public_key: Vec<u8>,
         /// Value to lock.
         #[serde(with = "crate::primitives::u128_serde")]
         amount: u128,
-        /// The meter's signature over its consent; the ML-DSA-65 leg is
-        /// checked against the key enrolled for the meter's account slot.
-        consent: crate::account_signature::CompositeSignature,
+        /// The meter key's signature over its consent.
+        consent: crate::account_signature::AccountSignature,
     },
     /// Ask to withdraw a meter bond, or, a full dispute window after asking,
     /// withdraw it.
     WithdrawMeterBond {
-        /// The meter id: the account slot of its P-256 key.
+        /// The meter id: the account slot of its ML-DSA-65 key.
         meter_id: [u8; 32],
     },
     /// Prove a meter lied about a metered charge; a proven dispute pays the
@@ -887,7 +886,7 @@ pub enum TransactionType {
     /// Set, permissionless join).
     ///
     /// On execution the VM emits a `ValidatorRegister` typed log carrying
-    /// `from || stake_le || node_key || p256_pubkey || ml_dsa_pubkey ||
+    /// `from || stake_le || node_key || ml_dsa_pubkey || slh_dsa_pubkey ||
     /// withdrawal_address || metadata_uri`. The node-side `ValidatorRegistry`
     /// consumes the log and inserts a `Candidate` entry that becomes
     /// `PendingActive` at the next epoch boundary if
@@ -897,7 +896,9 @@ pub enum TransactionType {
     ///
     /// Authorization: `tx.from` is the validator's stake-owning wallet, whose
     /// signature authorizes the transaction; `proof_of_possession` proves
-    /// control of the consensus key it registers, `node_key_proof`
+    /// control of the consensus key it registers, `slh_dsa_proof` control of
+    /// the SLH-DSA key (a registration is a long-lived object: both must
+    /// verify), `node_key_proof`
     /// control of the node key and `vrf_key_proof` control of the VRF key. Where to reach the
     /// validator is not registered: each boot announces its network endpoint
     /// signed by the consensus key.
@@ -905,11 +906,13 @@ pub enum TransactionType {
         /// 1952-byte ML-DSA-65 verifying key (FIPS 204) of the validator's
         /// hardware-held consensus key.
         ml_dsa_pubkey: Vec<u8>,
-        /// 65-byte uncompressed SEC1 P-256 key: the classical leg of the
-        /// same composite key.
-        p256_pubkey: Vec<u8>,
-        /// The node's Ed25519 key, derived from its hardware: the key its
-        /// peer bindings and availability attestations are signed with.
+        /// 48-byte SLH-DSA-SHAKE-192s verifying key (FIPS 205) of the
+        /// validator. It signs this registration, a change of the consensus
+        /// key and the validator's machine key; it never signs a vote.
+        slh_dsa_pubkey: Vec<u8>,
+        /// The node's Ed25519 transport key: the endpoint id the network
+        /// library addresses the node by. It is a library format, not
+        /// authority: what the node states is signed by its ML-DSA-65 key.
         node_key: [u8; 32],
         /// Ed25519 signature by `node_key` over the registration: proof that
         /// the registrant holds it.
@@ -920,10 +923,13 @@ pub enum TransactionType {
         /// 80-byte VRF proof by `vrf_key` over the registration: proof that
         /// the registrant holds it.
         vrf_key_proof: Vec<u8>,
-        /// Composite signature (ML-DSA-65 and P-256) by the key being
-        /// registered over the registration: proof that the registrant holds
-        /// it. The registration is refused without a valid one.
+        /// ML-DSA-65 signature by the key being registered over the
+        /// registration: proof that the registrant holds it. The
+        /// registration is refused without a valid one.
         proof_of_possession: Vec<u8>,
+        /// SLH-DSA signature by `slh_dsa_pubkey` over the same registration
+        /// message. The registration is refused without a valid one.
+        slh_dsa_proof: Vec<u8>,
         /// Address rewards / unbonded principal settle to.
         withdrawal_address: Address,
         /// Self-stake committed to the candidate. Must be ≥ the registry's
@@ -1001,7 +1007,7 @@ pub enum TransactionType {
         identity_type: String,
         /// Human-readable display / legal name.
         display_name: String,
-        /// Classical controller public key (Ed25519 / Secp256k1).
+        /// The controller's ML-DSA-65 public key (1952 bytes).
         controller_pubkey: Vec<u8>,
         /// Key type string for `controller_pubkey`.
         key_type: String,
@@ -1009,12 +1015,12 @@ pub enum TransactionType {
         wallet_id: String,
         /// On-chain address of the identity's primary wallet.
         wallet_address: Address,
-        /// ML-DSA-65 (FIPS 204) verifying key. Empty when unset.
-        pq_verifying_key: Vec<u8>,
+        /// The identity's SLH-DSA-SHAKE-192s public key (48 bytes).
+        slh_dsa_verifying_key: Vec<u8>,
         /// Additional public metadata. `BTreeMap` for deterministic ordering
         /// so the bincode tx-hash preimage is identical on every node.
         metadata: std::collections::BTreeMap<String, String>,
-        /// Proof the submitter holds `controller_pubkey`.
+        /// Proof the submitter holds both keys.
         proof: crate::identity::RegistrationProof,
     },
     /// Record a zero-knowledge proof as verified on chain.
@@ -1073,7 +1079,7 @@ pub enum TransactionType {
     },
     /// Lift an agent's quarantine. Only the owner or controller the
     /// quarantine names may send it, from the wallet its identity is
-    /// registered with (a passkey or hardware key).
+    /// registered with (a person's or a machine's ML-DSA-65 key).
     LiftAgentQuarantine {
         /// DID of the quarantined agent
         agent_did: String,
@@ -1093,19 +1099,19 @@ pub enum TransactionType {
     /// actions from then on, and no quarantine lift restores it.
     ///
     /// Authorization: the controller's registered wallet, or a bonded
-    /// account relaying the controller's verified passkey approval, whose
+    /// account relaying the controller's verified approval, whose
     /// challenge digest it records.
     RevokeDelegatedAgent {
         /// DID of the agent to revoke
         agent_did: String,
         /// DID of the controller who approved the revocation
         controller_did: String,
-        /// Digest of the custody challenge the controller's passkey signed
+        /// Digest of the custody challenge the controller's key signed
         approval_digest: [u8; 32],
     },
     /// Record a delegated agent's terms in chain state, creating the agent
-    /// or replacing its terms. Carries the controller's passkey approval,
-    /// which every validator re-checks: the passkey the controller's DID
+    /// or replacing its terms. Carries the controller's approval,
+    /// which every validator re-checks: the key the controller's DID
     /// derives from signed the custody challenge over exactly these terms.
     SetAgentTerms {
         /// The approved terms
@@ -1113,7 +1119,7 @@ pub enum TransactionType {
         /// `None` when creating the agent; the approved API-key rotation
         /// flag when replacing its terms
         rotate: Option<bool>,
-        /// The controller's passkey approval
+        /// The controller's approval
         approval: crate::agent_terms::AgentTermsApproval,
     },
     /// One action by a delegated agent, signed by the serving node that
@@ -1122,7 +1128,8 @@ pub enum TransactionType {
     AgentAct {
         /// The action
         action: crate::agent_terms::AgentAction,
-        /// The serving node's P-256 signature over the action digest
+        /// The serving node's ML-DSA-65 signature (3309 bytes) over the
+        /// action digest
         signature: Vec<u8>,
     },
     /// A bonded validator's sealed USD rates for one closed epoch, and the
@@ -1263,15 +1270,16 @@ pub enum TransactionType {
     },
     /// An operation on the sender's own keys (see
     /// [`crate::account_signature::AccountKeysOp`]): enroll or replace its
-    /// hardware ML-DSA-65 key.
+    /// optional SLH-DSA key.
     AccountKeys {
         /// The operation.
         op: crate::account_signature::AccountKeysOp,
     },
     /// A change to a passkey account's keystore (see
-    /// [`crate::keystore::KeystoreUpdate`]): link or unlink a passkey, set its
+    /// [`crate::keystore::KeystoreUpdate`]): link or unlink a key, set its
     /// recovery signers, or start, cancel or complete a recovery. Approved by
-    /// the account's passkeys or recovery signers; any account may send it.
+    /// the account's ML-DSA-65 keys or recovery signers; any account may send
+    /// it.
     KeystoreUpdate {
         /// The change and its approvals.
         update: crate::keystore::KeystoreUpdate,
@@ -1351,15 +1359,16 @@ pub enum TransactionType {
     ///
     /// Authorization: `tx.from` MUST be a registered validator with a bond.
     RotateValidatorKey {
-        /// The new key's ML-DSA leg (tagged with its scheme unless it is
-        /// the default one).
+        /// The new ML-DSA key (tagged with its scheme unless it is the
+        /// default one).
         ml_dsa_pubkey: Vec<u8>,
-        /// The new key's uncompressed SEC1 ECDSA leg.
-        p256_pubkey: Vec<u8>,
-        /// Composite signature by the new key over the registration message
-        /// for the sender's address, the new key and the registered node
-        /// key: proof that the validator holds it.
+        /// Signature by the new key over the registration message for the
+        /// sender's address, the new key and the registered node key: proof
+        /// that the validator holds it.
         proof_of_possession: Vec<u8>,
+        /// Signature by the validator's registered SLH-DSA key over the same
+        /// message: a change of consensus key needs both.
+        slh_dsa_signature: Vec<u8>,
     },
     /// A proof about the hardware of the identity whose wallet sends it:
     /// that its machine still holds its TPM this reward epoch, or a further
@@ -1369,22 +1378,21 @@ pub enum TransactionType {
         op: crate::hardware_level::HardwareProofOp,
     },
     /// Name the machine identity of the sender's validator, for a validator
-    /// whose consensus key does not name it (ML-DSA-87 / P-384), so peers
+    /// whose consensus key does not name it (ML-DSA-87), so peers
     /// hold that machine's endpoint records to its ML-DSA key from the
     /// first. Refused until governance enables it.
     ///
     /// Authorization: `tx.from` MUST be a registered validator with a bond,
     /// and both machine keys sign the registration message for it.
     RegisterValidatorMachine {
-        /// The machine's hardware P-256 key, uncompressed SEC1.
-        machine_p256: Vec<u8>,
         /// The ML-DSA-65 key the machine binds its endpoint records with.
         machine_ml_dsa: Vec<u8>,
-        /// The P-256 key's signature over the SHA-256 of the registration
-        /// message, `r || s`.
-        p256_signature: Vec<u8>,
+        /// The machine's SLH-DSA-SHAKE-192s key.
+        machine_slh_dsa: Vec<u8>,
         /// The ML-DSA-65 key's signature over the registration message.
         ml_dsa_signature: Vec<u8>,
+        /// The SLH-DSA key's signature over the registration message.
+        slh_dsa_signature: Vec<u8>,
     },
     /// A key-release operation: register or revoke a model's release policy,
     /// or record one release of its content key to an attested environment
@@ -1762,20 +1770,19 @@ pub struct SlaOutcome {
 
 /// A signed transaction ready for submission.
 ///
-/// `public_key` is the sender's P-256 key (`x || y`, 64 bytes); the account
-/// address commits to it. `signature` is its P-256 leg (raw from a TPM or the
-/// Secure Enclave, or a passkey assertion) and, when the account has enrolled
-/// a hardware ML-DSA-65 key, the ML-DSA-65 leg. That key is read from account
-/// state, and once enrolled its leg is mandatory.
+/// `public_key` is the sender's ML-DSA-65 key (1952 bytes); the account
+/// address derives from it. `signature` is its ML-DSA-65 signature and, when
+/// the account has enrolled an SLH-DSA key, the SLH-DSA leg. That key is read
+/// from account state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedTransaction {
     /// The transaction.
     pub transaction: Transaction,
-    /// The sender's P-256 public key, `x || y`.
+    /// The sender's ML-DSA-65 public key.
     #[serde(with = "hex::serde")]
     pub public_key: Vec<u8>,
     /// The signature over the transaction hash.
-    pub signature: crate::account_signature::CompositeSignature,
+    pub signature: crate::account_signature::AccountSignature,
     #[serde(skip)]
     hash: Option<Hash>,
 }
@@ -1783,26 +1790,22 @@ pub struct SignedTransaction {
 impl SignedTransaction {
     /// Wraps a transaction signed by an external wallet ([`TransactionType::ExternalEvm`]
     /// or [`TransactionType::ExternalSvm`]): the signature travels inside the
-    /// raw bytes, so the envelope carries no key and no composite signature.
+    /// raw bytes, so the envelope carries no key and no signature.
     pub fn external(transaction: Transaction) -> Self {
         Self {
             transaction,
             public_key: Vec::new(),
-            signature: crate::account_signature::CompositeSignature::classical(
-                crate::account_signature::ClassicalProof::Raw {
-                    signature: Vec::new(),
-                },
-            ),
+            signature: crate::account_signature::AccountSignature::default(),
             hash: None,
         }
     }
 
-    /// Creates a new signed transaction. Both the classical signature and the
-    /// ML-DSA-65 signature are mandatory.
+    /// Creates a new signed transaction from the sender's ML-DSA-65 key and
+    /// its signature.
     pub fn new(
         transaction: Transaction,
         public_key: Vec<u8>,
-        signature: crate::account_signature::CompositeSignature,
+        signature: crate::account_signature::AccountSignature,
     ) -> Self {
         Self {
             transaction,
@@ -1826,9 +1829,8 @@ impl SignedTransaction {
     /// Validates the signed transaction
     ///
     /// Performs basic validation checks:
-    /// - The P-256 leg carries signature bytes
-    /// - The public key is a 64-byte P-256 point
-    /// - An ML-DSA-65 leg, when present, is 3309 bytes
+    /// - The public key is a 1952-byte ML-DSA-65 key
+    /// - The signature is a 3309-byte ML-DSA-65 signature
     /// - Gas limit is non-zero
     /// - Addresses are non-zero
     /// - Transaction data size is within limits
@@ -1840,21 +1842,29 @@ impl SignedTransaction {
             return Err("a privileged transaction's amounts must each fit a JSON number");
         }
         if self.transaction.tx_type.is_external() {
-            if self.signature.has_classical_leg() || !self.public_key.is_empty() {
+            if self.signature.has_ml_dsa_leg() || !self.public_key.is_empty() {
                 return Err(
                     "An external wallet transaction carries its signature in its raw bytes",
                 );
             }
-        } else if !self.signature.has_classical_leg() && self.signature.pq.is_none() {
+        } else if !self.signature.has_ml_dsa_leg() {
             return Err("Transaction signature is empty");
         }
-        if !self.transaction.tx_type.is_external() && self.public_key.len() != 64 {
-            return Err("Transaction public key is not a 64-byte P-256 point");
-        }
-        if self.signature.pq.as_ref().is_some_and(|pq| {
-            crate::signature_scheme::SignatureScheme::split_signature(pq).is_none()
-        }) {
-            return Err("ML-DSA leg names no known scheme or has the wrong length");
+        if !self.transaction.tx_type.is_external() {
+            if self.public_key.len() != crate::account_signature::ML_DSA_65_PUBLIC_KEY_LEN {
+                return Err("Transaction public key is not a 1952-byte ML-DSA-65 key");
+            }
+            if self.signature.ml_dsa.len() != 3309 {
+                return Err("Transaction signature is not a 3309-byte ML-DSA-65 signature");
+            }
+            if self
+                .signature
+                .slh_dsa
+                .as_ref()
+                .is_some_and(|s| s.len() != 16224)
+            {
+                return Err("SLH-DSA leg is not a 16224-byte SLH-DSA-SHAKE-192s signature");
+            }
         }
 
         // Check gas limit is non-zero
@@ -1994,8 +2004,9 @@ impl SignedTransaction {
             }
             TransactionType::RegisterValidator {
                 ml_dsa_pubkey,
-                p256_pubkey,
+                slh_dsa_pubkey,
                 proof_of_possession,
+                slh_dsa_proof,
                 node_key_proof,
                 vrf_key_proof,
                 metadata_uri,
@@ -2010,11 +2021,14 @@ impl SignedTransaction {
                 if ml_dsa_pubkey.len() != 1952 {
                     return Err("ml_dsa_pubkey must be 1952 bytes (ML-DSA-65 vk)");
                 }
-                if p256_pubkey.len() != 65 {
-                    return Err("p256_pubkey must be 65 bytes (uncompressed SEC1)");
+                if slh_dsa_pubkey.len() != crate::account_signature::SLH_DSA_PUBLIC_KEY_LEN {
+                    return Err("slh_dsa_pubkey must be 48 bytes (SLH-DSA-SHAKE-192s vk)");
                 }
-                if proof_of_possession.is_empty() || proof_of_possession.len() > 8_192 {
-                    return Err("proof_of_possession must be a composite signature");
+                if proof_of_possession.len() != 3309 {
+                    return Err("proof_of_possession must be a 3309-byte ML-DSA-65 signature");
+                }
+                if slh_dsa_proof.len() != 16_224 {
+                    return Err("slh_dsa_proof must be a 16224-byte SLH-DSA-SHAKE-192s signature");
                 }
                 if metadata_uri.len() > 256 {
                     return Err("metadata_uri exceeds 256 bytes");
@@ -2027,7 +2041,7 @@ impl SignedTransaction {
             }
             TransactionType::RecordCheckpointSigners { certificate } => {
                 if certificate.is_empty() || certificate.len() > MAX_CHECKPOINT_RECORD_BYTES {
-                    return Err("certificate must be 1 to 1044865 bytes");
+                    return Err("certificate must be 1 to 1041165 bytes");
                 }
             }
             TransactionType::AgentAuditCommit {
@@ -2184,12 +2198,24 @@ impl SignedTransaction {
                     }
                 }
             },
+            TransactionType::PostMeterBond {
+                meter_public_key,
+                consent,
+                ..
+            } => {
+                if meter_public_key.len() != crate::account_signature::ML_DSA_65_PUBLIC_KEY_LEN {
+                    return Err("a meter's key is a 1952-byte ML-DSA-65 key");
+                }
+                if !consent.has_ml_dsa_leg() {
+                    return Err("a meter's consent is a 3309-byte ML-DSA-65 signature");
+                }
+            }
             TransactionType::AgentAct { action, signature } => {
                 if action.agent_did.is_empty() || action.agent_did.len() > 256 {
                     return Err("agent_did must be 1 to 256 bytes");
                 }
-                if signature.len() > 128 {
-                    return Err("signature exceeds 128 bytes");
+                if signature.len() != 3309 {
+                    return Err("an agent action carries a 3309-byte ML-DSA-65 signature");
                 }
                 if !action.calls.is_empty() {
                     VmCall::validate_list(&action.calls)?;
@@ -2233,8 +2259,8 @@ impl SignedTransaction {
                 if display_name.len() > MAX_TX_DATA_SIZE {
                     return Err("display_name exceeds maximum size");
                 }
-                if controller_pubkey.len() > 128 {
-                    return Err("controller_pubkey exceeds 128 bytes");
+                if controller_pubkey.len() != crate::account_signature::ML_DSA_65_PUBLIC_KEY_LEN {
+                    return Err("controller_pubkey is a 1952-byte ML-DSA-65 key");
                 }
             }
             TransactionType::AttestZkProof { proof } => {
@@ -2269,11 +2295,10 @@ impl SignedTransaction {
         self.transaction.nonce
     }
 
-    /// Checks if the transaction has both classical and PQ signatures
-    /// populated (non-empty classical legs and exact-size PQ legs).
-    /// This does NOT verify cryptographic validity.
+    /// Whether the transaction carries an ML-DSA-65 key and signature of the
+    /// exact sizes. This does NOT verify cryptographic validity.
     pub fn is_signed(&self) -> bool {
-        self.signature.has_classical_leg() && self.public_key.len() == 64
+        self.signature.has_ml_dsa_leg() && self.public_key.len() == crate::account_signature::ML_DSA_65_PUBLIC_KEY_LEN
     }
 }
 

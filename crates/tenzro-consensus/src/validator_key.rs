@@ -1,22 +1,15 @@
-//! Validator composite keys: ML-DSA-65 together with ECDSA-P256.
+//! Validator keys: ML-DSA-65.
 //!
 //! A validator's hardware key signs three things in consensus: its
 //! registration, once per boot the announcement of its endpoint and session
 //! key, and once per epoch the certificate of that session key for checkpoint
 //! votes. The session key ([`crate::session`]) signs the checkpoint votes and
 //! the channel handshakes.
-//! Each signature is a composite of an ML-DSA-65 signature and an ECDSA-P256
-//! signature over the same message representative, and a composite verifies
-//! only when both legs verify. Forging one therefore needs both schemes
-//! broken.
-//!
-//! The construction is the composite ML-DSA-65 / ECDSA-P256-SHA512 scheme of
-//! the IETF LAMPS composite-signature specification:
+//! Each signature is one ML-DSA-65 signature over a message representative:
 //!
 //! ```text
 //! M' = PREFIX || LABEL || len(ctx) || ctx || SHA-512(M)
-//! mldsa_sig = ML-DSA-65.Sign(sk_mldsa, M', context = LABEL)
-//! ecdsa_sig = ECDSA-P256-SHA256.Sign(sk_p256, M')
+//! signature = ML-DSA-65.Sign(sk, M', context = LABEL)
 //! ```
 //!
 //! `ctx` is the consensus domain separator of the object being signed (a
@@ -32,50 +25,44 @@
 use crate::error::{ConsensusError, Result};
 
 pub use tenzro_finality::key::{
-    CompositeSignature, ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, P256_PUBLIC_KEY_LEN,
-    P256_SIGNATURE_LEN, SignatureScheme, ValidatorPublicKey, message_representative,
-    message_representative_for, ml_dsa_context,
+    ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SIGNATURE_LEN, SignatureScheme, ValidatorPublicKey,
+    ValidatorSignature, message_representative, message_representative_for, ml_dsa_context,
 };
 
 /// Domain separator of a registration's proof of possession.
-pub const REGISTRATION_DOMAIN: &[u8] = b"tenzro/consensus/registration";
+pub const REGISTRATION_DOMAIN: &[u8] = b"tenzro/consensus/registration/v2";
 
 /// The message a registrant signs with the key it registers: the validator
-/// address, both key legs and the node's Ed25519 key. The network endpoint
-/// is not registered: it is a per-boot key the validator announces
+/// address, the ML-DSA key and the node's transport key. The network
+/// endpoint is not registered: it is a per-boot key the validator announces
 /// separately, signed by this key.
 pub fn registration_message(
     address: &[u8],
     key: &ValidatorPublicKey,
     node_key: &[u8; 32],
 ) -> Vec<u8> {
-    let mut m = Vec::with_capacity(8 + address.len() + key.ml_dsa.len() + key.p256.len() + 32);
+    let mut m = Vec::with_capacity(8 + address.len() + key.ml_dsa.len() + 32);
     m.extend_from_slice(&(address.len() as u64).to_be_bytes());
     m.extend_from_slice(address);
     m.extend_from_slice(&key.ml_dsa);
-    m.extend_from_slice(&key.p256);
     m.extend_from_slice(node_key);
     m
 }
 
 /// Checks a registration's proof of possession: `proof` is the encoded
-/// composite signature of `key` over [`registration_message`].
+/// ML-DSA signature of `key` over [`registration_message`]. The registering
+/// transaction itself is authorised by the validator's account, whose
+/// SLH-DSA leg the registration rule requires where it is executed.
 pub fn verify_registration(
     address: &[u8],
     key: &ValidatorPublicKey,
     node_key: &[u8; 32],
     proof: &[u8],
 ) -> Result<()> {
-    use bincode::Options as _;
-    // One encoding per proof: no trailing bytes, no length past a signature's.
-    let sig: CompositeSignature = bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_limit(8_192)
-        .reject_trailing_bytes()
-        .deserialize(proof)
-        .map_err(|_| {
-            ConsensusError::InvalidValidatorKey("proof of possession does not decode".into())
-        })?;
+    // The proof is the bare signature: one encoding, checked by length.
+    let sig = ValidatorSignature {
+        ml_dsa: proof.to_vec(),
+    };
     if !key.verify(
         REGISTRATION_DOMAIN,
         &registration_message(address, key, node_key),
@@ -89,6 +76,12 @@ pub fn verify_registration(
 }
 
 /// Domain separator of the node key's signature over a registration.
+///
+/// The node key is the node's transport identity: the Ed25519 key the
+/// peer-to-peer library (libp2p, iroh) names a peer by, in that library's
+/// format. It is not Tenzro authority: a registration stands on the
+/// ML-DSA-65 signature [`verify_registration`] checks, and the node key's
+/// signature only shows the registrant runs the peer it names.
 pub const NODE_KEY_REGISTRATION_DOMAIN: &[u8] = b"tenzro/consensus/registration/node-key";
 
 /// The bytes the node key signs to register: its domain separator and the
@@ -104,9 +97,9 @@ pub fn node_key_registration_message(
 }
 
 /// Checks that `node_key` signed the registration: `signature` is its
-/// Ed25519 signature over [`node_key_registration_message`]. Without it
-/// anyone could register another node's key as their own and take the peer
-/// admission and availability attestations that key signs.
+/// Ed25519 signature (the transport library's key format) over
+/// [`node_key_registration_message`]. Without it anyone could name another
+/// node's peer identity as their own.
 pub fn verify_node_key_registration(
     address: &[u8],
     key: &ValidatorPublicKey,
@@ -182,16 +175,16 @@ pub fn prove_registration(
         REGISTRATION_DOMAIN,
         &registration_message(address, signer.public_key(), node_key),
     )?;
-    Ok(bincode::serialize(&sig).expect("signature encodes"))
+    Ok(sig.ml_dsa)
 }
 
-/// Signs consensus messages with a validator's hardware-held composite key.
+/// Signs consensus messages with a validator's hardware-held ML-DSA key.
 pub trait ValidatorSigner: Send + Sync {
-    /// The composite public key.
+    /// The public key.
     fn public_key(&self) -> &ValidatorPublicKey;
 
-    /// Signs `message` for `domain`. Both legs are produced by hardware.
-    fn sign(&self, domain: &[u8], message: &[u8]) -> Result<CompositeSignature>;
+    /// Signs `message` for `domain`. The signature is produced by hardware.
+    fn sign(&self, domain: &[u8], message: &[u8]) -> Result<ValidatorSignature>;
 }
 
 #[cfg(any(test, feature = "test-keys"))]
@@ -203,8 +196,6 @@ pub mod test_signer {
 
     use super::*;
     use ml_dsa::{ExpandedSigningKey, MlDsa65, MlDsa87};
-    use p256::ecdsa::signature::hazmat::PrehashSigner;
-    use sha2::Digest as _;
 
     // Boxed: an expanded ML-DSA-87 key is tens of kilobytes, and the test
     // signer is moved around on the stack.
@@ -213,14 +204,8 @@ pub mod test_signer {
         MlDsa87(Box<ExpandedSigningKey<MlDsa87>>),
     }
 
-    enum EcdsaKey {
-        P256(p256::ecdsa::SigningKey),
-        P384(p384::ecdsa::SigningKey),
-    }
-
     pub struct SoftwareTestSigner {
         ml_dsa: MlDsaKey,
-        ecdsa: EcdsaKey,
         public: ValidatorPublicKey,
     }
 
@@ -236,40 +221,21 @@ pub mod test_signer {
             xi[..8].copy_from_slice(&seed.to_le_bytes());
             xi[8] = 0xA5;
             let (ml_dsa, bare_pk) = match scheme {
-                SignatureScheme::MlDsa65P256 => {
+                SignatureScheme::MlDsa65 => {
                     let k = Box::new(ExpandedSigningKey::<MlDsa65>::from_seed(&xi.into()));
                     let pk = k.verifying_key().encode().to_vec();
                     (MlDsaKey::MlDsa65(k), pk)
                 }
-                SignatureScheme::MlDsa87P384 => {
+                SignatureScheme::MlDsa87 => {
                     let k = Box::new(ExpandedSigningKey::<MlDsa87>::from_seed(&xi.into()));
                     let pk = k.verifying_key().encode().to_vec();
                     (MlDsaKey::MlDsa87(k), pk)
                 }
             };
-            let ml_dsa_pk = scheme.tag(&bare_pk);
-            let mut p_seed = [0u8; 32];
-            p_seed[..8].copy_from_slice(&seed.to_le_bytes());
-            p_seed[31] = 1;
-            let (ecdsa, ecdsa_pk) = match scheme {
-                SignatureScheme::MlDsa65P256 => {
-                    let k =
-                        p256::ecdsa::SigningKey::from_slice(&p_seed).expect("valid P-256 scalar");
-                    let pk = k.verifying_key().to_sec1_point(false).as_bytes().to_vec();
-                    (EcdsaKey::P256(k), pk)
-                }
-                SignatureScheme::MlDsa87P384 => {
-                    let mut s48 = [0u8; 48];
-                    s48[16..].copy_from_slice(&p_seed);
-                    let k = p384::ecdsa::SigningKey::from_slice(&s48).expect("valid P-384 scalar");
-                    let pk = k.verifying_key().to_sec1_point(false).as_bytes().to_vec();
-                    (EcdsaKey::P384(k), pk)
-                }
-            };
             Self {
                 ml_dsa,
-                ecdsa,
-                public: ValidatorPublicKey::new(ml_dsa_pk, ecdsa_pk).expect("well-formed test key"),
+                public: ValidatorPublicKey::new(scheme.tag(&bare_pk))
+                    .expect("well-formed test key"),
             }
         }
     }
@@ -278,7 +244,7 @@ pub mod test_signer {
         fn public_key(&self) -> &ValidatorPublicKey {
             &self.public
         }
-        fn sign(&self, domain: &[u8], message: &[u8]) -> Result<CompositeSignature> {
+        fn sign(&self, domain: &[u8], message: &[u8]) -> Result<ValidatorSignature> {
             let scheme = self.public.scheme();
             let rep = message_representative_for(scheme, domain, message).ok_or_else(|| {
                 ConsensusError::InvalidValidatorKey("domain longer than 255 bytes".into())
@@ -296,23 +262,8 @@ pub mod test_signer {
                     .encode()
                     .to_vec(),
             };
-            let ec = match &self.ecdsa {
-                EcdsaKey::P256(k) => {
-                    let digest: [u8; 32] = sha2::Sha256::digest(&rep).into();
-                    let ec: p256::ecdsa::Signature =
-                        k.sign_prehash(&digest).expect("P-256 prehash sign");
-                    ec.to_bytes().to_vec()
-                }
-                EcdsaKey::P384(k) => {
-                    let digest: [u8; 48] = sha2::Sha384::digest(&rep).into();
-                    let ec: p384::ecdsa::Signature =
-                        k.sign_prehash(&digest).expect("P-384 prehash sign");
-                    ec.to_bytes().to_vec()
-                }
-            };
-            Ok(CompositeSignature {
+            Ok(ValidatorSignature {
                 ml_dsa: scheme.tag(&bare),
-                p256: ec,
             })
         }
     }
@@ -322,10 +273,10 @@ pub mod test_signer {
 mod tests {
     use super::test_signer::SoftwareTestSigner;
     use super::*;
-    use tenzro_finality::key::{verify_ml_dsa, verify_p256};
+    use tenzro_finality::key::verify_ml_dsa;
 
     #[test]
-    fn a_composite_signature_verifies_only_for_its_domain_and_message() {
+    fn a_signature_verifies_only_for_its_domain_and_message() {
         let s = SoftwareTestSigner::from_seed(1);
         let sig = s.sign(b"tenzro/consensus/checkpoint", b"m").unwrap();
         assert!(
@@ -349,58 +300,42 @@ mod tests {
     }
 
     #[test]
-    fn a_composite_with_either_leg_stripped_or_swapped_is_refused() {
+    fn an_empty_truncated_or_other_signers_signature_is_refused() {
         let s = SoftwareTestSigner::from_seed(3);
         let t = SoftwareTestSigner::from_seed(4);
         let d = b"tenzro/consensus/checkpoint";
         let a = s.sign(d, b"m").unwrap();
         let b = t.sign(d, b"m").unwrap();
         let pk = s.public_key();
+        assert!(pk.verify(d, b"m", &a));
+        assert!(!pk.verify(d, b"m", &ValidatorSignature { ml_dsa: vec![] }));
         assert!(!pk.verify(
             d,
             b"m",
-            &CompositeSignature {
-                ml_dsa: a.ml_dsa.clone(),
-                p256: vec![]
+            &ValidatorSignature {
+                ml_dsa: a.ml_dsa[..a.ml_dsa.len() - 1].to_vec()
             }
         ));
-        assert!(!pk.verify(
-            d,
-            b"m",
-            &CompositeSignature {
-                ml_dsa: vec![],
-                p256: a.p256.clone()
-            }
-        ));
-        assert!(!pk.verify(
-            d,
-            b"m",
-            &CompositeSignature {
-                ml_dsa: a.ml_dsa.clone(),
-                p256: b.p256.clone()
-            }
-        ));
-        assert!(!pk.verify(
-            d,
-            b"m",
-            &CompositeSignature {
-                ml_dsa: b.ml_dsa.clone(),
-                p256: a.p256.clone()
-            }
-        ));
+        assert!(!pk.verify(d, b"m", &b));
     }
 
     #[test]
-    fn a_high_s_p256_leg_still_verifies() {
+    fn a_p256_signature_is_not_a_validator_signature() {
+        use p256::ecdsa::signature::Signer as _;
         let s = SoftwareTestSigner::from_seed(5);
         let d = b"tenzro/consensus/checkpoint";
-        let mut sig = s.sign(d, b"m").unwrap();
-        let low = p256::ecdsa::Signature::from_slice(&sig.p256).unwrap();
-        let (r, s_scalar) = low.split_scalars();
-        let high_s = -*s_scalar;
-        let high = p256::ecdsa::Signature::from_scalars(r.to_bytes(), high_s.to_bytes()).unwrap();
-        sig.p256 = high.to_bytes().to_vec();
-        assert!(s.public_key().verify(d, b"m", &sig));
+        let rep = message_representative(d, b"m").unwrap();
+        let ec = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let sig: p256::ecdsa::Signature = ec.sign(&rep);
+        assert!(!s.public_key().verify(
+            d,
+            b"m",
+            &ValidatorSignature {
+                ml_dsa: sig.to_bytes().to_vec()
+            }
+        ));
+        let point = ec.verifying_key().to_sec1_point(false).as_bytes().to_vec();
+        assert!(ValidatorPublicKey::new(point).is_err());
     }
 
     #[test]
@@ -502,8 +437,8 @@ mod tests {
         );
     }
 
-    /// Single-core verification cost of the ML-DSA-65 leg, the P-256 leg
-    /// and the composite, over `TDC_MICRO_ITERS` signatures (default 4000).
+    /// Single-core verification cost of a bare ML-DSA-65 signature and of a
+    /// validator signature, over `TDC_MICRO_ITERS` signatures (default 4000).
     /// Prints one `GATE {json}` line. Run with `--release --ignored
     /// --nocapture`.
     #[test]
@@ -515,14 +450,14 @@ mod tests {
             .unwrap_or(4000);
         let d = b"tenzro/consensus/checkpoint";
         let signers: Vec<SoftwareTestSigner> = (0..16).map(SoftwareTestSigner::from_seed).collect();
-        let signed: Vec<(usize, Vec<u8>, CompositeSignature)> = (0..iters)
+        let signed: Vec<(usize, Vec<u8>, ValidatorSignature)> = (0..iters)
             .map(|i| {
                 let msg = (i as u64).to_be_bytes().to_vec();
                 let sig = signers[i % 16].sign(d, &msg).unwrap();
                 (i % 16, msg, sig)
             })
             .collect();
-        let time = |f: &dyn Fn(&(usize, Vec<u8>, CompositeSignature)) -> bool| {
+        let time = |f: &dyn Fn(&(usize, Vec<u8>, ValidatorSignature)) -> bool| {
             let start = std::time::Instant::now();
             for s in &signed {
                 assert!(f(s));
@@ -530,22 +465,21 @@ mod tests {
             start.elapsed().as_secs_f64() * 1e6 / iters as f64
         };
         let rep =
-            |s: &(usize, Vec<u8>, CompositeSignature)| message_representative(d, &s.1).unwrap();
+            |s: &(usize, Vec<u8>, ValidatorSignature)| message_representative(d, &s.1).unwrap();
         let ml_dsa_us =
             time(&|s| verify_ml_dsa(&signers[s.0].public_key().ml_dsa, &rep(s), &s.2.ml_dsa));
-        let p256_us = time(&|s| verify_p256(&signers[s.0].public_key().p256, &rep(s), &s.2.p256));
-        let composite_us = time(&|s| signers[s.0].public_key().verify(d, &s.1, &s.2));
+        let signature_us = time(&|s| signers[s.0].public_key().verify(d, &s.1, &s.2));
         println!(
             "GATE {{\"gate\":\"signature_verification_micro\",\"iters\":{iters},\"ml_dsa_65_verify_us\":{ml_dsa_us:.1},\
-             \"p256_verify_us\":{p256_us:.1},\"composite_verify_us\":{composite_us:.1},\
+             \"signature_verify_us\":{signature_us:.1},\
              \"certificate_67_verify_ms\":{:.2}}}",
-            composite_us * 67.0 / 1e3
+            signature_us * 67.0 / 1e3
         );
     }
 
     #[test]
     fn a_malformed_key_is_refused() {
-        assert!(ValidatorPublicKey::new(vec![0; 10], vec![4; 65]).is_err());
-        assert!(ValidatorPublicKey::new(vec![0; ML_DSA_65_PUBLIC_KEY_LEN], vec![4; 65]).is_err());
+        assert!(ValidatorPublicKey::new(vec![0; 10]).is_err());
+        assert!(ValidatorPublicKey::new(vec![0; ML_DSA_65_PUBLIC_KEY_LEN + 1]).is_err());
     }
 }

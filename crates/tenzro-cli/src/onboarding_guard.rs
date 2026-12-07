@@ -453,7 +453,8 @@ const ENTRY_FLAGS: &[(&str, &[&str])] = &[
             "--tpm-key-holder",
             "--tpm-label",
             "--ml-dsa-public-key",
-            "--p256-public-key",
+            "--slh-dsa-public-key",
+            "--slh-dsa-proof",
             "--node-key",
             "--proof-of-possession",
             "--node-key-proof",
@@ -488,6 +489,8 @@ const ENTRY_FLAGS: &[(&str, &[&str])] = &[
             "--signer-proof",
             "--pq-public-key",
             "--pq-proof",
+            "--slh-dsa-public-key",
+            "--slh-dsa-proof",
             "--accelerators",
             "--terabytes",
             "--key-namespace",
@@ -772,7 +775,7 @@ fn only_the_hardware_keystore_submits_transactions() {
         .expect("keystore.rs")
         .1;
     assert!(
-        keystore.contains("HardwareHybridSigner"),
+        keystore.contains("HardwareAccountSigner"),
         "keystore.rs no longer signs with the hardware signer"
     );
     for banned in [

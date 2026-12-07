@@ -7,9 +7,11 @@
 //! a [`MembershipBook`]:
 //!
 //! - the cluster DID must be the one the operator DID and name derive;
-//! - the operator's passkey (the key the operator's human DID derives from)
-//!   must have approved exactly this list through the custody challenge;
-//! - every listed machine must have accepted with the hardware key its own
+//! - the operator's ML-DSA-65 key (the key the operator's human DID derives
+//!   from) must have signed exactly this list through the custody challenge.
+//!   A passkey only unlocks that key on the operator's device; a passkey
+//!   assertion approves nothing here;
+//! - every listed machine must have accepted with the ML-DSA-65 key its own
 //!   DID derives from, and nobody outside the list may carry an acceptance;
 //! - a list whose sequence number is not above the one already held is stale.
 //!
@@ -30,7 +32,7 @@ use crate::tiered::TieredCandidate;
 const HUMAN_DID_PREFIX: &str = "did:tenzro:human:";
 const MACHINE_DID_PREFIX: &str = "did:tenzro:machine:";
 
-/// Computes the custody challenge an operator's passkey answers for a list:
+/// Computes the custody challenge an operator's key signs for a list:
 /// from the operator DID, the list's membership digest and the challenge
 /// nonce. The node supplies its custody-challenge digest here, so a list is
 /// approved through the same challenge every other owner action uses, bound
@@ -43,10 +45,10 @@ pub enum MembershipError {
     /// The cluster DID is not the one the operator DID and name derive.
     #[error("cluster DID {0} does not derive from the operator DID and name")]
     WrongClusterDid(String),
-    /// The operator is not a human DID rooted in the presented passkey.
-    #[error("operator {0} is not the human DID the presented passkey derives")]
+    /// The operator is not a human DID rooted in the presented key.
+    #[error("operator {0} is not the human DID the presented key derives")]
     OperatorKey(String),
-    /// The operator's passkey did not approve this list.
+    /// The operator's key did not approve this list.
     #[error("operator approval refused: {0}")]
     OperatorNotApproved(String),
     /// The member list is empty, unsorted, repeats a member, or names
@@ -90,16 +92,19 @@ pub struct VerifiedMembership {
 }
 
 impl VerifiedMembership {
-    /// Check every signature on `record`. `rp_id` is the WebAuthn relying
-    /// party the operator's passkey is registered under.
+    /// Check every signature on `record`. Each is an ML-DSA-65 signature
+    /// ([`tenzro_device_key::signer::verify_authorization`]): the operator's
+    /// over the custody challenge of the list, each member's over its
+    /// acceptance digest.
+    ///
+    /// The record's key fields carry ML-DSA-65 verifying keys. An approval
+    /// that carries WebAuthn assertion data is refused: nothing here reads
+    /// it.
     pub fn verify(
         record: SignedClusterMembership,
-        rp_id: &str,
         custody_digest: impl Fn(&str, &[u8; 32], &[u8; 16]) -> [u8; 32],
     ) -> Result<Self, MembershipError> {
-        use tenzro_device_key::signer::{
-            PasskeyAuthorization, PasskeyController, verify_authorization, verify_p256_prehash,
-        };
+        use tenzro_device_key::signer::verify_authorization;
 
         if !record.cluster_did.starts_with(CLUSTER_DID_PREFIX)
             || record.cluster_did != cluster_did(&record.operator_did, &record.name)
@@ -126,20 +131,13 @@ impl VerifiedMembership {
                 MembershipError::OperatorNotApproved("nonce is not 16 bytes".into())
             })?;
         let challenge = custody_digest(&record.operator_did, &record.membership_digest(), &nonce);
-        verify_authorization(
-            &PasskeyController {
-                public_key_sec1: approval.passkey_public_key.clone(),
-                rp_id: rp_id.to_string(),
-                app_origins: Vec::new(),
-            },
-            &challenge,
-            &PasskeyAuthorization {
-                authenticator_data: approval.authenticator_data.clone(),
-                client_data_json: approval.client_data_json.clone(),
-                signature: approval.signature.clone(),
-            },
-        )
-        .map_err(|e| MembershipError::OperatorNotApproved(e.to_string()))?;
+        if !approval.authenticator_data.is_empty() || !approval.client_data_json.is_empty() {
+            return Err(MembershipError::OperatorNotApproved(
+                "a passkey assertion approves nothing".into(),
+            ));
+        }
+        verify_authorization(&approval.passkey_public_key, &challenge, &approval.signature)
+            .map_err(|e| MembershipError::OperatorNotApproved(e.to_string()))?;
 
         let mut member_keys = BTreeMap::new();
         for acceptance in &record.acceptances {
@@ -158,7 +156,9 @@ impl VerifiedMembership {
                 ));
             }
             let digest = acceptance_digest(&record.cluster_did, &acceptance.member_did, record.seq);
-            if !verify_p256_prehash(&acceptance.public_key, &digest, &acceptance.signature) {
+            if verify_authorization(&acceptance.public_key, &digest, &acceptance.signature)
+                .is_err()
+            {
                 return Err(MembershipError::AcceptanceSignature(
                     acceptance.member_did.clone(),
                 ));
@@ -208,7 +208,7 @@ impl VerifiedMembership {
         &self.record
     }
 
-    /// The member whose DID ends in `member_id`, if its hardware key signed
+    /// The member whose DID ends in `member_id`, if its ML-DSA-65 key signed
     /// `signature` over its claim to `endpoint_id`.
     pub fn verify_lan_binding(
         &self,
@@ -221,7 +221,8 @@ impl VerifiedMembership {
             .iter()
             .find(|(did, _)| did.rsplit(':').next() == Some(member_id))?;
         let digest = lan_binding_digest(did, endpoint_id);
-        tenzro_device_key::signer::verify_p256_prehash(key, &digest, signature)
+        tenzro_device_key::signer::verify_authorization(key, &digest, signature)
+            .is_ok()
             .then_some(did.as_str())
     }
 
@@ -340,18 +341,14 @@ impl MembershipBook {
 /// build.
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing {
-    use base64::Engine;
-    use p256::ecdsa::SigningKey;
-    use p256::ecdsa::signature::hazmat::PrehashSigner;
     use sha2::{Digest, Sha256};
+    use tenzro_crypto::MlDsaSigningKey;
+    use tenzro_crypto::account_signature::{LABEL_MLDSA65, SignatureContext, message_representative};
     use tenzro_types::cluster_membership::{
         MemberAcceptance, OperatorApproval, SignedClusterMembership, acceptance_digest,
         lan_binding_digest,
     };
     use tenzro_types::did_derivation::{cluster_did, human_id, machine_device_id};
-
-    /// The relying party test approvals are made under.
-    pub const RP_ID: &str = "tenzro.test";
 
     /// A custody digest for tests: SHA-256 over its inputs.
     pub fn custody_digest(operator: &str, membership: &[u8; 32], nonce: &[u8; 16]) -> [u8; 32] {
@@ -362,35 +359,33 @@ pub mod testing {
         h.finalize().into()
     }
 
-    /// A software P-256 key standing in for a passkey or a machine's hardware
-    /// key.
-    pub struct Key(SigningKey);
+    /// A software ML-DSA-65 key standing in for an operator's or a machine's
+    /// account key.
+    pub struct Key(MlDsaSigningKey);
 
     impl Key {
         /// The key derived from `seed`.
         pub fn new(seed: u8) -> Self {
-            Self(SigningKey::from_slice(&[seed; 32]).unwrap())
+            Self(MlDsaSigningKey::from_seed(&[seed; 32]).unwrap())
         }
-        /// Uncompressed SEC1 public key.
+        /// The ML-DSA-65 verifying key (1952 bytes).
         pub fn public(&self) -> Vec<u8> {
-            self.0
-                .verifying_key()
-                .to_sec1_point(false)
-                .as_bytes()
-                .to_vec()
+            self.0.verifying_key_bytes().to_vec()
         }
-        /// The human DID this key roots, as a passkey.
+        /// The human DID this key roots.
         pub fn human_did(&self) -> String {
             format!("did:tenzro:human:{}", human_id(&self.public()))
         }
-        /// The machine DID this key roots, as a hardware key.
+        /// The machine DID this key roots.
         pub fn machine_did(&self) -> String {
             format!("did:tenzro:machine:{}", machine_device_id(&self.public()))
         }
-        /// Raw `r || s` over a digest.
+        /// The ML-DSA-65 signature that approves `digest`.
         pub fn sign(&self, digest: &[u8; 32]) -> Vec<u8> {
-            let sig: p256::ecdsa::Signature = self.0.sign_prehash(digest).unwrap();
-            sig.to_bytes().to_vec()
+            self.0.sign(
+                LABEL_MLDSA65,
+                &message_representative(SignatureContext::AccountOwner, digest),
+            )
         }
         /// This machine's acceptance of list `seq` of `cluster`.
         pub fn accept(&self, cluster: &str, seq: u64) -> MemberAcceptance {
@@ -407,26 +402,14 @@ pub mod testing {
         }
     }
 
-    /// A WebAuthn assertion by `passkey` over `challenge` under [`RP_ID`].
-    pub fn approve(passkey: &Key, challenge: &[u8; 32], nonce: [u8; 16]) -> OperatorApproval {
-        let mut authenticator_data = Sha256::digest(RP_ID.as_bytes()).to_vec();
-        authenticator_data.push(0x05);
-        authenticator_data.extend_from_slice(&1u32.to_be_bytes());
-        let client_data_json = serde_json::to_vec(&serde_json::json!({
-            "type": "webauthn.get",
-            "challenge": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(challenge),
-            "origin": format!("https://{RP_ID}"),
-        }))
-        .unwrap();
-        let mut signed = authenticator_data.clone();
-        signed.extend_from_slice(&Sha256::digest(&client_data_json));
-        let digest: [u8; 32] = Sha256::digest(&signed).into();
+    /// The approval of `challenge` by `operator`'s key.
+    pub fn approve(operator: &Key, challenge: &[u8; 32], nonce: [u8; 16]) -> OperatorApproval {
         OperatorApproval {
-            passkey_public_key: passkey.public(),
+            passkey_public_key: operator.public(),
             nonce: nonce.to_vec(),
-            authenticator_data,
-            client_data_json,
-            signature: passkey.sign(&digest),
+            authenticator_data: Vec::new(),
+            client_data_json: Vec::new(),
+            signature: operator.sign(challenge),
         }
     }
 
@@ -464,7 +447,7 @@ mod tests {
     use super::*;
 
     fn verify(record: SignedClusterMembership) -> Result<VerifiedMembership, MembershipError> {
-        VerifiedMembership::verify(record, RP_ID, custody_digest)
+        VerifiedMembership::verify(record, custody_digest)
     }
 
     #[test]
@@ -480,7 +463,7 @@ mod tests {
     fn a_list_not_signed_by_the_operator_is_refused() {
         let (op, other, a) = (Key::new(1), Key::new(9), Key::new(2));
         let mut record = membership(&op, "lab", 1, &[&a]);
-        // Someone else's passkey approves the same digest.
+        // Someone else's key approves the same digest.
         let challenge = custody_digest(&record.operator_did, &record.membership_digest(), &[1; 16]);
         record.operator_approval = approve(&other, &challenge, [1; 16]);
         assert!(matches!(
@@ -498,6 +481,34 @@ mod tests {
             verify(tampered),
             Err(MembershipError::OperatorNotApproved(_))
         ));
+    }
+
+    /// A WebAuthn assertion or a P-256 signature approves nothing, for the
+    /// operator or for a member.
+    #[test]
+    fn a_passkey_assertion_or_a_p256_signature_is_refused() {
+        let (op, a) = (Key::new(1), Key::new(2));
+        let mut asserted = membership(&op, "lab", 1, &[&a]);
+        asserted.operator_approval.authenticator_data = vec![0u8; 37];
+        asserted.operator_approval.client_data_json = b"{}".to_vec();
+        assert!(matches!(
+            verify(asserted),
+            Err(MembershipError::OperatorNotApproved(_))
+        ));
+
+        let mut classical = membership(&op, "lab", 1, &[&a]);
+        classical.operator_approval.signature = vec![7u8; 64];
+        assert!(matches!(
+            verify(classical),
+            Err(MembershipError::OperatorNotApproved(_))
+        ));
+
+        let mut member = membership(&op, "lab", 1, &[&a]);
+        member.acceptances[0].signature = vec![7u8; 64];
+        assert_eq!(
+            verify(member),
+            Err(MembershipError::AcceptanceSignature(a.machine_did()))
+        );
     }
 
     #[test]

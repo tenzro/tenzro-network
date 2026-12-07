@@ -10,7 +10,6 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use tenzro_storage::{CF_MODELS, KvStore};
-use tenzro_types::Visibility;
 use tenzro_types::resource_access::ResourceAccess;
 
 use crate::node::TenzroNode;
@@ -89,7 +88,6 @@ pub(crate) fn list(node: &Arc<TenzroNode>) -> Value {
         .into_iter()
         .map(|s| (s.model_id, s.engine))
         .collect();
-    let node_visibility = node.visibility();
     let price = crate::visibility_rpc::operator_price(node);
 
     let mut rows: BTreeMap<(&'static str, String), bool> = BTreeMap::new();
@@ -110,7 +108,7 @@ pub(crate) fn list(node: &Arc<TenzroNode>) -> Value {
         .map(|((ty, id), loaded)| {
             let own = node.served_models.get(&id).map(|e| *e.value());
             let serving = own.is_some();
-            let visibility = Visibility::resolve(own.flatten(), node_visibility);
+            let visibility = node.effective_visibility(&id, own.flatten());
             let price = if crate::catalog_sync::non_commercial(node, &id) {
                 0
             } else {

@@ -12,11 +12,7 @@ const dir = path.join(__dirname, "../../fixtures/openshell");
 const V = JSON.parse(fs.readFileSync(path.join(dir, "vectors.json"), "utf8"));
 const P = JSON.parse(fs.readFileSync(path.join(dir, "policy_terms.json"), "utf8"));
 
-const opts = (c) => {
-  const o = { identity: c.identity };
-  if (c.hybrid_records_from_ms !== null && c.hybrid_records_from_ms !== undefined) o.hybridRecordsFromMs = c.hybrid_records_from_ms;
-  return o;
-};
+const opts = (c) => ({ identity: c.identity });
 
 test("every grant maps to the Terms the vectors state", () => {
   assert.ok(P.cases.length >= 4);
@@ -51,8 +47,13 @@ test("sessions the extensions signed verify, with their root, kinds and payments
     assert.deepEqual(sdk.openShellPayments(v), s.expect.payments);
     for (const e of v.entries.filter((e) => e.kind === "tool_call")) assert.equal(e.call.surface, "openshell");
   }
-  const hybrid = await sdk.verifyOpenShellSession(V.sessions[1].entries, opts(V.sessions[1]));
-  assert.ok(hybrid.entries.every((e) => e.hybrid));
+  assert.ok(V.sessions.some((s) => !s.identity.slh_dsa));
+  // An identity with an SLH-DSA key refuses a record whose signature has only the ML-DSA-65 leg.
+  const [first] = V.sessions[0].entries;
+  const sig = JSON.parse(Buffer.from(first.signature, "hex").toString());
+  delete sig.batched.root.signature.slh_dsa;
+  const stripped = { body: first.body, signature: Buffer.from(JSON.stringify(sig)).toString("hex") };
+  await assert.rejects(sdk.verifyOpenShellSession([stripped], opts(V.sessions[0])), /must carry the SLH-DSA leg/);
 });
 
 test("entries parse from JSON Lines and from an array", async () => {
@@ -70,7 +71,7 @@ test("a model call's receipt header verifies", async () => {
 });
 
 test("every tampering is refused with its reason", async () => {
-  assert.ok(V.refusals.length >= 6);
+  assert.ok(V.refusals.length >= 5);
   for (const c of V.refusals) {
     await assert.rejects(sdk.verifyOpenShellSession(c.entries, opts(c)), (e) => e.message.includes(c.error), c.name);
   }

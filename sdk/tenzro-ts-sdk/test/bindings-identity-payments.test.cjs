@@ -112,11 +112,19 @@ function node() {
   };
 }
 
+const ROTATION = {
+  did: DID,
+  new_key: { ml_dsa: "aa", slh_dsa: "ab" },
+  backend: "tpm",
+  sequence: 1,
+  replaced_key_signature: { ml_dsa: "bb", slh_dsa: "bc" },
+  new_key_signature: { ml_dsa: "cc", slh_dsa: "cd" },
+};
+
 function signer() {
   return {
-    p256PublicKey: () => new Uint8Array(64).fill(7),
-    mlDsaPublicKey: () => null,
-    signComposite: async () => [new Uint8Array(64).fill(9), null],
+    mlDsaPublicKey: () => new Uint8Array(1952).fill(7),
+    signAccount: async () => ({ mlDsa: new Uint8Array(3309).fill(9) }),
   };
 }
 
@@ -155,8 +163,8 @@ const CASES = [
   // Auth, onboarding and agents
   [
     "tenzro_onboardHuman",
-    (c) => c.auth.onboardHuman("Alice", "cd", "07".repeat(64), async () => ({ ok: 1 })),
-    { display_name: "Alice", credential_id: "cd", public_key: "07".repeat(64), authorization: { ok: 1 } },
+    (c) => c.auth.onboardHuman("Alice", "cd", "07".repeat(1952), "08".repeat(48), async () => ({ ok: 1 })),
+    { display_name: "Alice", credential_id: "cd", public_key: "07".repeat(1952), slh_dsa_public_key: "08".repeat(48), authorization: { ok: 1 } },
   ],
   [
     "tenzro_onboardDelegatedAgent",
@@ -173,7 +181,7 @@ const CASES = [
   ],
   [
     "tenzro_revokeIdentity",
-    (c, s) => c.auth.revokeIdentity(s, "0x11", AGENT, async () => ({ root_public_key: [7], signature: { classical: {} } })),
+    (c, s) => c.auth.revokeIdentity(s, "0x11", AGENT, async () => ({ root_public_key: [7], signature: { ml_dsa: "aa" } })),
     (p) => {
       assert.ok(p.public_key && p.signature, "signed");
       assert.equal(p.tx_type.RevokeIdentity.op.did, AGENT);
@@ -195,9 +203,9 @@ const CASES = [
   ["tenzro_oauthDiscovery", (c) => c.auth.oauthDiscovery(), []],
   // Passkeys and custody
   [
-    "tenzro_enrollPasskey",
-    (c) => c.passkey.enroll({ passkey_public_key_hex: "aa", credential_id_hex: "cd", authorization: { challenge_id: "c1" } }),
-    { passkey_public_key_hex: "aa", credential_id_hex: "cd", authorization: { challenge_id: "c1" } },
+    "tenzro_enrollAccountKey",
+    (c) => c.passkey.enroll({ account_public_key_hex: "aa", slh_dsa_public_key_hex: "bb", credential_id_hex: "cd", authorization: { challenge_id: "c1" } }),
+    { account_public_key_hex: "aa", slh_dsa_public_key_hex: "bb", credential_id_hex: "cd", authorization: { challenge_id: "c1" } },
   ],
   [
     "tenzro_createCustodyChallenge",
@@ -209,8 +217,8 @@ const CASES = [
   // Identity
   [
     "tenzro_registerIdentity",
-    (c) => c.identity.registerHuman({ displayName: "Alice", publicKey: "aa", credentialId: "cd", proof: { classical: {} } }),
-    { identity_type: "human", display_name: "Alice", public_key: "aa", credential_id: "cd", proof: { classical: {} } },
+    (c) => c.identity.registerHuman({ displayName: "Alice", publicKey: "aa", slhDsaPublicKey: "bb", credentialId: "cd", proof: { ml_dsa: "cc", slh_dsa: "dd" } }),
+    { identity_type: "human", display_name: "Alice", public_key: "aa", slh_dsa_public_key: "bb", credential_id: "cd", proof: { ml_dsa: "cc", slh_dsa: "dd" } },
   ],
   [
     "tenzro_registerMachineIdentity",
@@ -231,9 +239,9 @@ const CASES = [
   ["tenzro_verifyKyaCredential", (c) => c.identity.verifyKyaCredential({ credential: { a: 1 } }), { credential: { a: 1 } }],
   ["tenzro_verifyNodeDidDocument", (c) => c.identity.verifyNodeDidDocument({ document: { id: DID } }), { document: { id: DID } }],
   [
-    "tenzro_rotateIdentityToPq",
-    (c) => c.identity.rotateIdentityToPq({ did: DID, new_pq_key: "aa", backend: "tpm", sequence: 1, authority_signature: "bb", new_key_signature: "cc" }),
-    { did: DID, new_pq_key: "aa", backend: "tpm", sequence: 1, authority_signature: "bb", new_key_signature: "cc" },
+    "tenzro_rotateIdentityKey",
+    (c) => c.identity.rotateIdentityKey(ROTATION),
+    ROTATION,
   ],
   ["tenzro_updateIdentity", (c) => c.identity.updateIdentity({ did: DID, update: { kind: "resource" } }), { did: DID, update: { kind: "resource" } }],
   [
@@ -292,7 +300,7 @@ const CASES = [
     "tenzro_sendRawTransaction",
     (c, s) => c.tx.send(s, { kind: "Transfer", fields: { amount: 1 } }),
     (p) => {
-      assert.equal(p.public_key, "07".repeat(64));
+      assert.equal(p.public_key, "07".repeat(1952));
       assert.equal(p.chain_id, 13380);
       assert.equal(p.nonce, 5);
     },
@@ -392,8 +400,8 @@ const CASES = [
     (p) => {
       assert.equal(p.payee_did, DID);
       assert.equal(p.asset, "tnzo");
-      assert.equal(p.public_key, "07".repeat(64));
-      assert.equal(p.signature.classical.form, "raw");
+      assert.equal(p.public_key, "07".repeat(1952));
+      assert.equal(typeof p.signature.ml_dsa, "string");
       assert.equal(typeof p.timestamp_ms, "number");
     },
   ],
@@ -422,8 +430,8 @@ const CASES = [
     (c, s) => c.settlement.closePaymentChannel(s, H32),
     (p) => {
       assert.equal(p.channel_id, H32);
-      assert.equal(p.public_key, "07".repeat(64));
-      assert.equal(p.signature.classical.form, "raw");
+      assert.equal(p.public_key, "07".repeat(1952));
+      assert.equal(typeof p.signature.ml_dsa, "string");
       assert.equal(typeof p.timestamp_ms, "number");
     },
   ],

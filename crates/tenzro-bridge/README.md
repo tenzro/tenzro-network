@@ -50,6 +50,6 @@ The framework, not the adapters, enforces them:
   proof-of-reserve and Data Streams readers.
 - `fee_oracle` — bridge fees quoted in TNZO.
 - `evm_signer` — EIP-1559 signing with a hardware-held key.
-- `secp256k1_multisig` — committee signature verification.
+- `secp256k1_multisig` — verification of the secp256k1 committee signatures that foreign-chain data feeds carry (an external format).
 
 See `docs/BRIDGE.md` for the user-facing description.

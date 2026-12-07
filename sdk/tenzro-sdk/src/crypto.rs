@@ -41,14 +41,14 @@ impl CryptoClient {
         Self { rpc }
     }
 
-    /// Verifies a composite signature over `message` against an account's
-    /// P-256 public key (`tenzro_verifySignature`).
+    /// Verifies an account signature over `message` against an account's
+    /// ML-DSA-65 public key (`tenzro_verifySignature`).
     ///
-    /// `public_key` is the hex P-256 key and `signature` the composite
+    /// `public_key` is the hex ML-DSA-65 key and `signature` the account
     /// signature in the network's JSON form (as
-    /// [`crate::wallet::composite_signature_json`] builds it), made in the
-    /// signed-message context. The node also checks the ML-DSA leg when the
-    /// account has enrolled one.
+    /// [`crate::wallet::account_signature_json`] builds it), made in the
+    /// signed-message context. The node also checks the SLH-DSA leg when the
+    /// account has enrolled a key for one.
     ///
     /// # Example
     ///
@@ -57,8 +57,8 @@ impl CryptoClient {
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// # let client = tenzro_sdk::network::connect_to_network(&tenzro_sdk::network::NetworkOptions::default()).await?;
     /// # let signature = serde_json::json!({});
-    /// let result = client.crypto().verify_signature("0x04ab...", b"hello", &signature).await?;
-    /// println!("valid: {}, post-quantum leg: {}", result.valid, result.pq_leg_verified);
+    /// let result = client.crypto().verify_signature("0xab...", b"hello", &signature).await?;
+    /// println!("valid: {}, SLH-DSA leg: {}", result.valid, result.slh_dsa_leg_verified);
     /// # Ok(())
     /// # }
     /// ```
@@ -86,12 +86,12 @@ impl CryptoClient {
 pub struct VerifyResult {
     /// Whether the signature is valid
     pub valid: bool,
-    /// Whether the ML-DSA leg was present and verified.
+    /// Whether the SLH-DSA leg was present and verified.
     #[serde(default)]
-    pub pq_leg_verified: bool,
-    /// Whether the account has an ML-DSA key enrolled.
+    pub slh_dsa_leg_verified: bool,
+    /// Whether the account has an SLH-DSA key enrolled.
     #[serde(default)]
-    pub pq_enrolled: bool,
+    pub slh_dsa_enrolled: bool,
 }
 
 /// Result of a VRF proof verification.

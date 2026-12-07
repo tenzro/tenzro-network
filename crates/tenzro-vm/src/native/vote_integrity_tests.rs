@@ -229,35 +229,30 @@ fn bond_at_reads_the_bond_before_each_increase() {
 
 mod machine_root_ballots {
     use super::*;
-    use crate::account_keys::set_enrolled_pq_key;
+    use crate::account_keys::set_enrolled_slh_dsa_key;
     use crate::native::agent_terms::tests::machine_approval;
-    use tenzro_crypto::composite::HybridSigner;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::account_signature::AccountSigner;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
     use tenzro_types::agent_terms::{AgentTermsApproval, OP_ROOT_BALLOT, governance_vote_target};
 
     /// A bonded validator whose identity is the autonomous machine `m`,
-    /// registered on chain with its hardware key (and its ML-DSA-65 key
-    /// enrolled). The validator account is the machine's wallet.
-    fn machine_validator(state: &mut StateAdapter, m: &TestHybridSigner) -> Vec<u8> {
-        let xy = m.public_key().p256.clone();
-        let sec1 = [&[0x04u8][..], &xy].concat();
-        let did = tenzro_types::did_derivation::machine_did(&sec1);
+    /// registered on chain with its ML-DSA-65 key (and its SLH-DSA key
+    /// enrolled when it has one). The validator account is the machine's wallet.
+    fn machine_validator(state: &mut StateAdapter, m: &TestAccountSigner) -> Vec<u8> {
+        let xy = m.public_key().ml_dsa.clone();
+        let did = tenzro_types::did_derivation::machine_did(&xy);
         let record = tenzro_types::identity::RegisterIdentityPayload {
             did: did.clone(),
             identity_type: "machine".into(),
             display_name: "validator".into(),
-            controller_pubkey: sec1,
-            key_type: "P-256".into(),
+            controller_pubkey: xy.clone(),
+            key_type: "ML-DSA-65".into(),
             wallet_id: "w".into(),
             wallet_address: m.address(),
-            pq_verifying_key: m.public_key().pq.clone().unwrap_or_default(),
+            slh_dsa_verifying_key: m.public_key().slh_dsa.clone().unwrap_or_default(),
             metadata: Default::default(),
             proof: tenzro_types::identity::RegistrationProof::Hardware {
-                signature: tenzro_types::account_signature::CompositeSignature::classical(
-                    tenzro_types::account_signature::ClassicalProof::Raw {
-                        signature: Vec::new(),
-                    },
-                ),
+                signature: tenzro_crypto::AccountSignature::new(Vec::new()),
             },
         };
         state.set_storage(
@@ -265,8 +260,8 @@ mod machine_root_ballots {
             &identity_storage_key(&did),
             serde_json::to_vec(&record).unwrap(),
         );
-        if let Some(pq) = m.public_key().pq.clone() {
-            set_enrolled_pq_key(state, &xy, pq, &mut Vec::new());
+        if let Some(slh_dsa) = m.public_key().slh_dsa.clone() {
+            set_enrolled_slh_dsa_key(state, &xy, slh_dsa, &mut Vec::new());
         }
         let validator = m.address().as_bytes().to_vec();
         bind(state, &validator, &did);
@@ -283,7 +278,7 @@ mod machine_root_ballots {
     }
 
     fn approve(
-        m: &TestHybridSigner,
+        m: &TestAccountSigner,
         id: &[u8],
         in_favour: bool,
         validator: &[u8],
@@ -319,7 +314,7 @@ mod machine_root_ballots {
     async fn a_machine_roots_ballot_counts_its_validators_bond() {
         let executor = NativeExecutor::new(VmConfig::default()).unwrap();
         let mut state = StateAdapter::new();
-        let m = TestHybridSigner::hybrid(41);
+        let m = TestAccountSigner::new(41);
         let validator = machine_validator(&mut state, &m);
         let id = open(&executor, &mut state, &validator, 0).await;
 
@@ -342,9 +337,9 @@ mod machine_root_ballots {
     async fn a_forged_or_foreign_machine_approval_is_refused() {
         let executor = NativeExecutor::new(VmConfig::default()).unwrap();
         let mut state = StateAdapter::new();
-        let m = TestHybridSigner::hybrid(42);
+        let m = TestAccountSigner::with_slh_dsa(42);
         let validator = machine_validator(&mut state, &m);
-        let other = TestHybridSigner::hybrid(43);
+        let other = TestAccountSigner::new(43);
         let other_validator = machine_validator(&mut state, &other);
         let id = open(&executor, &mut state, &validator, 0).await;
 
@@ -378,9 +373,9 @@ mod machine_root_ballots {
         .unwrap_err();
         assert!(err.to_string().contains("does not verify"), "{err}");
 
-        // The ML-DSA leg stripped from an enrolled machine's approval.
+        // The SLH-DSA leg stripped from an enrolled machine's approval.
         let mut stripped = approve(&m, &id, true, &validator);
-        stripped.signature.pq = None;
+        stripped.signature.slh_dsa = None;
         let err = cast(
             &executor,
             &mut state,
@@ -431,7 +426,7 @@ mod machine_root_ballots {
     async fn a_machine_validator_has_one_ballot() {
         let executor = NativeExecutor::new(VmConfig::default()).unwrap();
         let mut state = StateAdapter::new();
-        let m = TestHybridSigner::hybrid(44);
+        let m = TestAccountSigner::new(44);
         let validator = machine_validator(&mut state, &m);
         let id = open(&executor, &mut state, &validator, 0).await;
         let yes = approve(&m, &id, true, &validator);

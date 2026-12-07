@@ -1,10 +1,11 @@
 //! Passkey credential enrolment: `POST /wallet/passkey/register`.
 //!
 //! Exposed on the public Web API. A Tenzro-aware wallet enrols the public key
-//! its WebAuthn authenticator produced at registration; every later assertion
-//! is checked against what is stored here (see `passkey_registry`). The passkey
-//! credential gates the permissionless wallet — the classical key is hardware
-//! held and no assertion is accepted for a credential this node never saw.
+//! its WebAuthn authenticator produced at registration; a later assertion is
+//! checked against what is stored here (see `passkey_registry`) as a login
+//! factor of a session on this node. An assertion authorises no transaction
+//! and the node signs or relays nothing on the strength of one: a person's
+//! transaction carries the ML-DSA-65 signature made on their device.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};

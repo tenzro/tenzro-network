@@ -168,9 +168,8 @@ test("data availability, storage and the platform reads", async () => {
   const n = node();
   const s = new sdk.StorageClient(n.rpc);
   const owner = {
-    p256PublicKey: () => new Uint8Array(64).fill(7),
-    mlDsaPublicKey: () => null,
-    signComposite: async () => [new Uint8Array(64).fill(9), null],
+    mlDsaPublicKey: () => new Uint8Array(1952).fill(7),
+    signAccount: async () => ({ mlDsa: new Uint8Array(3309).fill(9) }),
   };
   await check(n, "tenzro_storageStoreObject", { object_id: "o" }, () => s.storeObject("o", ADDR, new Uint8Array([104, 105]), 4, 2, "did:tenzro:human:o", owner, undefined, { class: "cold" }), { object_id: "o", owner: ADDR, data: "aGk=", data_shards: 4, parity_shards: 2, owner_did: "did:tenzro:human:o", class: "cold" });
   assert.ok(typeof n.last("tenzro_storageStoreObject").did_envelope === "string");
@@ -219,7 +218,7 @@ test("zero-knowledge proofs, TEE and signatures", async () => {
   assert.equal(list.total, 0);
 
   const crypto = new sdk.CryptoClient(n.rpc);
-  const sig = { p256: "aa", ml_dsa: null };
+  const sig = { ml_dsa: "aa" };
   const v = await check(n, "tenzro_verifySignature", { valid: true, pq_leg_verified: false, pq_enrolled: false }, () => crypto.verifySignature("0x04ab", "6869", sig), {
     public_key: "0x04ab",
     message_hex: "6869",
@@ -323,11 +322,10 @@ test("a contract deploy signs only the payload it checked, and sends nothing whe
   const n = node({ tenzro_getNonce: "0x2", eth_chainId: "0x3444", eth_gasPrice: "0x1", tenzro_getSigningPayload: { kind: "plain", tx_type_json: "{}" } });
   let signed = false;
   const signer = {
-    p256PublicKey: () => new Uint8Array(64).fill(7),
-    mlDsaPublicKey: () => null,
-    signComposite: async () => {
+    mlDsaPublicKey: () => new Uint8Array(1952).fill(7),
+    signAccount: async () => {
       signed = true;
-      return [new Uint8Array(64).fill(9), null];
+      return { mlDsa: new Uint8Array(3309).fill(9) };
     },
   };
   await assert.rejects(new sdk.ContractClient(n.rpc).deploy(signer, { code: new Uint8Array([0x60, 0x00]) }), /signing payload/);

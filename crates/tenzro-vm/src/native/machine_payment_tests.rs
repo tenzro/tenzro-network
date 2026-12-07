@@ -4,10 +4,9 @@
 use super::super::{derive_bond_vault_address, derive_escrow_id, governed_param_key};
 use super::*;
 use crate::state_adapter::StateAdapter;
-use p256::ecdsa::SigningKey;
-use p256::ecdsa::signature::hazmat::PrehashSigner;
-use tenzro_crypto::composite::testing::TestHybridSigner;
-use tenzro_crypto::composite::{HybridSigner as _, SignatureContext};
+use tenzro_crypto::pq::MlDsaSigningKey;
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
+use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
 use tenzro_types::agent_terms::{
     AgentAction, AgentEscrow, AgentPayment, AgentTerms, AssetLimit, OP_PAY, ServingNode,
     TermsScope, agent_wallet,
@@ -35,22 +34,26 @@ const OTHER_MACHINE: &str = "did:tenzro:machine:other";
 const ONE_USD_WEI: u128 = 10_000_000_000_000_000_000;
 
 struct Payer {
-    key: TestHybridSigner,
+    key: TestAccountSigner,
 }
 
 impl Payer {
-    /// A payer holding a P-256 key and no ML-DSA-65 key, such as a thief of
-    /// the P-256 key alone.
-    fn p256_only(seed: u8) -> Self {
+    /// A payer with an ML-DSA-65 key and no SLH-DSA key.
+    fn new(seed: u8) -> Self {
         Self {
-            key: TestHybridSigner::p256_only(seed),
+            key: TestAccountSigner::new(seed),
         }
     }
-    /// A payer whose ML-DSA-65 key is enrolled in `state`.
-    fn enrolled(seed: u8, state: &mut StateAdapter) -> Self {
-        let key = TestHybridSigner::hybrid(seed);
+    /// A payer whose SLH-DSA key is enrolled in `state`.
+    fn with_slh_dsa(seed: u8, state: &mut StateAdapter) -> Self {
+        let key = TestAccountSigner::with_slh_dsa(seed);
         let pk = key.public_key().clone();
-        crate::account_keys::set_enrolled_pq_key(state, &pk.p256, pk.pq.unwrap(), &mut Vec::new());
+        crate::account_keys::set_enrolled_slh_dsa_key(
+            state,
+            &pk.ml_dsa,
+            pk.slh_dsa.expect("a signer with an SLH-DSA key"),
+            &mut Vec::new(),
+        );
         Self { key }
     }
     fn address(&self) -> Address {
@@ -77,7 +80,7 @@ impl Payer {
                 &resellers,
             );
         PaymentAuthorization {
-            public_key: self.key.public_key().p256.clone(),
+            public_key: self.key.public_key().ml_dsa.clone(),
             signature: self
                 .key
                 .sign(SignatureContext::PaymentAuthorization, &preimage)
@@ -107,7 +110,7 @@ impl Payer {
         );
         PaymentAuthorization {
             resellers: Vec::new(),
-            public_key: self.key.public_key().p256.clone(),
+            public_key: self.key.public_key().ml_dsa.clone(),
             signature: self
                 .key
                 .sign(SignatureContext::PaymentAuthorization, &preimage)
@@ -199,7 +202,7 @@ fn native<'a>(
 #[test]
 fn a_payment_in_a_token_pays_its_fee_in_the_token_and_never_touches_the_payees_tnzo() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(1, &mut state);
+    let payer = Payer::new(1);
     let payee = Address::new([0x99; 32]);
     let (id, asset) = token(&mut state, payer.address().as_bytes(), 1_000_000);
 
@@ -290,7 +293,7 @@ fn a_payees_standing_rule_divides_every_payment_it_receives_in_the_same_executio
     };
     let mut state = StateAdapter::new();
     no_settlement_fee(&mut state);
-    let payer = Payer::enrolled(1, &mut state);
+    let payer = Payer::new(1);
     let payee = Address::new([0x99; 32]);
     let (a, b_) = (Address::new([0xa1; 32]), Address::new([0xb2; 32]));
     let (id, asset) = token(&mut state, payer.address().as_bytes(), 1_000_000);
@@ -389,7 +392,7 @@ fn a_payees_standing_rule_divides_every_payment_it_receives_in_the_same_executio
 fn the_payee_refunds_part_of_a_payment_and_never_more_than_it_paid() {
     let mut state = StateAdapter::new();
     no_settlement_fee(&mut state);
-    let payer = Payer::enrolled(1, &mut state);
+    let payer = Payer::new(1);
     let payee = Address::new([0x99; 32]);
     let (id, asset) = token(&mut state, payer.address().as_bytes(), 1_000_000);
     state.set_balance(payee.as_bytes(), ONE_USD_WEI);
@@ -468,7 +471,7 @@ fn the_payee_refunds_part_of_a_payment_and_never_more_than_it_paid() {
 #[test]
 fn a_fee_in_kind_counts_as_treasury_revenue_and_insurance_credit_at_its_tnzo_equivalent() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(2, &mut state);
+    let payer = Payer::new(2);
     let payee = Address::new([0x98; 32]);
     let (_, asset) = token(&mut state, payer.address().as_bytes(), 100_000_000);
     let p = native(
@@ -503,7 +506,7 @@ fn a_fee_in_kind_counts_as_treasury_revenue_and_insurance_credit_at_its_tnzo_equ
 #[test]
 fn a_token_payment_is_valued_by_its_rate_whatever_price_it_signed() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(2, &mut state);
+    let payer = Payer::new(2);
     let payee = Address::new([0x98; 32]);
     let (_, asset) = token(&mut state, payer.address().as_bytes(), 10_000_000);
     // An unsigned price is no longer needed: the rate values the payment.
@@ -559,7 +562,7 @@ fn a_token_payment_is_valued_by_its_rate_whatever_price_it_signed() {
 #[test]
 fn a_token_settles_no_more_per_epoch_than_its_inflow_cap() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(2, &mut state);
+    let payer = Payer::new(2);
     let payee = Address::new([0x98; 32]);
     let (id, asset) = token(&mut state, payer.address().as_bytes(), 100_000_000);
     let mut entry = tenzro_types::settlement_asset::SettlementAsset::new(&asset, "USDX", "USD", 6);
@@ -582,7 +585,7 @@ fn a_token_settles_no_more_per_epoch_than_its_inflow_cap() {
 #[test]
 fn a_payment_settles_whatever_share_of_the_treasury_its_asset_holds() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(2, &mut state);
+    let payer = Payer::new(2);
     let payee = Address::new([0x98; 32]);
     let (id, asset) = token(&mut state, payer.address().as_bytes(), 100_000_000);
     let mut entry = tenzro_types::settlement_asset::SettlementAsset::new(&asset, "USDX", "USD", 6);
@@ -615,7 +618,7 @@ proptest::proptest! {
         margin_bps in 0u32..=500,
     ) {
         let mut state = StateAdapter::new();
-        let payer = Payer::enrolled(4, &mut state);
+        let payer = Payer::new(4);
         let payee = Address::new([0x96; 32]);
         let app = Address::new([0x95; 32]);
         let spec = crate::token_ledger::TokenRecord {
@@ -670,7 +673,7 @@ proptest::proptest! {
 #[test]
 fn a_usd_priced_tnzo_payment_stays_within_what_its_price_buys() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(3, &mut state);
+    let payer = Payer::new(3);
     let payee = Address::new([0x97; 32]);
     state.set_balance(payer.address().as_bytes(), 100 * ONE_USD_WEI);
     let b = binding(1_000_000);
@@ -700,8 +703,8 @@ fn a_usd_priced_tnzo_payment_stays_within_what_its_price_buys() {
 
 #[test]
 fn the_signature_covers_the_request_the_quote_the_price_and_the_asset() {
-    let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(4, &mut state);
+    let state = StateAdapter::new();
+    let payer = Payer::new(4);
     let payee = Address::new([0x96; 32]);
     let auth = payer.authorize("p", &payee, 100, TNZO_ASSET, binding(5));
     verify_payment_authorization(&state, CHAIN, "p", &payer.address(), &payee, 100, &auth, 0)
@@ -729,7 +732,7 @@ fn the_signature_covers_the_request_the_quote_the_price_and_the_asset() {
 #[test]
 fn a_reference_and_a_payment_id_settle_once() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(5, &mut state);
+    let payer = Payer::new(5);
     state.set_balance(payer.address().as_bytes(), 1_000);
     let payee = Address::new([0x95; 32]);
     let other = Address::new([0x94; 32]);
@@ -747,7 +750,7 @@ fn a_reference_and_a_payment_id_settle_once() {
 #[test]
 fn the_payee_lists_delivery_receipts_on_its_record() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(6, &mut state);
+    let payer = Payer::new(6);
     state.set_balance(payer.address().as_bytes(), 1_000);
     let payee = Address::new([0x93; 32]);
     let b = binding(0);
@@ -796,7 +799,7 @@ fn the_payee_lists_delivery_receipts_on_its_record() {
 fn a_receipt_claiming_a_level_without_its_attestation_is_refused() {
     use tenzro_types::hardware_level::{HardwareKind, HardwareLevel, HardwareStamp};
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(8, &mut state);
+    let payer = Payer::new(8);
     state.set_balance(payer.address().as_bytes(), 1_000);
     let payee = Address::new([0x94; 32]);
     let b = binding(0);
@@ -853,7 +856,7 @@ fn a_receipt_claiming_a_level_without_its_attestation_is_refused() {
 #[test]
 fn a_quote_binds_price_licence_and_request_into_the_record() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(7, &mut state);
+    let payer = Payer::new(7);
     state.set_balance(payer.address().as_bytes(), 10 * ONE_USD_WEI);
     let payee = Address::new([0x92; 32]);
     let quote = Quote {
@@ -926,7 +929,7 @@ fn an_attested_payment_is_labelled_capped_and_never_takes_a_native_reference() {
 
     // A native payment with the same binding and nonce still settles: the
     // attested record sits under its own reference.
-    let payer = Payer::enrolled(8, &mut state);
+    let payer = Payer::new(8);
     state.set_balance(payer.address().as_bytes(), 100 * ONE_USD_WEI);
     let p = native(&payer.address(), &payee, TNZO_ASSET, ONE_USD_WEI, b, "n-1");
     settle_native(&mut state, CHAIN, 7, &p, &mut Vec::new()).unwrap();
@@ -985,23 +988,22 @@ fn a_payment_no_agent_account_reported_is_refused() {
 // Agents
 // ---------------------------------------------------------------------------
 
-fn node_key(seed: u8) -> SigningKey {
-    SigningKey::from_slice(&[seed; 32]).unwrap()
+fn node_key(seed: u8) -> MlDsaSigningKey {
+    tenzro_crypto::pq::MlDsaSigningKey::from_seed(&[seed; 32]).unwrap()
 }
 
-fn serving(machine: &str, key: &SigningKey) -> ServingNode {
-    let point = key.verifying_key().to_sec1_point(false);
+fn serving(machine: &str, key: &MlDsaSigningKey) -> ServingNode {
     ServingNode {
         machine_did: machine.into(),
         operator_did: "did:tenzro:human:op".into(),
-        dpop_public_key: hex::encode(&point.as_bytes()[1..]),
+        node_public_key: hex::encode(key.verifying_key_bytes()),
         ..Default::default()
     }
 }
 
 /// An agent whose terms allow paying and opening channels up to `daily`
 /// wei a day, with `asset_limits`, served by `MACHINE`.
-fn agent(state: &mut StateAdapter, daily: u128, asset_limits: Vec<AssetLimit>) -> SigningKey {
+fn agent(state: &mut StateAdapter, daily: u128, asset_limits: Vec<AssetLimit>) -> MlDsaSigningKey {
     let key = node_key(7);
     let terms = AgentTerms {
         controller_did: "did:tenzro:human:controller".into(),
@@ -1026,7 +1028,7 @@ fn agent(state: &mut StateAdapter, daily: u128, asset_limits: Vec<AssetLimit>) -
         AGENT,
         &super::super::agent_terms::StoredAgentTerms {
             terms,
-            root: tenzro_types::agent_terms::RootKind::Passkey,
+            root: tenzro_types::agent_terms::RootKind::Human,
             version: 1,
             approval_digest: String::new(),
             updated_at_ms: 0,
@@ -1039,13 +1041,13 @@ fn agent(state: &mut StateAdapter, daily: u128, asset_limits: Vec<AssetLimit>) -
 
 fn act_as(
     state: &mut StateAdapter,
-    key: &SigningKey,
+    key: &MlDsaSigningKey,
     mut action: AgentAction,
     at: i64,
 ) -> std::result::Result<(), String> {
     action.nonce = super::super::agent_terms::read_agent_act_nonce(state, AGENT);
-    let sig: p256::ecdsa::Signature = key.sign_prehash(&action.digest()).unwrap();
-    super::super::agent_terms::act(state, CHAIN, &action, &sig.to_bytes(), at)
+    let sig = key.sign(tenzro_types::account_signature::AGENT_NODE_PQ_CONTEXT, &action.digest());
+    super::super::agent_terms::act(state, CHAIN, &action, &sig, at)
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
@@ -1201,7 +1203,7 @@ fn impose_revocation(state: &mut StateAdapter, at_ms: i64) {
 }
 
 fn agent_voucher(
-    key: &SigningKey,
+    key: &MlDsaSigningKey,
     machine: &str,
     escrow_id: [u8; 32],
     cumulative: u128,
@@ -1213,7 +1215,7 @@ fn agent_voucher(
 /// [`agent_voucher`] paying for the deliveries whose receipt chain ends at
 /// `binding`.
 fn bound_agent_voucher(
-    key: &SigningKey,
+    key: &MlDsaSigningKey,
     machine: &str,
     escrow_id: [u8; 32],
     cumulative: u128,
@@ -1225,21 +1227,15 @@ fn bound_agent_voucher(
         machine_did: machine.into(),
         as_of_ms,
     };
-    let sig: p256::ecdsa::Signature = key
-        .sign_prehash(&agent_voucher_digest(
+    let sig = key.sign(tenzro_types::account_signature::AGENT_NODE_PQ_CONTEXT, &agent_voucher_digest(
             CHAIN, &escrow_id, cumulative, &binding, &signer,
-        ))
-        .unwrap();
+        ));
     EscrowVoucher {
         binding,
         escrow_id,
         cumulative_amount: cumulative,
         public_key: Vec::new(),
-        signature: tenzro_crypto::composite::CompositeSignature::classical(
-            tenzro_crypto::composite::ClassicalProof::Raw {
-                signature: sig.to_bytes().to_vec(),
-            },
-        ),
+        signature: tenzro_crypto::AccountSignature::new(sig),
         agent: Some(signer),
         attribution: None,
     }
@@ -1248,7 +1244,7 @@ fn bound_agent_voucher(
 /// Open a channel from the agent's wallet to `payee` and return its id.
 fn open_channel(
     state: &mut StateAdapter,
-    key: &SigningKey,
+    key: &MlDsaSigningKey,
     payee: &Address,
     amount: u128,
     asset: Option<(String, u64)>,
@@ -1397,12 +1393,12 @@ fn a_key_voucher_cannot_draw_on_an_agents_channel() {
     let key = agent(&mut state, 10_000, Vec::new());
     state.set_balance(&agent_wallet(AGENT), 10_000);
     let escrow_id = open_channel(&mut state, &key, &Address::new([0x85; 32]), 1_000, None);
-    let payer = Payer::enrolled(9, &mut state);
+    let payer = Payer::new(9);
     let v = EscrowVoucher {
         binding: [0u8; 32],
         escrow_id,
         cumulative_amount: 100,
-        public_key: payer.key.public_key().p256.clone(),
+        public_key: payer.key.public_key().ml_dsa.clone(),
         signature: payer
             .key
             .sign(
@@ -1424,7 +1420,7 @@ fn a_voucher_attribution_is_signed_by_the_payer_and_names_a_registered_identity(
     use tenzro_types::payment_authorization::attributed_voucher_preimage;
     use tenzro_types::settlement::CallAttribution;
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(11, &mut state);
+    let payer = Payer::new(11);
     state.set_balance(payer.address().as_bytes(), 1_000 * ONE_USD_WEI);
     let payload = super::super::CreateEscrowPayload {
         payee: Address::new([0x86; 32]),
@@ -1464,7 +1460,7 @@ fn a_voucher_attribution_is_signed_by_the_payer_and_names_a_registered_identity(
         binding: [0u8; 32],
         escrow_id,
         cumulative_amount: 100,
-        public_key: payer.key.public_key().p256.clone(),
+        public_key: payer.key.public_key().ml_dsa.clone(),
         signature,
         agent: None,
         attribution,
@@ -1487,17 +1483,13 @@ fn a_voucher_attribution_is_signed_by_the_payer_and_names_a_registered_identity(
         identity_type: "human".into(),
         display_name: String::new(),
         controller_pubkey: Vec::new(),
-        key_type: "p256".into(),
+        key_type: "ML-DSA-65".into(),
         wallet_id: String::new(),
         wallet_address: Address::new([0x87; 32]),
-        pq_verifying_key: Vec::new(),
+        slh_dsa_verifying_key: Vec::new(),
         metadata: Default::default(),
         proof: tenzro_types::identity::RegistrationProof::Hardware {
-            signature: tenzro_types::account_signature::CompositeSignature::classical(
-                tenzro_types::account_signature::ClassicalProof::Raw {
-                    signature: Vec::new(),
-                },
-            ),
+            signature: tenzro_crypto::AccountSignature::new(Vec::new()),
         },
     };
     state.set_storage(
@@ -1515,82 +1507,52 @@ fn a_voucher_attribution_is_signed_by_the_payer_and_names_a_registered_identity(
     assert!(check_whole(CHAIN, 2_000, &voucher(signed(Some(&app)), None), &state).is_err());
 }
 
-/// A payer with an ML-DSA-65 key enrolled in state cannot be debited on its
-/// P-256 key alone, and an ML-DSA-65 leg under any other key is refused.
+/// A payer that enrolled an SLH-DSA key cannot be debited without that leg,
+/// and a leg under any other SLH-DSA key is refused. Without an enrolled key
+/// the ML-DSA-65 signature alone authorises.
 #[test]
-fn a_stolen_p256_key_alone_cannot_authorize_a_payment_from_an_enrolled_account() {
+fn a_payer_that_enrolled_an_slh_dsa_key_cannot_be_debited_without_that_leg() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(6, &mut state);
+    let payer = Payer::with_slh_dsa(6, &mut state);
     let payee = Address::new([0x97; 32]);
-    let honest = payer.authorize("p", &payee, 100, TNZO_ASSET, binding(5));
-    assert!(honest.signature.pq.is_some());
-    verify_payment_authorization(
-        &state,
-        CHAIN,
-        "p",
-        &payer.address(),
-        &payee,
-        100,
-        &honest,
-        0,
-    )
-    .unwrap();
-
-    // The thief holds the same P-256 key and no ML-DSA-65 key.
-    let thief = Payer::p256_only(6);
-    assert_eq!(thief.address(), payer.address());
-    let stripped = thief.authorize("p", &payee, 100, TNZO_ASSET, binding(5));
-    assert!(
+    let verify = |state: &StateAdapter, authorization: &PaymentAuthorization| {
         verify_payment_authorization(
-            &state,
+            state,
             CHAIN,
             "p",
             &payer.address(),
             &payee,
             100,
-            &stripped,
-            0
+            authorization,
+            0,
         )
-        .is_err()
-    );
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    };
+    let honest = payer.authorize("p", &payee, 100, TNZO_ASSET, binding(5));
+    assert!(honest.signature.slh_dsa.is_some());
+    verify(&state, &honest).unwrap();
 
-    // A leg from the thief's own ML-DSA-65 key does not stand in for the enrolled one.
+    // The holder of the ML-DSA-65 key alone.
+    let thief = Payer::new(6);
+    assert_eq!(thief.address(), payer.address());
+    let stripped = thief.authorize("p", &payee, 100, TNZO_ASSET, binding(5));
+    assert!(stripped.signature.slh_dsa.is_none());
+    assert!(verify(&state, &stripped).is_err());
+
+    // A leg under the thief's own SLH-DSA key does not stand in for the enrolled one.
     let mut grafted = stripped.clone();
-    grafted.signature.pq = Payer {
-        key: TestHybridSigner::hybrid(8),
+    grafted.signature.slh_dsa = Payer {
+        key: TestAccountSigner::with_slh_dsa(8),
     }
     .authorize("p", &payee, 100, TNZO_ASSET, binding(5))
     .signature
-    .pq;
-    assert!(
-        verify_payment_authorization(
-            &state,
-            CHAIN,
-            "p",
-            &payer.address(),
-            &payee,
-            100,
-            &grafted,
-            0
-        )
-        .is_err()
-    );
+    .slh_dsa;
+    assert!(grafted.signature.slh_dsa.is_some());
+    assert!(verify(&state, &grafted).is_err());
 
-    // An account with no ML-DSA-65 key enrolled is refused too: the leg is
-    // required whether or not a key is enrolled.
-    assert!(
-        verify_payment_authorization(
-            &StateAdapter::new(),
-            CHAIN,
-            "p",
-            &payer.address(),
-            &payee,
-            100,
-            &stripped,
-            0
-        )
-        .is_err()
-    );
+    // An account that enrolled no SLH-DSA key signs with ML-DSA-65 alone.
+    verify(&StateAdapter::new(), &stripped).unwrap();
 }
 
 #[test]
@@ -1849,7 +1811,7 @@ fn payer_settle<'a>(
 #[tokio::test]
 async fn a_settlement_pays_no_margin_the_payer_did_not_sign() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(21, &mut state);
+    let payer = Payer::new(21);
     let payee = Address::new([0x71; 32]);
     let wallet = Address::new([0x72; 32]);
     let amount = 1_000_000u128;
@@ -1896,7 +1858,7 @@ async fn a_settlement_pays_no_margin_the_payer_did_not_sign() {
 #[tokio::test]
 async fn a_signed_margin_is_paid_to_the_signed_wallet() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(22, &mut state);
+    let payer = Payer::new(22);
     let payee = Address::new([0x73; 32]);
     let wallet = Address::new([0x74; 32]);
     let other = Address::new([0x75; 32]);
@@ -2029,7 +1991,7 @@ async fn execute_payer_settle(
 #[tokio::test]
 async fn a_payer_settlement_declares_its_burn_and_treasury_leg() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(23, &mut state);
+    let payer = Payer::new(23);
     let payee = Address::new([0x76; 32]);
     let did = "did:tenzro:human:provider";
     state.set_storage(
@@ -2094,7 +2056,7 @@ async fn a_payer_settlement_declares_its_burn_and_treasury_leg() {
 async fn a_generic_settlement_from_an_agents_registered_wallet_is_held_to_its_terms() {
     let mut state = StateAdapter::new();
     agent(&mut state, 1_000, Vec::new());
-    let payer = Payer::enrolled(31, &mut state);
+    let payer = Payer::new(31);
     state.set_balance(payer.address().as_bytes(), 10_000);
     state.set_storage(
         &SYSTEM_ADDRESS,
@@ -2164,7 +2126,7 @@ async fn a_generic_settlement_after_the_agents_terms_expired_is_refused_once_the
     // Expired before the block the settlements execute in (1_000 ms).
     stored.terms.expires_at_ms = Some(500);
     store_terms_unapproved(&mut state, AGENT, &stored);
-    let payer = Payer::enrolled(33, &mut state);
+    let payer = Payer::new(33);
     state.set_balance(payer.address().as_bytes(), 10_000);
     state.set_storage(
         &SYSTEM_ADDRESS,
@@ -2194,7 +2156,7 @@ async fn a_generic_settlement_after_the_agents_terms_expired_is_refused_once_the
 #[tokio::test]
 async fn an_unregistered_payer_settles_without_any_agent_terms_check() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(32, &mut state);
+    let payer = Payer::new(32);
     let payee = Address::new([0x92; 32]);
     state.set_balance(payer.address().as_bytes(), 10_000);
     let auth = payer.authorize("u-1", &payee, 9_999, TNZO_ASSET, binding(0));
@@ -2210,7 +2172,7 @@ async fn an_unregistered_payer_settles_without_any_agent_terms_check() {
 #[test]
 fn a_token_payment_settles_only_in_an_enabled_asset_on_its_peg() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(1, &mut state);
+    let payer = Payer::new(1);
     let payee = Address::new([0x99; 32]);
     let (id, asset) = unlisted_token(&mut state, payer.address().as_bytes(), 1_000_000);
     state.set_balance(payee.as_bytes(), ONE_USD_WEI);
@@ -2263,7 +2225,7 @@ fn a_token_payment_settles_only_in_an_enabled_asset_on_its_peg() {
 #[test]
 fn a_tnzo_payment_needs_no_settlement_asset_entry() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(1, &mut state);
+    let payer = Payer::new(1);
     let payee = Address::new([0x99; 32]);
     state.set_balance(payer.address().as_bytes(), ONE_USD_WEI);
     // An off-peg, disabled entry elsewhere does not touch TNZO.
@@ -2432,7 +2394,7 @@ fn prefer(state: &mut StateAdapter, payee: &Address, assets: &[&str]) -> Result<
 #[test]
 fn a_payee_is_paid_out_in_the_asset_it_lists_at_the_lower_of_par_and_the_rates_less_the_spread() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(2, &mut state);
+    let payer = Payer::new(2);
     let payee = Address::new([0x71; 32]);
     let (x, usdx) = token(&mut state, payer.address().as_bytes(), 100_000_000);
     // USDY sits 0.5% under par: par is the lower amount.
@@ -2483,7 +2445,7 @@ fn close(state: &mut StateAdapter, epoch: u64) -> Vec<Log> {
 #[test]
 fn a_payout_swap_pays_from_the_asset_most_over_its_treasury_share() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(2, &mut state);
+    let payer = Payer::new(2);
     let payee = Address::new([0x72; 32]);
     let (x, usdx) = token(&mut state, payer.address().as_bytes(), 100_000_000);
     let (y, usdy) = treasury_stable(&mut state, "USDY", "USD", 1_000_000_000, 50_000_000);
@@ -2542,7 +2504,7 @@ fn a_payout_swap_pays_from_the_asset_most_over_its_treasury_share() {
 #[test]
 fn a_payout_the_treasury_cannot_make_is_refused_with_its_reason_unless_the_arrival_is_accepted() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(2, &mut state);
+    let payer = Payer::new(2);
     let payee = Address::new([0x73; 32]);
     let (_, usdx) = token(&mut state, payer.address().as_bytes(), 100_000_000);
     // The treasury holds too little USDY.
@@ -2596,7 +2558,7 @@ fn a_payout_the_treasury_cannot_make_is_refused_with_its_reason_unless_the_arriv
 /// nothing.
 fn swaps_in_order(first_small: bool) -> Vec<u128> {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(2, &mut state);
+    let payer = Payer::new(2);
     let small = Address::new([0x74; 32]);
     let large = Address::new([0x77; 32]);
     let (x, usdx) = token(&mut state, payer.address().as_bytes(), 100_000_000);
@@ -2746,7 +2708,7 @@ fn reward_caps_fill_pro_rata_whatever_order_the_work_arrived_in() {
 #[test]
 fn a_suspended_asset_is_never_swapped_out_of_the_treasury_and_the_payee_keeps_the_arrival() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(2, &mut state);
+    let payer = Payer::new(2);
     let payee = Address::new([0x76; 32]);
     let (x, usdx) = token(&mut state, payer.address().as_bytes(), 100_000_000);
     // The treasury holds only USDY: far over its target, so a payout would
@@ -2809,7 +2771,7 @@ fn a_suspended_asset_is_never_swapped_out_of_the_treasury_and_the_payee_keeps_th
 #[test]
 fn a_payout_swap_that_would_pass_the_arrival_assets_exposure_ceiling_does_not_run() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(2, &mut state);
+    let payer = Payer::new(2);
     let payee = Address::new([0x78; 32]);
     let (_, usdx) = token(&mut state, payer.address().as_bytes(), 100_000_000);
     let (_, usdy) = treasury_stable(&mut state, "USDY", "USD", 1_000_000_000, 50_000_000);
@@ -2914,7 +2876,7 @@ fn relayed<'a>(base: NativePayment<'a>, relayer: &'a [u8], gas: u128) -> NativeP
 #[test]
 fn a_relayer_is_reimbursed_in_kind_at_most_the_gas_it_fronted_and_the_treasury_share() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(2, &mut state);
+    let payer = Payer::new(2);
     let payee = Address::new([0x76; 32]);
     let relayer = [0x77u8; 32];
     let (x, usdx) = token(&mut state, payer.address().as_bytes(), 1_000_000_000);
@@ -3036,7 +2998,7 @@ fn leg_fee(state: &StateAdapter, amount: u128) -> u128 {
 #[test]
 fn a_reseller_quote_pays_the_operator_its_full_price_and_the_reseller_only_its_commission() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(2, &mut state);
+    let payer = Payer::new(2);
     let operator = Address::new([0x61; 32]);
     let reseller = [0x62u8; 32];
     let (id, asset) = token(&mut state, payer.address().as_bytes(), 100_000_000);
@@ -3082,7 +3044,7 @@ fn a_reseller_quote_pays_the_operator_its_full_price_and_the_reseller_only_its_c
 #[test]
 fn every_payment_record_lists_its_legs() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(2, &mut state);
+    let payer = Payer::new(2);
     let operator = Address::new([0x63; 32]);
     let (_, asset) = token(&mut state, payer.address().as_bytes(), 100_000_000);
     let p = native(
@@ -3105,7 +3067,7 @@ fn every_payment_record_lists_its_legs() {
 #[test]
 fn two_resellers_settle_on_equal_terms() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(2, &mut state);
+    let payer = Payer::new(2);
     let operator = Address::new([0x64; 32]);
     let (a, b_) = ([0x65u8; 32], [0x66u8; 32]);
     let (id, asset) = token(&mut state, payer.address().as_bytes(), 100_000_000);
@@ -3131,7 +3093,7 @@ fn two_resellers_settle_on_equal_terms() {
 #[test]
 fn reseller_legs_stop_at_the_governed_number_per_call() {
     let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(2, &mut state);
+    let payer = Payer::new(2);
     let operator = Address::new([0x67; 32]);
     let (_, asset) = token(&mut state, payer.address().as_bytes(), 100_000_000);
     crate::native::set_governed_param_for_test(&mut state, super::MAX_RESELLER_LEGS_PARAM, 1);
@@ -3178,8 +3140,8 @@ fn a_commission_above_the_buyers_cap_is_refused() {
 
 #[test]
 fn a_commission_changed_after_the_payer_signed_is_refused() {
-    let mut state = StateAdapter::new();
-    let payer = Payer::enrolled(2, &mut state);
+    let state = StateAdapter::new();
+    let payer = Payer::new(2);
     let operator = Address::new([0x6c; 32]);
     let asset = format!("0x{}", hex::encode([0x5c; 32]));
     let mut auth = payer.authorize_resold(
@@ -3212,176 +3174,6 @@ fn a_commission_changed_after_the_payer_signed_is_refused() {
     assert!(check(&auth).is_err(), "a dropped commission");
 }
 
-/// `key`'s P-256 signature over the action, then `pq`'s ML-DSA-65 signature.
-fn act_as_pq(
-    state: &mut StateAdapter,
-    key: &SigningKey,
-    pq: &tenzro_crypto::pq::MlDsaSigningKey,
-    mut action: AgentAction,
-    at: i64,
-) -> std::result::Result<(), String> {
-    action.nonce = super::super::agent_terms::read_agent_act_nonce(state, AGENT);
-    let digest = action.digest();
-    let p256: p256::ecdsa::Signature = key.sign_prehash(&digest).unwrap();
-    let mut sig = p256.to_bytes().to_vec();
-    sig.extend_from_slice(&pq.sign(
-        tenzro_types::account_signature::AGENT_NODE_PQ_CONTEXT,
-        &digest,
-    ));
-    super::super::agent_terms::act(state, CHAIN, &action, &sig, at)
-        .map(|_| ())
-        .map_err(|e| e.to_string())
-}
-
-/// An agent whose controller required the ML-DSA leg: its serving node's
-/// actions and vouchers pay only with the node's ML-DSA-65 signature beside
-/// the P-256 one, by the key on chain for that node, so a break of the
-/// node's P-256 key moves nothing from the agent's wallet.
-#[test]
-fn an_agent_that_requires_the_ml_dsa_leg_pays_only_with_its_nodes_ml_dsa_signature() {
-    use tenzro_crypto::pq::MlDsaSigningKey;
-    use tenzro_types::account_signature::AGENT_NODE_PQ_CONTEXT;
-    let mut state = StateAdapter::new();
-    let key = agent(&mut state, 10_000, Vec::new());
-    state.set_balance(&agent_wallet(AGENT), 10_000);
-    let payee = Address::new([0x86; 32]);
-    // Not required yet: P-256 alone pays, and opens a channel.
-    act_as(&mut state, &key, pay(&payee, 10, "pq-1"), 1_000).unwrap();
-    let escrow_id = open_channel(&mut state, &key, &payee, 1_000, None);
-
-    let node_pq = MlDsaSigningKey::generate();
-    super::super::agent_terms::require_agent_node_pq_keys(
-        &mut state,
-        AGENT,
-        &[(MACHINE.to_string(), node_pq.verifying_key_bytes().to_vec())],
-        &mut Vec::new(),
-    );
-    assert!(crate::account_keys::pq_required(
-        &state,
-        &agent_wallet(AGENT)
-    ));
-
-    // P-256 alone, or with an ML-DSA-65 signature by another key: refused.
-    assert!(act_as(&mut state, &key, pay(&payee, 10, "pq-2"), 1_100).is_err());
-    assert!(
-        act_as_pq(
-            &mut state,
-            &key,
-            &MlDsaSigningKey::generate(),
-            pay(&payee, 10, "pq-3"),
-            1_200
-        )
-        .is_err()
-    );
-    act_as_pq(&mut state, &key, &node_pq, pay(&payee, 10, "pq-4"), 1_300).unwrap();
-
-    let plain = agent_voucher(&key, MACHINE, escrow_id, 300, 1_500);
-    assert!(check_whole(CHAIN, 2_000, &plain, &state).is_err());
-    let digest = agent_voucher_digest(
-        CHAIN,
-        &escrow_id,
-        300,
-        &[0u8; 32],
-        plain.agent.as_ref().unwrap(),
-    );
-    let mut forged = plain.clone();
-    forged.signature.pq = Some(MlDsaSigningKey::generate().sign(AGENT_NODE_PQ_CONTEXT, &digest));
-    assert!(check_whole(CHAIN, 2_000, &forged, &state).is_err());
-    let mut hybrid = plain;
-    hybrid.signature.pq = Some(node_pq.sign(AGENT_NODE_PQ_CONTEXT, &digest));
-    assert_eq!(
-        check_whole(CHAIN, 2_000, &hybrid, &state).unwrap().payout,
-        300
-    );
-}
-
-/// The controller requires the ML-DSA leg for its agent with both legs, from
-/// the wallet its identity is registered with, naming every serving node of
-/// the terms with its proof of possession; anyone else, a missing node or a
-/// bad proof is refused.
-#[test]
-fn only_the_controller_requires_its_agents_ml_dsa_leg_naming_every_serving_node() {
-    use tenzro_crypto::pq::MlDsaSigningKey;
-    use tenzro_types::account_signature::{
-        AGENT_NODE_PQ_POSSESSION_CONTEXT, AccountKeysOp, AgentNodePqKey,
-        agent_node_pq_possession_message,
-    };
-    let mut state = StateAdapter::new();
-    let _ = agent(&mut state, 10_000, Vec::new());
-    let controller = Payer::enrolled(21, &mut state);
-    let stranger = Payer::enrolled(22, &mut state);
-    state.set_storage(
-        &SYSTEM_ADDRESS,
-        format!(
-            "identity_wallet:{}",
-            hex::encode(controller.address().as_bytes())
-        )
-        .as_bytes(),
-        b"did:tenzro:human:controller".to_vec(),
-    );
-    let node_pq = MlDsaSigningKey::generate();
-    let key = node_pq.verifying_key_bytes().to_vec();
-    let node = |possession: Vec<u8>| AgentNodePqKey {
-        machine_did: MACHINE.into(),
-        ml_dsa_public_key: key.clone(),
-        possession,
-    };
-    let proof = node_pq.sign(
-        AGENT_NODE_PQ_POSSESSION_CONTEXT,
-        &agent_node_pq_possession_message(AGENT, MACHINE, &key),
-    );
-    let tx = |payer: &Payer, op: &AccountKeysOp| {
-        let mut data = crate::account_keys::SELECTOR_ACCOUNT_KEYS.to_vec();
-        data.extend_from_slice(&serde_json::to_vec(op).unwrap());
-        let digest = [0x5a; 32];
-        let mut tx = VmTransaction::new(
-            payer.address().as_bytes().to_vec(),
-            Some(SYSTEM_ADDRESS.to_vec()),
-            0,
-            data,
-            200_000,
-            1,
-            0,
-            crate::VmType::Tenzro,
-            CHAIN,
-        );
-        tx.signature = Some(
-            payer
-                .key
-                .sign(SignatureContext::Transaction, &digest)
-                .unwrap(),
-        );
-        tx.public_key = Some(payer.key.public_key().p256.clone());
-        tx.signing_digest = Some(digest.to_vec());
-        tx.block_timestamp_ms = Some(chrono::Utc::now().timestamp_millis());
-        tx
-    };
-    let op = |nodes: Vec<AgentNodePqKey>| AccountKeysOp::RequireAgentPqLeg {
-        agent_did: AGENT.into(),
-        nodes,
-    };
-    let apply = |state: &mut StateAdapter, payer: &Payer, op: &AccountKeysOp| {
-        crate::account_keys::apply(state, &tx(payer, op), op).map(|_| ())
-    };
-
-    assert!(apply(&mut state, &stranger, &op(vec![node(proof.clone())])).is_err());
-    let bad = node_pq.sign(AGENT_NODE_PQ_POSSESSION_CONTEXT, b"something else");
-    assert!(apply(&mut state, &controller, &op(vec![node(bad)])).is_err());
-    let mut other = node(proof.clone());
-    other.machine_did = OTHER_MACHINE.into();
-    assert!(apply(&mut state, &controller, &op(vec![other])).is_err());
-    assert!(!crate::account_keys::pq_required(
-        &state,
-        &agent_wallet(AGENT)
-    ));
-
-    apply(&mut state, &controller, &op(vec![node(proof)])).unwrap();
-    assert!(crate::account_keys::pq_required(
-        &state,
-        &agent_wallet(AGENT)
-    ));
-}
-
 /// Reward schedule of one-day epochs and a 1 USD monthly validator cost, so
 /// a small stable payment's fee covers it.
 fn cover_world(state: &mut StateAdapter) {
@@ -3410,7 +3202,7 @@ fn close_epoch_zero(state: &mut StateAdapter, validator: &Address) {
 fn validators_running_cost_is_paid_from_stable_fees_before_any_base_reward() {
     let mut state = StateAdapter::new();
     cover_world(&mut state);
-    let payer = Payer::enrolled(3, &mut state);
+    let payer = Payer::new(3);
     let payee = Address::new([0x91; 32]);
     let validator = Address::new([0x92; 32]);
     let (x, usdx) = token(&mut state, payer.address().as_bytes(), 1_000_000_000);
@@ -3476,7 +3268,7 @@ fn the_cover_is_filled_only_by_stable_fees_from_paid_usage() {
 fn a_suspended_asset_pays_no_validator_and_nothing_stands_in_for_it() {
     let mut state = StateAdapter::new();
     cover_world(&mut state);
-    let payer = Payer::enrolled(4, &mut state);
+    let payer = Payer::new(4);
     let payee = Address::new([0x94; 32]);
     let validator = Address::new([0x95; 32]);
     let (x, usdx) = token(&mut state, payer.address().as_bytes(), 1_000_000_000);
@@ -3626,7 +3418,7 @@ fn stable_intake(live: bool, treasury_tnzo: u128) -> (u128, u128, u128, bool) {
     }
     let treasury = super::super::derive_treasury_address();
     state.set_balance(treasury.as_bytes(), treasury_tnzo);
-    let payer = Payer::enrolled(5, &mut state);
+    let payer = Payer::new(5);
     let payee = Address::new([0x96; 32]);
     let (x, usdx) = token(&mut state, payer.address().as_bytes(), 1_000_000_000);
     let p = native(

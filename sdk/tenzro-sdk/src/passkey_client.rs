@@ -22,13 +22,19 @@ impl PasskeyClient {
         Self { rpc }
     }
 
-    /// Enroll a passkey: the node checks its registration and possession,
-    /// registers the human identity it derives, and returns the account it
-    /// derives with that account's keystore (the passkey alone until the
-    /// account's first keystore change, which carries the returned anchor).
-    pub async fn enroll(&self, params: EnrollPasskeyParams) -> SdkResult<EnrollPasskeyResponse> {
+    /// Enroll an account key: the node checks the possession proof of the
+    /// ML-DSA-65 and SLH-DSA keys, registers the human identity the
+    /// ML-DSA-65 key derives, and returns the account it derives with that
+    /// account's keystore (the key alone until the account's first keystore
+    /// change, which carries the returned anchor). The passkey named by
+    /// `credential_id_hex` unlocks the key on the person's device; its
+    /// registration is evidence of where the key is unlocked, not authority.
+    pub async fn enroll(
+        &self,
+        params: EnrollAccountKeyParams,
+    ) -> SdkResult<EnrollAccountKeyResponse> {
         self.rpc
-            .call("tenzro_enrollPasskey", serde_json::to_value(params)?)
+            .call("tenzro_enrollAccountKey", serde_json::to_value(params)?)
             .await
     }
 
@@ -42,8 +48,8 @@ impl PasskeyClient {
     // and visible on-chain, so treating it as a credential would let anyone
     // who knows it enroll themselves.
 
-    /// Ask the node for the challenge an already-enrolled passkey must sign
-    /// to authorize one custody change.
+    /// Ask the node for the challenge an already-enrolled account key must
+    /// sign to authorize one custody change.
     ///
     /// Single-use and time-bounded, bound to this account and this operation.
     /// Issuing is unauthenticated by design: a challenge is worthless without
@@ -110,24 +116,27 @@ impl PasskeyClient {
 // =============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EnrollPasskeyParams {
+pub struct EnrollAccountKeyParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    pub passkey_public_key_hex: String,
+    /// The ML-DSA-65 verifying key being enrolled (1952 bytes, hex): it names
+    /// the account and signs for it. Its seed is derived or unwrapped on the
+    /// person's device with their passkey's PRF output.
+    pub account_public_key_hex: String,
+    /// The SLH-DSA-SHAKE-192s verifying key of the identity (48 bytes, hex).
+    /// An identity root carries both keys.
+    pub slh_dsa_public_key_hex: String,
+    /// The credential id of the passkey that unlocks the key.
     pub credential_id_hex: String,
-    /// The ML-DSA-65 verifying key of the hardware that holds the passkey,
-    /// hex. Required: the authorization's `ml_dsa_signature_hex` signs the
-    /// same challenge with it, and passkey sign-in checks it.
-    pub ml_dsa_public_key_hex: String,
-    /// For a further wallet (salt above 0) under an existing identity:
-    /// proof the caller holds this passkey, its assertion over the
-    /// `webauthn_challenge` of an `enroll_passkey` custody challenge issued
-    /// for the passkey's P-256 key with the credential id as target.
+    /// Proof the caller holds the keys: their account signature over the
+    /// challenge digest of an `enroll_key` custody challenge issued with the
+    /// ML-DSA-65 key as account and the credential id as target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<CustodyAuthorization>,
     /// The registration's `authenticatorData`, hex, as
     /// `navigator.credentials.create()` returned it. The node reads the
-    /// passkey's backup flags from it. Required for a first wallet.
+    /// passkey's backup flags from it: evidence, not authority. Required for
+    /// a first wallet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration_authenticator_data_hex: Option<String>,
     /// The relying party the passkey is registered on: the wallet
@@ -136,10 +145,15 @@ pub struct EnrollPasskeyParams {
     pub rp_id: Option<String>,
     #[serde(default)]
     pub salt: u64,
+    /// Registers the identity on chain for the identity's own account (salt
+    /// 0): the enrolled keys' account signature over the registration
+    /// statement, context `IdentityRegistration`, both legs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_proof: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EnrollPasskeyResponse {
+pub struct EnrollAccountKeyResponse {
     pub did: String,
     pub smart_account_address: String,
     pub credential_id_hex: String,
@@ -233,10 +247,9 @@ pub enum CustodyOperation {
     /// Approve a cluster membership list. The account is the operator's DID
     /// and the target the list's membership digest.
     SetClusterMembership,
-    /// Prove possession of a passkey and its ML-DSA-65 key before they are
-    /// enrolled. The account is the passkey's 64-byte P-256 public key
-    /// (`x || y`) and the target `credential_id || ml_dsa_public_key`.
-    EnrollPasskey,
+    /// Prove possession of the keys being enrolled. The account is the
+    /// ML-DSA-65 public key being enrolled and the target its credential id.
+    EnrollKey,
     /// Delegate an agent. The account is the controller's smart account; the
     /// node computes the target from the terms sent as `delegation`.
     DelegateAgent,
@@ -277,13 +290,11 @@ pub struct CustodyChallengeParams {
 /// The challenge to sign.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CustodyChallengeResponse {
-    /// Present this back with the signed assertion.
+    /// Present this back with the signature.
     pub challenge_id: String,
-    /// The 32-byte challenge digest, `0x`-prefixed.
+    /// The 32-byte challenge digest, `0x`-prefixed. The linked key signs it
+    /// under the account-owner context.
     pub challenge_hex: String,
-    /// The WebAuthn challenge the passkey signs: the composite digest of
-    /// `challenge_hex` under the account-owner context, base64url.
-    pub webauthn_challenge: String,
     /// The account it was issued for.
     pub account_address: String,
     /// The target the challenge is bound to, `0x`-prefixed.
@@ -315,17 +326,13 @@ pub struct CustodyChallengeResponse {
 pub struct CustodyAuthorization {
     /// From [`CustodyChallengeResponse::challenge_id`].
     pub challenge_id: String,
-    /// A credential **already enrolled** on this account.
+    /// The keystore name (credential id) of a key **already linked on this
+    /// account**.
     pub credential_id_hex: String,
-    /// That credential's assertion over
-    /// [`CustodyChallengeResponse::webauthn_challenge`].
-    pub assertion: serde_json::Value,
-    /// The hardware ML-DSA-65 leg, required when the account has one
-    /// enrolled: a signature over the composite representative of the
-    /// challenge digest under the account-owner context.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ml_dsa_signature_hex: Option<String>,
-    /// For an account with no keystore on chain yet: its first passkey
+    /// That key's account signature over the challenge digest under the
+    /// account-owner context: `{"ml_dsa": hex, "slh_dsa": hex?}`.
+    pub signature: serde_json::Value,
+    /// For an account with no keystore on chain yet: its first key
     /// (`KeystoreAnchor`), which must derive the account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<serde_json::Value>,

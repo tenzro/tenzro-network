@@ -504,7 +504,7 @@ version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -515,7 +515,7 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -3132,9 +3132,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
@@ -3682,6 +3682,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
+name = "ds4-sys"
+version = "0.1.0"
+source = "git+https://github.com/Praecise/praecise-engine?rev=d608214d289fb3c30bd7696711364a1021aea923#d608214d289fb3c30bd7696711364a1021aea923"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "dtoa"
 version = "1.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3789,7 +3797,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "ed25519 3.0.0",
  "rand_core 0.10.0",
  "serde",
@@ -4028,7 +4036,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6069,7 +6077,7 @@ version = "1.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "43b72366b16001af3a51574233df88ca6d62da0215807549a769e7de887da803"
 dependencies = [
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "data-encoding",
  "data-encoding-macro",
  "derive_more 2.1.1",
@@ -6368,7 +6376,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7587,7 +7595,7 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 [[package]]
 name = "llama-cpp-2"
 version = "0.1.154"
-source = "git+https://github.com/Praecise/praecise-engine?rev=eca8fb1182841531a6d587b284c761d8d06210b8#eca8fb1182841531a6d587b284c761d8d06210b8"
+source = "git+https://github.com/Praecise/praecise-engine?rev=d608214d289fb3c30bd7696711364a1021aea923#d608214d289fb3c30bd7696711364a1021aea923"
 dependencies = [
  "encoding_rs",
  "enumflags2",
@@ -7600,7 +7608,7 @@ dependencies = [
 [[package]]
 name = "llama-cpp-sys-2"
 version = "0.1.154"
-source = "git+https://github.com/Praecise/praecise-engine?rev=eca8fb1182841531a6d587b284c761d8d06210b8#eca8fb1182841531a6d587b284c761d8d06210b8"
+source = "git+https://github.com/Praecise/praecise-engine?rev=d608214d289fb3c30bd7696711364a1021aea923#d608214d289fb3c30bd7696711364a1021aea923"
 dependencies = [
  "bindgen 0.73.2",
  "cc",
@@ -8654,7 +8662,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -10548,7 +10556,7 @@ dependencies = [
 [[package]]
 name = "praecise-codec"
 version = "0.1.0"
-source = "git+https://github.com/Praecise/praecise-engine?rev=eca8fb1182841531a6d587b284c761d8d06210b8#eca8fb1182841531a6d587b284c761d8d06210b8"
+source = "git+https://github.com/Praecise/praecise-engine?rev=d608214d289fb3c30bd7696711364a1021aea923#d608214d289fb3c30bd7696711364a1021aea923"
 dependencies = [
  "libc",
  "matroska-demuxer",
@@ -10565,7 +10573,7 @@ dependencies = [
 [[package]]
 name = "praecise-diffusion"
 version = "0.1.0"
-source = "git+https://github.com/Praecise/praecise-engine?rev=eca8fb1182841531a6d587b284c761d8d06210b8#eca8fb1182841531a6d587b284c761d8d06210b8"
+source = "git+https://github.com/Praecise/praecise-engine?rev=d608214d289fb3c30bd7696711364a1021aea923#d608214d289fb3c30bd7696711364a1021aea923"
 dependencies = [
  "flate2",
  "half",
@@ -10585,12 +10593,12 @@ dependencies = [
 [[package]]
 name = "praecise-hardware"
 version = "0.1.0"
-source = "git+https://github.com/Praecise/praecise-engine?rev=eca8fb1182841531a6d587b284c761d8d06210b8#eca8fb1182841531a6d587b284c761d8d06210b8"
+source = "git+https://github.com/Praecise/praecise-engine?rev=d608214d289fb3c30bd7696711364a1021aea923#d608214d289fb3c30bd7696711364a1021aea923"
 
 [[package]]
 name = "praecise-host"
 version = "0.1.0"
-source = "git+https://github.com/Praecise/praecise-engine?rev=eca8fb1182841531a6d587b284c761d8d06210b8#eca8fb1182841531a6d587b284c761d8d06210b8"
+source = "git+https://github.com/Praecise/praecise-engine?rev=d608214d289fb3c30bd7696711364a1021aea923#d608214d289fb3c30bd7696711364a1021aea923"
 dependencies = [
  "libc",
  "parking_lot 0.13.0",
@@ -10606,7 +10614,7 @@ dependencies = [
 [[package]]
 name = "praecise-onnx"
 version = "0.1.0"
-source = "git+https://github.com/Praecise/praecise-engine?rev=eca8fb1182841531a6d587b284c761d8d06210b8#eca8fb1182841531a6d587b284c761d8d06210b8"
+source = "git+https://github.com/Praecise/praecise-engine?rev=d608214d289fb3c30bd7696711364a1021aea923#d608214d289fb3c30bd7696711364a1021aea923"
 dependencies = [
  "base64 0.23.1",
  "hound",
@@ -10629,9 +10637,10 @@ dependencies = [
 [[package]]
 name = "praecise-runtime"
 version = "0.1.0"
-source = "git+https://github.com/Praecise/praecise-engine?rev=eca8fb1182841531a6d587b284c761d8d06210b8#eca8fb1182841531a6d587b284c761d8d06210b8"
+source = "git+https://github.com/Praecise/praecise-engine?rev=d608214d289fb3c30bd7696711364a1021aea923#d608214d289fb3c30bd7696711364a1021aea923"
 dependencies = [
  "chacha20poly1305 0.11.0",
+ "ds4-sys",
  "encoding_rs",
  "getrandom 0.4.2",
  "hex",
@@ -10653,7 +10662,7 @@ dependencies = [
 [[package]]
 name = "praecise-train"
 version = "0.1.0"
-source = "git+https://github.com/Praecise/praecise-engine?rev=eca8fb1182841531a6d587b284c761d8d06210b8#eca8fb1182841531a6d587b284c761d8d06210b8"
+source = "git+https://github.com/Praecise/praecise-engine?rev=d608214d289fb3c30bd7696711364a1021aea923#d608214d289fb3c30bd7696711364a1021aea923"
 dependencies = [
  "hex",
  "llama-cpp-2",
@@ -10916,7 +10925,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be769465445e8c1474e9c5dac2018218498557af32d9ed057325ec9a41ae81bf"
 dependencies = [
  "heck",
- "itertools 0.14.0",
+ "itertools 0.10.5",
  "log",
  "multimap",
  "once_cell",
@@ -10936,7 +10945,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03da047801ff44bb6a4d407d4860c05fd70bb81714e6b2f3812603d5b145b042"
 dependencies = [
  "heck",
- "itertools 0.14.0",
+ "itertools 0.10.5",
  "log",
  "multimap",
  "petgraph 0.8.3",
@@ -10957,7 +10966,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -10970,7 +10979,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -11292,9 +11301,9 @@ dependencies = [
 
 [[package]]
 name = "quinn-udp"
-version = "0.5.14"
+version = "0.5.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "addec6a0dcad8a8d96a771f815f0eaf55f9d1805756410b39f5fa81332574cbd"
+checksum = "af66907df18639dcf4db56ca65490cabc4b27a97dbadd96f2926cca73298f016"
 dependencies = [
  "cfg_aliases 0.2.2",
  "libc",
@@ -12796,15 +12805,15 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.4"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags 2.13.2",
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -12918,7 +12927,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs 1.0.11",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -13249,7 +13258,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b55fb86dfd3a2f5f76ea78310a88f96c4ea21a3031f8d212443d56123fd0521"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -13761,6 +13770,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
+name = "slh-dsa"
+version = "0.2.0-rc.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371c02fe34044d8866ddf7cb0e8204a87ef31a39f0408bed41c4253ea9dd61ed"
+dependencies = [
+ "const-oid 0.10.2",
+ "digest 0.11.2",
+ "hmac 0.13.0",
+ "hybrid-array",
+ "pkcs8 0.11.0",
+ "rand_core 0.10.0",
+ "sha2 0.11.0",
+ "sha3 0.11.0",
+ "signature 3.0.0",
+ "typenum",
+ "zerocopy 0.8.48",
+ "zeroize",
+]
+
+[[package]]
 name = "slotmap"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13818,7 +13847,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a766e1110788c36f4fa1c2b71b387a7815aa65f88ce0229841826633d93723e"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -15215,7 +15244,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "psm",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -15764,7 +15793,7 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -15814,7 +15843,7 @@ dependencies = [
 
 [[package]]
 name = "tenzro-android-node"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "jni 0.21.1",
  "tenzro-node",
@@ -15919,7 +15948,7 @@ dependencies = [
 
 [[package]]
 name = "tenzro-cli"
-version = "0.2.2"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -15977,11 +16006,9 @@ dependencies = [
 name = "tenzro-cluster"
 version = "0.2.0"
 dependencies = [
- "base64 0.23.1",
- "p256 0.14.0",
  "serde",
- "serde_json",
  "sha2 0.10.9",
+ "tenzro-crypto",
  "tenzro-device-key",
  "tenzro-types",
  "thiserror 2.0.21",
@@ -16000,7 +16027,6 @@ dependencies = [
  "libc",
  "ml-dsa",
  "p256 0.14.0",
- "p384 0.14.0",
  "parking_lot 0.12.5",
  "rand 0.8.8",
  "rayon",
@@ -16050,6 +16076,7 @@ dependencies = [
  "sha2 0.10.9",
  "sha3 0.10.8",
  "signature 3.0.0",
+ "slh-dsa",
  "subtle",
  "tenzro-types",
  "thiserror 2.0.21",
@@ -16063,7 +16090,6 @@ name = "tenzro-device-key"
 version = "0.4.0"
 dependencies = [
  "aes",
- "base64 0.23.1",
  "chacha20poly1305 0.10.1",
  "ed25519-dalek 3.0.0",
  "hex",
@@ -16089,18 +16115,20 @@ dependencies = [
 
 [[package]]
 name = "tenzro-device-key-node"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "napi",
  "napi-build",
  "napi-derive",
  "p256 0.14.0",
+ "tenzro-crypto",
  "tenzro-device-key",
+ "tenzro-types",
 ]
 
 [[package]]
 name = "tenzro-device-key-py"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "pyo3",
  "tenzro-device-key-node",
@@ -16138,7 +16166,7 @@ dependencies = [
 
 [[package]]
 name = "tenzro-ffi"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bincode",
  "hex",
@@ -16158,8 +16186,6 @@ dependencies = [
  "blake3",
  "hex",
  "ml-dsa",
- "p256 0.14.0",
- "p384 0.14.0",
  "serde",
  "sha2 0.10.9",
  "tenzro-types",
@@ -16251,11 +16277,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "tenzro-keyfile-tx"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tenzro-crypto",
+ "tenzro-tee",
+ "tenzro-types",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "tenzro-keygen"
 version = "0.1.0"
 dependencies = [
- "curve25519-dalek 4.1.3",
- "ed25519-dalek 3.0.0",
  "hex",
  "sha2 0.10.9",
  "tempfile",
@@ -16282,7 +16325,6 @@ dependencies = [
  "getrandom 0.4.2",
  "hex",
  "ml-dsa",
- "p256 0.14.0",
  "parking_lot 0.12.5",
  "reqwest 0.12.28",
  "serde",
@@ -16300,7 +16342,7 @@ dependencies = [
 
 [[package]]
 name = "tenzro-light-wasm"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "getrandom 0.2.17",
  "getrandom 0.3.4",
@@ -16452,7 +16494,7 @@ dependencies = [
 
 [[package]]
 name = "tenzro-node"
-version = "0.2.2"
+version = "0.2.4"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -16704,6 +16746,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "tenzro-stage"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "bincode",
+ "bytes",
+ "futures",
+ "iroh",
+ "parking_lot 0.12.5",
+ "praecise-runtime",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tenzro-cluster",
+ "tenzro-iroh",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "tenzro-state-proof"
 version = "0.2.0"
 dependencies = [
@@ -16887,16 +16951,12 @@ name = "tenzro-update-notice"
 version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
- "ecdsa 0.17.0",
- "elliptic-curve 0.14.3",
  "hex",
- "p256 0.14.0",
- "primefield",
- "primeorder 0.14.0",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "tenzro-crypto",
  "thiserror 2.0.21",
 ]
 
@@ -17047,7 +17107,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -18467,7 +18527,7 @@ dependencies = [
  "js-sys",
  "log",
  "naga",
- "parking_lot 0.12.5",
+ "parking_lot 0.11.2",
  "profiling",
  "raw-window-handle",
  "smallvec",
@@ -18495,7 +18555,7 @@ dependencies = [
  "log",
  "naga",
  "once_cell",
- "parking_lot 0.12.5",
+ "parking_lot 0.11.2",
  "profiling",
  "raw-window-handle",
  "rustc-hash 1.1.0",
@@ -18536,7 +18596,7 @@ dependencies = [
  "ndk-sys",
  "objc",
  "once_cell",
- "parking_lot 0.12.5",
+ "parking_lot 0.11.2",
  "profiling",
  "range-alloc",
  "raw-window-handle",
@@ -18605,7 +18665,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -19372,7 +19432,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
 dependencies = [
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "rand_core 0.10.0",
  "zeroize",
 ]

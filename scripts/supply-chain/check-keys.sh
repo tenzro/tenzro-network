@@ -27,10 +27,11 @@ current=$(for f in $(git ls-files 'crates/*.rs' | grep -v -E '/(tests|benches|ex
     END {if (n) print FILENAME, n}' "$f"
 done | sort)
 # The two test features may be enabled only from a dev-dependencies table (or defined in [features]).
+# `required-features` on a [[bench]] or [[test]] only gates that target on the feature; it enables nothing.
 # fuzz/ (standalone harness) and crates/tenzro-sim (publish = false simulator, used only by tenzro-econsim) never ship in a release build.
 fail=0
 for t in $(git ls-files '*Cargo.toml' | grep -v -E "^(fuzz/|crates/tenzro-sim/Cargo.toml)"); do
-  bad=$(awk '/^\[/ {sec=$0} /features *= *\[.*"test-(keys|support)"/ && sec !~ /^\[(features|dev-dependencies|target\..*\.dev-dependencies)\]/ {print FILENAME ":" FNR ": " $0}' "$t")
+  bad=$(awk '/^\[/ {sec=$0} /(^|[^-])features *= *\[.*"test-(keys|support)"/ && sec !~ /^\[(features|dev-dependencies|target\..*\.dev-dependencies)\]/ {print FILENAME ":" FNR ": " $0}' "$t")
   if [ -n "$bad" ]; then echo "test feature enabled outside dev-dependencies: $bad"; fail=1; fi
 done
 allowed=$(grep -v -E '^[[:space:]]*(#|$)' scripts/supply-chain/software-key-sites.txt | sort)

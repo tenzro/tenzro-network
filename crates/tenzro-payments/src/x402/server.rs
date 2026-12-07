@@ -17,7 +17,7 @@ use tracing::{debug, info};
 ///
 /// Credentials are verified via a [`SchemeRegistry`] that maps the scheme id
 /// from `challenge.extra["scheme"]` (e.g. `"exact-eip3009"`, `"permit2"`,
-/// `"erc7710"`, or the internal `"tenzro-hybrid"` default) to a
+/// `"erc7710"`, or the internal `"tenzro-mldsa65"` default) to a
 /// [`crate::x402::scheme::SchemeBackend`]. Use
 /// [`X402PaymentServer::with_scheme_registry`] to inject custom backends.
 ///
@@ -37,11 +37,11 @@ pub struct X402PaymentServer {
     scheme_registry: SchemeRegistry,
     /// Optional server key that signs the offer commitment on the 402 body so
     /// a buyer can prove which price it agreed to.
-    offer_signer: Option<Arc<dyn tenzro_crypto::composite::HybridSigner>>,
+    offer_signer: Option<Arc<dyn tenzro_crypto::account_signature::AccountSigner>>,
     /// The meter that signs usage records for `upto` challenges. When set,
     /// every `upto` challenge names its key and charges only against a
     /// record it signed.
-    meter_signer: Option<Arc<dyn tenzro_crypto::composite::HybridSigner>>,
+    meter_signer: Option<Arc<dyn tenzro_crypto::account_signature::AccountSigner>>,
     /// The scheme this server pins on the challenges it issues.
     ///
     /// Configuration rather than a literal, because the choice is an economic
@@ -144,11 +144,11 @@ impl X402PaymentServer {
         self
     }
 
-    /// Attach the node's signer, whose Ed25519 leg signs the offer on each
+    /// Attach the node's signer, whose ML-DSA-65 key signs the offer on each
     /// challenge so a buyer can verify the price before paying.
     pub fn with_offer_signer(
         mut self,
-        signer: Arc<dyn tenzro_crypto::composite::HybridSigner>,
+        signer: Arc<dyn tenzro_crypto::account_signature::AccountSigner>,
     ) -> Self {
         self.offer_signer = Some(signer);
         self
@@ -157,7 +157,7 @@ impl X402PaymentServer {
     /// Attach the meter whose signed usage records back `upto` charges.
     pub fn with_meter_signer(
         mut self,
-        signer: Arc<dyn tenzro_crypto::composite::HybridSigner>,
+        signer: Arc<dyn tenzro_crypto::account_signature::AccountSigner>,
     ) -> Self {
         self.meter_signer = Some(signer);
         self
@@ -268,7 +268,7 @@ impl PaymentProtocol for X402PaymentServer {
         {
             extra.insert(
                 crate::metering::METER_KEY.to_string(),
-                serde_json::json!(hex::encode(&meter.public_key().p256)),
+                serde_json::json!(hex::encode(&meter.public_key().ml_dsa)),
             );
         }
 
@@ -432,7 +432,7 @@ impl PaymentProtocol for X402PaymentServer {
         &self,
         challenge: &PaymentChallenge,
         payer_did: &str,
-        signer: &dyn tenzro_crypto::composite::HybridSigner,
+        signer: &dyn tenzro_crypto::account_signature::AccountSigner,
     ) -> Result<PaymentCredential> {
         crate::payer_auth::sign_credential(
             challenge,
@@ -451,9 +451,9 @@ mod tests {
 
     const PAYEE: &str = "0909090909090909090909090909090909090909";
 
-    fn signer() -> tenzro_crypto::composite::testing::TestHybridSigner {
+    fn signer() -> tenzro_crypto::account_signature::testing::TestAccountSigner {
         static SEED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
-        tenzro_crypto::composite::testing::TestHybridSigner::hybrid(
+        tenzro_crypto::account_signature::testing::TestAccountSigner::new(
             SEED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         )
     }

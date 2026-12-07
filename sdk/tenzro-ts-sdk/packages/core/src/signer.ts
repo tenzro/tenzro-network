@@ -1,6 +1,9 @@
 /**
- * Pluggable signing surface for custom wallet developers: a {@link Signer}
- * signs a 32-byte digest with a passkey or a hardware key.
+ * Pluggable device-assertion surface: a {@link Signer} signs a 32-byte digest
+ * with a passkey or a hardware key. A passkey assertion is a login or unlock
+ * factor and a hardware P-256 signature is attestation evidence or an
+ * external-protocol signature (ES256); neither is Tenzro authority. The
+ * account authority is the ML-DSA-65 signature of an `AccountSigner`.
  *
  * Why interfaces, not classes:
  *   - Custom HSM integrations, air-gapped flows,
@@ -13,7 +16,6 @@
 /** What the {@link Signer} is. */
 export type SignerKind =
   | { kind: "webauthn"; credentialId: Uint8Array }
-  | { kind: "ed25519" }
   | { kind: "tee"; backend: TeeBackend }
   | { kind: "hsm"; vendor: string }
   | { kind: "custom"; name: string };

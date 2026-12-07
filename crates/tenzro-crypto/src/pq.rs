@@ -2,7 +2,8 @@
 //!
 //! Wraps the RustCrypto FIPS 204 implementation in the same `Vec<u8>`-based
 //! shape that the rest of `tenzro-crypto` uses (see `keys.rs` and `signatures.rs`).
-//! Higher layers consume composite (classical+pq) keypairs through `composite.rs`.
+//! Accounts, validators and identities sign with it through
+//! [`crate::account_signature`].
 //!
 //! # Algorithm
 //!
@@ -14,9 +15,9 @@
 //! # Context strings
 //!
 //! Every ML-DSA-65 signature is made and checked under a FIPS 204 context
-//! string (`ctx`, at most 255 bytes). Composite signatures use the composite
-//! label (see `composite.rs`); protocols that use ML-DSA on its own pass their
-//! own protocol string. A signature made under one context does not verify
+//! string (`ctx`, at most 255 bytes). Account signatures use the label of
+//! [`crate::account_signature`]; protocols that sign their own bytes pass
+//! their own protocol string. A signature made under one context does not verify
 //! under any other, including the empty context.
 //!
 //! # Two verifiers
@@ -49,19 +50,18 @@ use zeroize::Zeroizing;
 /// Longest FIPS 204 context string ML-DSA accepts.
 pub const ML_DSA_MAX_CONTEXT_LEN: usize = 255;
 
-/// FIPS 204 context strings for protocols that use ML-DSA-65 as a companion
-/// to a signature that is not an Ed25519/secp256k1 composite (a WebAuthn
-/// assertion, a gossip announcement). Composite signatures use the composite
-/// label instead (see `composite.rs`). Each protocol has its own string so an
-/// ML-DSA signature minted for one never verifies for another.
+/// FIPS 204 context strings for protocols that sign their own bytes with
+/// ML-DSA-65 directly. Account signatures use the label of
+/// [`crate::account_signature`] instead. Each protocol has its own string so
+/// an ML-DSA signature minted for one never verifies for another.
 pub mod context {
-    /// Post-quantum leg of a signed peer announcement.
+    /// A signed peer announcement.
     pub const PEER_ANNOUNCE: &[u8] = b"tenzro/network/peer-announce";
-    /// Post-quantum leg of a machine controller's node delegation.
+    /// A machine controller's node delegation.
     pub const NODE_DELEGATION: &[u8] = b"tenzro/network/node-delegation";
-    /// ML-DSA-only verifiable-credential proof.
+    /// Verifiable-credential proof.
     pub const CREDENTIAL: &[u8] = b"tenzro/credential/ml-dsa";
-    /// Rotation of an identity's governing key to ML-DSA-65.
+    /// Rotation of an identity's key.
     pub const PQ_ROTATION: &[u8] = b"tenzro/identity/pq-rotation";
     /// An identity key delegating signing to a short-lived session key
     /// (the issuer leg of a session delegation).
@@ -302,8 +302,8 @@ pub fn ml_dsa_verify_scheme(
 ) -> Result<()> {
     use tenzro_types::signature_scheme::SignatureScheme;
     match scheme {
-        SignatureScheme::MlDsa65P256 => ml_dsa_verify(vk_bytes, ctx, msg, sig_bytes),
-        SignatureScheme::MlDsa87P384 => {
+        SignatureScheme::MlDsa65 => ml_dsa_verify(vk_bytes, ctx, msg, sig_bytes),
+        SignatureScheme::MlDsa87 => {
             ml_dsa_verify_params::<ml_dsa::MlDsa87>(vk_bytes, ctx, msg, sig_bytes)
         }
     }

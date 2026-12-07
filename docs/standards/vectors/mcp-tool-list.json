@@ -6,9 +6,9 @@
     "_meta": {
       "tenzro/tools-signature": {
         "protected": "eyJhbGciOiJFUzI1NiIsImp3ayI6eyJjcnYiOiJQLTI1NiIsImt0eSI6IkVDIiwieCI6IkI0RU9xWFRPcFhjLVk3aVg4MzQ3NmFDZWVsX3B1WEdrVFJCbHJDbzZreEUiLCJ5IjoiWTM1SHBQbVVaS0Q5emtTb2pzZlhBNmtZUEIwR1ZTMmVMV3QyQnBTQnhYYyJ9LCJraWQiOiJkaWQ6dGVuenJvOm1hY2hpbmU6ZTNhMWI5NDY5MWM3Y2IzMzdhNTRkMzdmMjQxNDBkOTQ5MjljYmI0NWM1MzFiMjY5NGIyOGQ4ZDJlZjBkZjAzMSNoYXJkd2FyZS1rZXkiLCJ0eXAiOiJKT1NFIn0",
-        "signature": "5Mrb7pCl9wEgaASARwIqzLeBUSc0SPw8wxywdVdW8xpnltoklWgSFh6p0zPkCeBUlR__o9gVsR-Ddlh3w9vg6w",
+        "signature": "1l8BustIQdwfFccEVHLLZv452fx6Yvu7ybcLcSSmsnVzjrDp5cRdeppTy3r5uzH7xzzKU1e1IixXHqqWgz-NHw",
         "issuedAtMs": 1790000000000,
-        "listVersion": "0.2.2"
+        "listVersion": "0.2.4"
       }
     },
     "tools": [

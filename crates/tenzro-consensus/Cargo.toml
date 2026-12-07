@@ -38,13 +38,12 @@ bincode = { workspace = true }
 hex = { workspace = true }
 blake3 = { workspace = true }
 ml-dsa = { workspace = true }
-p256 = { workspace = true }
-p384 = { workspace = true }
 x25519-dalek = { workspace = true }
 hkdf = "0.12"
 zeroize = { workspace = true }
 
 [dev-dependencies]
+p256 = { workspace = true }
 tempfile = "3"
 tenzro-crypto = { workspace = true, features = ["test-keys"] }
 flate2 = { workspace = true }

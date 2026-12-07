@@ -87,7 +87,7 @@ pub(crate) fn resolve(
         agent_did: agent_did.to_string(),
         root: stored.terms.controller_did.clone(),
         keyid: keyid.to_string(),
-        public_key: node.dpop_public_key.clone(),
+        public_key: crate::agent_delegation::external_key_hex(node).ok()?,
         machine_did: node.machine_did.clone(),
         key_certification: node.key_certification.clone(),
         mandate: stored.approval_digest.clone(),
@@ -260,7 +260,7 @@ mod tests {
     use p256::ecdsa::signature::Signer as _;
     use p256::ecdsa::{Signature, SigningKey};
     use tenzro_payments::rfc9421::agent::verify_agent_request;
-    use tenzro_types::agent_terms::{AgentTerms, ServingNode, TermsScope};
+    use tenzro_types::agent_terms::{AgentTerms, TermsScope};
     use tenzro_vm::native::{AgentQuarantine, SYSTEM_ADDRESS, StoredAgentTerms};
 
     const AGENT: &str = "did:tenzro:machine:alice:shopper";
@@ -287,23 +287,17 @@ mod tests {
     /// agent, the same request is refused.
     #[test]
     fn a_merchant_verifies_an_agent_request_from_chain_state_alone() {
-        let key = SigningKey::from_slice(&[5u8; 32]).unwrap();
-        let point = key.verifying_key().to_sec1_point(false);
-        let xy = &point.as_bytes()[1..];
-        let jkt = crate::agent_delegation::jkt_of(xy).unwrap();
+        // The serving node's certification names the P-256 key its TPM holds
+        // for the agent: the key of seed 12.
+        let key = SigningKey::from_slice(&[12u8; 32]).unwrap();
+        let node = crate::agent_delegation::tests::software_certified_node(AGENT);
+        let jkt = node.dpop_jkt.clone();
         let terms = AgentTerms {
             controller_did: "did:tenzro:human:alice".into(),
             agent_name: "shopper".into(),
             delegation_scope: TermsScope::default(),
             capabilities: vec![],
-            serving_nodes: vec![ServingNode {
-                machine_did: "did:tenzro:machine:m1".into(),
-                operator_did: "did:tenzro:human:op".into(),
-                dpop_public_key: hex::encode(xy),
-                dpop_jkt: jkt.clone(),
-                key_certification: String::new(),
-                sealing_public_key: String::new(),
-            }],
+            serving_nodes: vec![node],
             min_distinct_operators: 1,
             expires_at_ms: None,
             trifecta_exception: false,
@@ -313,7 +307,7 @@ mod tests {
         let mut chain = tenzro_vm::StateAdapter::new();
         let stored = StoredAgentTerms {
             terms,
-            root: tenzro_types::agent_terms::RootKind::Passkey,
+            root: tenzro_types::agent_terms::RootKind::Human,
             version: 3,
             approval_digest: "beef".into(),
             updated_at_ms: 0,

@@ -784,13 +784,11 @@ const HEIR: &str = "did:tenzro:human:heir";
 /// delegated the agent, an heir registered with HEIR_WALLET, and 7 TNZO in
 /// the agent's wallet. Returns the agent's wallet too.
 fn estate() -> (Agent, String, Vec<u8>) {
-    use super::agent_terms::tests::{enroll, passkey};
     let (mut a, controller) = world();
     for did in [controller.as_str(), HEIR] {
         a.state
             .set_storage(&SYSTEM_ADDRESS, &identity_storage_key(did), b"{}".to_vec());
     }
-    enroll(&mut a.state, &passkey());
     a.state.set_storage(
         &SYSTEM_ADDRESS,
         identity_wallet_index_key(&HEIR_WALLET).as_bytes(),

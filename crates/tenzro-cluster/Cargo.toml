@@ -8,7 +8,7 @@ description = "Engine-agnostic local-network cluster substrate for Tenzro Networ
 
 [features]
 # Builders for signed membership lists with software keys, for other crates' tests.
-test-support = ["dep:p256", "dep:serde_json", "dep:base64"]
+test-support = ["dep:tenzro-crypto"]
 
 [dependencies]
 serde = { workspace = true }
@@ -16,14 +16,10 @@ sha2 = { workspace = true }
 thiserror = { workspace = true }
 tenzro-types = { workspace = true }
 tenzro-device-key = { path = "../tenzro-device-key", version = "0.4.0" }
-p256 = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
-base64 = { workspace = true, optional = true }
+tenzro-crypto = { workspace = true, optional = true }
 
 [dev-dependencies]
-p256 = { workspace = true }
-serde_json = { workspace = true }
-base64 = { workspace = true }
+tenzro-crypto = { workspace = true }
 
 [lints]
 workspace = true

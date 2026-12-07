@@ -783,6 +783,11 @@ pub(crate) fn record_multimodal_visibility(
     model_id: &str,
 ) -> std::result::Result<(), JsonRpcError> {
     let visibility = crate::visibility_rpc::visibility_override(params)?;
+    crate::visibility_rpc::refuse_public_for_licence(
+        visibility,
+        model_id,
+        !crate::catalog_sync::non_commercial(node, model_id),
+    )?;
     // An explicit serve is a newer decision by the same authority as the
     // offload, so it supersedes it. Nothing automatic clears that record —
     // only this.
@@ -1952,12 +1957,12 @@ async fn dispatch_request(
         // Passkey-first custody RPCs (Coinbase / Daimo / Argent pattern).
         // Substrate: P-256 + WebAuthn + ERC-7579 modular validators
         // + ERC-4337 smart accounts + RIP-7212 P256VERIFY precompile.
-        "tenzro_enrollPasskey" => {
-            crate::passkey_rpc::handle_enroll_passkey(node, request.params).await
+        "tenzro_enrollAccountKey" => {
+            crate::custody_rpc::handle_enroll_account_key(node, request.params).await
         }
         // Issue the digest a passkey must sign to authorize a custody change.
         "tenzro_createCustodyChallenge" => {
-            crate::passkey_rpc::handle_create_custody_challenge(node, request.params).await
+            crate::custody_rpc::handle_create_custody_challenge(node, request.params).await
         }
         "tenzro_addMachineAccess" => {
             crate::machine_access::handle_add_machine_access(node, request.params).await
@@ -1972,10 +1977,10 @@ async fn dispatch_request(
         // creates a session, opens the node-served `/auth/passkey` page in a
         // browser, and polls until the ceremony completes.
         "tenzro_createPasskeySession" => {
-            crate::passkey_rpc::handle_create_passkey_session(node, request.params).await
+            crate::custody_rpc::handle_create_passkey_session(node, request.params).await
         }
         "tenzro_getPasskeySession" => {
-            crate::passkey_rpc::handle_get_passkey_session(node, request.params).await
+            crate::custody_rpc::handle_get_passkey_session(node, request.params).await
         }
 
         // Onboarding RPCs — provision identity + wallet, then mint a
@@ -2559,8 +2564,8 @@ async fn dispatch_request(
         "tenzro_verifyKyaCredential" => {
             crate::kya_credential::handle_verify(node, request.params).await
         }
-        "tenzro_rotateIdentityToPq" => {
-            crate::pq_rotation_rpc::handle_rotate_identity_to_pq(node, request.params).await
+        "tenzro_rotateIdentityKey" => {
+            crate::identity_key_rotation_rpc::handle_rotate_identity_key(node, request.params).await
         }
         "tenzro_listTeeProviders" => handle_list_tee_providers(node, request.params).await,
 
@@ -3210,12 +3215,7 @@ async fn handle_get_mempool_lane(
             memo: None,
         },
         vec![0u8; 64],
-        tenzro_types::account_signature::CompositeSignature::hybrid(
-            tenzro_types::account_signature::ClassicalProof::Raw {
-                signature: vec![0u8; 64],
-            },
-            vec![0u8; 3309],
-        ),
+        tenzro_types::account_signature::AccountSignature::new(vec![0u8; 3309]),
     );
 
     let lane = admission.assign_lane(&probe);
@@ -3381,7 +3381,8 @@ async fn handle_validator_public_keys(
     Ok(serde_json::json!({
         "address": format!("0x{}", entry.address),
         "ml_dsa_public_key": format!("0x{}", entry.ml_dsa_public_key),
-        "p256_public_key": format!("0x{}", entry.p256_public_key),
+        "slh_dsa_public_key": format!("0x{}", entry.slh_dsa_public_key),
+        "slh_dsa_proof": format!("0x{}", entry.slh_dsa_proof),
         "node_key": format!("0x{}", entry.node_key),
         "proof_of_possession": format!("0x{}", entry.proof_of_possession),
         "node_key_proof": format!("0x{}", entry.node_key_proof),
@@ -3534,6 +3535,28 @@ pub(crate) async fn handle_get_nonce(
 /// passkey, a machine key in a TPM or Secure Enclave. Callers supply the
 /// public half; a request without one is refused rather than served a
 /// custodial key.
+/// An identity's key: the ML-DSA-65 key `ml_dsa` with, when `params` carry
+/// `slh_dsa_public_key` (hex), its SLH-DSA key. An identity root needs both,
+/// and the registry refuses a root without the SLH-DSA key.
+fn identity_key(
+    params: &Value,
+    ml_dsa: Vec<u8>,
+) -> std::result::Result<tenzro_crypto::account_signature::AccountPublicKey, JsonRpcError> {
+    let invalid = |message: String| JsonRpcError {
+        code: -32602,
+        message,
+        data: None,
+    };
+    let slh_dsa = params
+        .get("slh_dsa_public_key")
+        .and_then(|v| v.as_str())
+        .map(|s| hex::decode(s.trim_start_matches("0x")))
+        .transpose()
+        .map_err(|e| invalid(format!("Invalid 'slh_dsa_public_key' hex: {e}")))?;
+    tenzro_crypto::account_signature::AccountPublicKey::new(ml_dsa, slh_dsa)
+        .map_err(|e| invalid(format!("the identity key: {e}")))
+}
+
 fn require_public_key(params: &Value, field: &str) -> std::result::Result<Vec<u8>, JsonRpcError> {
     let hex_str = params
         .get(field)
@@ -3591,19 +3614,18 @@ fn require_registration_proof(
     let Some(proof) = params.get("proof") else {
         return Err(JsonRpcError {
             code: -32602,
-            message: "Missing 'proof': a registration must be signed by the P-256 key it \
-                      binds (TPM, Secure Enclave or passkey), over the registration \
-                      statement with context IdentityRegistration, as a composite \
-                      signature {\"classical\": {\"form\": \"raw\"|\"web_authn\", ..}, \
-                      \"pq\"?}. The ML-DSA-65 leg is required, and the registration must name the hardware's ML-DSA-65 key."
+            message: "Missing 'proof': a registration must be signed by the ML-DSA-65 key it \
+                      binds, over the registration statement with context \
+                      IdentityRegistration, as an account signature {\"ml_dsa\", \"slh_dsa\"?}. \
+                      An identity root also names its SLH-DSA key and carries that signature."
                 .to_string(),
             data: None,
         });
     };
-    let signature: tenzro_crypto::composite::CompositeSignature =
+    let signature: tenzro_crypto::account_signature::AccountSignature =
         serde_json::from_value(proof.clone()).map_err(|e| JsonRpcError {
             code: -32602,
-            message: format!("Invalid proof: expected a composite signature: {e}"),
+            message: format!("Invalid proof: expected an account signature: {e}"),
             data: None,
         })?;
     Ok(Some(RegistrationProof::Hardware { signature }))
@@ -3644,11 +3666,11 @@ fn wallet_identity_from_params(
             message: format!("Invalid 'public_key' hex: {e}"),
             data: None,
         })?;
-    let public_key = tenzro_crypto::composite::CompositePublicKey::new(public_key_bytes, None)
+    let public_key = tenzro_crypto::account_signature::AccountPublicKey::new(public_key_bytes, None)
         .map_err(|e| JsonRpcError {
             code: -32602,
             message: format!(
-                "'public_key' must be the identity's P-256 key, x || y (64 bytes hex): {e}"
+                "'public_key' must be the identity's ML-DSA-65 key (1952 bytes hex): {e}"
             ),
             data: None,
         })?;
@@ -5910,7 +5932,6 @@ fn validator_registry_entry_to_json(
     serde_json::json!({
         "address": format!("{}", entry.address),
         "ml_dsa_pubkey": hex::encode(&entry.ml_dsa_pubkey),
-        "p256_pubkey": hex::encode(&entry.p256_pubkey),
         "node_key": hex::encode(entry.node_key),
         "withdrawal_address": format!("{}", entry.withdrawal_address),
         "self_stake": entry.self_stake.to_string(),
@@ -7915,6 +7936,8 @@ pub(crate) async fn handle_node_info(
             crate::identity_bootstrap::machine_did().into(),
         );
         map.insert("operator_did".into(), node.operator_did().into());
+        #[cfg(feature = "ds4")]
+        tenzro_model::ds4_serve::insert_status(map, tenzro_model::ds4_serve::restart_required());
         // How the TPM is answering: healthy, degraded or stalled.
         map.insert(
             "tpm".into(),
@@ -8343,7 +8366,11 @@ pub(crate) async fn handle_register_identity(
             // tier and no server-custodial path left to select.
             let credential_id = require_credential_id(&params)?;
             registry
-                .prepare_human(credential_id, public_key_bytes, display_name)
+                .prepare_human(
+                    credential_id,
+                    identity_key(&params, public_key_bytes.clone())?,
+                    display_name,
+                )
                 .await
                 .map_err(|e| JsonRpcError {
                     code: -32000,
@@ -8385,7 +8412,11 @@ pub(crate) async fn handle_register_identity(
                 .unwrap_or_default();
 
             registry
-                .prepare_machine(controller_did, public_key_bytes, capabilities)
+                .prepare_machine(
+                    controller_did,
+                    identity_key(&params, public_key_bytes.clone())?,
+                    capabilities,
+                )
                 .await
                 .map_err(|e| JsonRpcError {
                     code: -32000,
@@ -8550,7 +8581,11 @@ async fn handle_register_machine_identity(
     })?;
 
     let identity = registry
-        .register_machine_with_fee(controller_did, public_key_bytes, capabilities)
+        .register_machine_with_fee(
+            controller_did,
+            identity_key(&params, public_key_bytes.clone())?,
+            capabilities,
+        )
         .await
         .map_err(|e| JsonRpcError {
             code: -32000,
@@ -8606,7 +8641,7 @@ async fn handle_node_did_document(
     node: &Arc<TenzroNode>,
 ) -> std::result::Result<Value, JsonRpcError> {
     let addressing = node.self_addressing().await;
-    let doc = crate::node_did_document::publish(&addressing).ok_or_else(|| JsonRpcError {
+    let doc = crate::node_did_document::publish(&addressing, node.identity_signer().map(|s| s.as_ref())).ok_or_else(|| JsonRpcError {
         code: -32404,
         message: "this node has no provisioned identity, so it has no DID Document to \
                       publish; run `tenzro join` or provision an identity first"
@@ -9212,15 +9247,15 @@ async fn handle_signed_submission(
         });
     }
 
-    // `public_key`: the sender's hardware P-256 key, x || y (64 bytes hex).
-    // `signature`: its composite signature over the transaction hash; the
-    // ML-DSA-65 leg is required when the account enrolled an ML-DSA-65 key.
+    // `public_key`: the sender's ML-DSA-65 key (1952 bytes hex).
+    // `signature`: its ML-DSA-65 signature over the transaction hash, with
+    // the SLH-DSA leg when the account enrolled an SLH-DSA key.
     let pubkey_hex = params
         .get("public_key")
         .and_then(|v| v.as_str())
         .ok_or_else(|| JsonRpcError {
             code: -32602,
-            message: "Missing 'public_key': the sender's P-256 key, x || y (64 bytes hex)"
+            message: "Missing 'public_key': the sender's ML-DSA-65 key (1952 bytes hex)"
                 .to_string(),
             data: None,
         })?;
@@ -9230,29 +9265,30 @@ async fn handle_signed_submission(
             message: "Invalid hex in 'public_key' field".to_string(),
             data: None,
         })?;
-    if pubkey_bytes.len() != 64 {
+    if pubkey_bytes.len() != tenzro_crypto::ML_DSA_65_VK_LEN {
         return Err(JsonRpcError {
             code: -32602,
             message: format!(
-                "public_key must be a 64-byte P-256 key (x || y), got {} bytes",
+                "public_key must be a {}-byte ML-DSA-65 key, got {} bytes",
+                tenzro_crypto::ML_DSA_65_VK_LEN,
                 pubkey_bytes.len()
             ),
             data: None,
         });
     }
-    let signature: tenzro_types::account_signature::CompositeSignature = params
+    let signature: tenzro_types::account_signature::AccountSignature = params
         .get("signature")
         .cloned()
         .ok_or_else(|| JsonRpcError {
             code: -32602,
-            message: "Missing 'signature': a composite signature {classical: {form, ...}, pq?}"
+            message: "Missing 'signature': an account signature {ml_dsa, slh_dsa?}"
                 .to_string(),
             data: None,
         })
         .and_then(|v| {
             serde_json::from_value(v).map_err(|e| JsonRpcError {
                 code: -32602,
-                message: format!("Invalid composite signature: {e}"),
+                message: format!("Invalid account signature: {e}"),
                 data: None,
             })
         })?;
@@ -9291,10 +9327,9 @@ async fn handle_signed_submission(
     }
     if let Err(e) = crate::event_loop::verify_transaction_signature(&signed_tx)
         .and_then(|()| {
-            // Passkey standing is judged on this node's passkey clock, the
-            // one its assertions are checked against.
+            // Keystore standing is judged on this node's keystore clock.
             let now_ms = node
-                .webauthn_validator()
+                .keystore_validator()
                 .map(|v| v.now().saturating_mul(1000))
                 .unwrap_or_else(crate::calendar::now_ms);
             crate::event_loop::verify_transaction_sender_at(&signed_tx, &state, now_ms)
@@ -10270,17 +10305,13 @@ async fn handle_onboard_human(
 ) -> std::result::Result<Value, JsonRpcError> {
     let params = unwrap_param_object(params);
 
-    // A human identity is rooted in a passkey. The caller registers the
-    // credential with its authenticator and passes the public half here.
+    // A human identity is rooted in the ML-DSA-65 key and the SLH-DSA key
+    // made on the person's device, their seeds derived or unwrapped with the
+    // passkey's PRF output. The caller passes the public halves and the id of
+    // the passkey credential that unlocks them.
     let credential_id = require_credential_id(&params)?;
-    let passkey_xy = crate::passkey_rpc::normalize_p256_pubkey_to_raw_xy(&require_public_key(
-        &params,
-        "public_key",
-    )?)?;
-    let authorization = crate::passkey_rpc::custody_authorization_param(&params)?;
-    let ml_dsa_key = crate::passkey_rpc::required_ml_dsa_key(
-        params.get("ml_dsa_public_key_hex").and_then(|v| v.as_str()),
-    )?;
+    let root_key = identity_key(&params, require_public_key(&params, "public_key")?)?;
+    let authorization = crate::custody_rpc::custody_authorization_param(&params)?;
 
     let display_name = params
         .get("display_name")
@@ -10307,22 +10338,14 @@ async fn handle_onboard_human(
         data: None,
     })?;
 
-    // The DID is derived from the passkey's public key, so the caller proves
-    // it holds that passkey over an `enroll_passkey`
-    // custody challenge before anything is created, as tenzro_enrollPasskey
-    // requires.
-    crate::passkey_rpc::require_key_possession(
-        node,
-        node.http_surface().webauthn_rp_id(),
-        &passkey_xy,
-        &credential_id,
-        &ml_dsa_key,
-        authorization,
-    )
-    .await?;
+    // The DID is derived from the public key, so the caller proves it holds
+    // the keys over an `enroll_key` custody challenge before anything is
+    // created, as tenzro_enrollAccountKey requires.
+    crate::custody_rpc::require_key_possession(node, &root_key, &credential_id, authorization)
+        .await?;
 
     let identity = registry
-        .register_human_via_binder(credential_id, passkey_xy.to_vec(), display_name.clone())
+        .register_human_via_binder(credential_id, root_key, display_name.clone())
         .await
         .map_err(|e| JsonRpcError {
             code: -32000,
@@ -10330,13 +10353,6 @@ async fn handle_onboard_human(
             data: None,
         })?
         .identity;
-    let identity = registry
-        .record_pq_verifying_key(&identity.did_string(), &ml_dsa_key)
-        .map_err(|e| JsonRpcError {
-            code: -32000,
-            message: format!("Identity registration failed: {}", e),
-            data: None,
-        })?;
     persist_identity(node, &identity)?;
 
     let did = identity.did_string();
@@ -10504,7 +10520,7 @@ async fn handle_onboard_delegated_agent(
         .register_machine_via_binder(
             &controller_did,
             machine_id,
-            device_public_key,
+            identity_key(&params, device_public_key.clone())?,
             capabilities.clone(),
         )
         .await
@@ -10636,7 +10652,12 @@ async fn handle_onboard_autonomous_agent(
     // returns the same wallet_id surfaced in this response — the auth-mediated
     // signing path can then resolve it against the shared WalletService.
     let identity = registry
-        .register_machine_via_binder("self", machine_id, device_public_key, capabilities.clone())
+        .register_machine_via_binder(
+            "self",
+            machine_id,
+            identity_key(&params, device_public_key.clone())?,
+            capabilities.clone(),
+        )
         .await
         .map_err(|e| JsonRpcError {
             code: -32000,
@@ -11535,8 +11556,7 @@ async fn handle_join_as_micro_node(
     let binding = tenzro_identity::WalletBinding {
         wallet_id: wallet.wallet_id.0.clone(),
         address: wallet.address,
-        public_key: wallet.public_key.p256.clone(),
-        pq_verifying_key: wallet.public_key.pq.clone().unwrap_or_default(),
+        public_key: wallet.public_key.clone(),
         // This wallet signs with its own keypair, so it needs
         // no separate assertion key.
     };
@@ -11545,7 +11565,7 @@ async fn handle_join_as_micro_node(
     // returns the same DID rather than minting a fresh identity each time.
     let mut identity = registry
         .register_human_with_binding(
-            tenzro_identity::TenzroDid::from_passkey(&wallet.public_key.p256),
+            tenzro_identity::TenzroDid::from_human_key(&wallet.public_key.ml_dsa),
             display_name.clone(),
             binding,
         )
@@ -11620,7 +11640,7 @@ async fn handle_join_as_micro_node(
         "wallet": {
             "wallet_id": wallet.wallet_id.0,
             "address": format!("{}", wallet.address),
-            "public_key": format!("0x{}", hex::encode(&wallet.public_key.p256)),
+            "public_key": format!("0x{}", hex::encode(&wallet.public_key.ml_dsa)),
         },
         "capabilities": capabilities,
         "origin": origin,
@@ -12900,6 +12920,14 @@ pub(crate) async fn handle_serve_model(
             message: "Missing 'model_id' parameter".to_string(),
             data: None,
         })?;
+    // A non-commercial or research-only model is refused as public up front,
+    // before anything is downloaded or loaded.
+    let requested = crate::visibility_rpc::visibility_override(&params)?;
+    crate::visibility_rpc::refuse_public_for_licence(
+        requested,
+        model_id,
+        !crate::catalog_sync::non_commercial(node, model_id),
+    )?;
     // Look up model in catalog
     let catalog_entry = node
         .catalog()
@@ -12914,6 +12942,13 @@ pub(crate) async fn handle_serve_model(
     // model waits for this serve; the announcement made in the background
     // takes the lock again (below).
     let _lifecycle = node.model_lifecycle(model_id).await;
+    if let Some(message) = catalog_entry.serve_refusal() {
+        return Err(JsonRpcError {
+            code: -32000,
+            message,
+            data: None,
+        });
+    }
     let entry = catalog_entry.gguf().cloned().ok_or_else(|| JsonRpcError {
         code: -32000,
         message: format!("Model '{}' is not a GGUF language model", model_id),
@@ -12948,7 +12983,7 @@ pub(crate) async fn handle_serve_model(
     // the served record left such a model resident, unlisted and answering
     // `model_not_found` until it was stopped and served again.
     if model_runtime.is_loaded(model_id) {
-        let visibility = crate::visibility_rpc::visibility_override(&params)?;
+        let visibility = requested;
         let operator_concurrency = params
             .get("max_concurrent")
             .and_then(|v| v.as_u64())
@@ -12962,7 +12997,7 @@ pub(crate) async fn handle_serve_model(
             "model_id": model_id,
             "instance_id": instance_id,
             "status": "already_serving",
-            "visibility": tenzro_types::Visibility::resolve(visibility, node.visibility()).as_str(),
+            "visibility": node.effective_visibility(model_id, visibility).as_str(),
         }));
     }
 
@@ -13159,12 +13194,12 @@ pub(crate) async fn handle_serve_model(
     // skips every network announcement (registration gossip, heartbeat,
     // provider-announcement served list). Without the parameter the model
     // follows the node's visibility.
-    let visibility_override = crate::visibility_rpc::visibility_override(&params)?;
+    let visibility_override = requested;
 
     // Mark model as served, in memory and on disk.
     record_served_model(node, model_id, visibility_override);
     record_idle_limit(node, model_id, idle_unload_secs);
-    let visibility = tenzro_types::Visibility::resolve(visibility_override, node.visibility());
+    let visibility = node.effective_visibility(model_id, visibility_override);
 
     node.load_tracker.register_model(model_id, max_concurrent);
 
@@ -13835,8 +13870,8 @@ async fn handle_seal_model(
     // The owner node signs the manifest with its hardware key.
     let manifest_hash = manifest.manifest_hash;
     let (signature, signer_key) = tokio::task::spawn_blocking(move || {
-        use tenzro_crypto::HybridSigner as _;
-        let signer = tenzro_device_key::HardwareHybridSigner::open_or_create(
+        use tenzro_crypto::AccountSigner as _;
+        let signer = tenzro_device_key::HardwareAccountSigner::open_or_create(
             crate::machine_admission::MACHINE_WALLET_KEY_LABEL,
         )
         .map_err(|e| e.to_string())?;
@@ -14332,10 +14367,130 @@ served_by_providers_only! {
     video_embed_here => "tenzro_videoEmbed",
 }
 
+/// The most covariates one forecast reads beside its target.
+pub(crate) const FORECAST_MAX_COVARIATES: usize = 16;
+
+/// What a caller sent as `covariates`, read into each covariate's past and what
+/// is known of it ahead.
+pub(crate) struct ForecastCovariates {
+    /// Each covariate's past, oldest first, aligned with the history at the
+    /// newest sample.
+    pub past: Vec<Vec<f32>>,
+    /// What is known of each over the forecast steps, first step first; empty
+    /// for a covariate known only up to now.
+    pub future: Vec<Vec<f32>>,
+}
+
+impl ForecastCovariates {
+    /// Whether any covariate carries values known ahead of time.
+    pub fn any_known_ahead(&self) -> bool {
+        self.future.iter().any(|f| !f.is_empty())
+    }
+
+    /// Bytes read, for the metering of a call.
+    pub fn bytes(&self) -> u64 {
+        let n: usize = self.past.iter().chain(&self.future).map(Vec::len).sum();
+        (n * std::mem::size_of::<f32>()) as u64
+    }
+}
+
+/// Read `covariates: [{ history: [...], future?: [...] }, ...]` from a
+/// forecast's params. Absent, null or an empty list is no covariates. Every
+/// entry needs a non-empty `history` of numbers; `future` holds what is known
+/// of the covariate over the forecast steps and is at most `horizon` long,
+/// since a value past the last step asked for could inform nothing. Anything
+/// that is not a finite number is refused rather than dropped: a dropped value
+/// would shift every value after it onto the wrong step.
+pub(crate) fn forecast_covariates(
+    p: &Value,
+    horizon: usize,
+) -> std::result::Result<Option<ForecastCovariates>, JsonRpcError> {
+    let bad = |message: String| JsonRpcError {
+        code: -32602,
+        message,
+        data: None,
+    };
+    let list = match p.get("covariates") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(a)) if a.is_empty() => return Ok(None),
+        Some(Value::Array(a)) => a,
+        Some(_) => {
+            return Err(bad(
+                "'covariates' must be an array of { history, future? }".to_string()
+            ));
+        }
+    };
+    if list.len() > FORECAST_MAX_COVARIATES {
+        return Err(bad(format!(
+            "'covariates' holds {}, the most read beside one target is {}",
+            list.len(),
+            FORECAST_MAX_COVARIATES
+        )));
+    }
+    let numbers =
+        |v: &Value, what: &str, i: usize| -> std::result::Result<Vec<f32>, JsonRpcError> {
+            let a = v.as_array().ok_or_else(|| {
+                bad(format!(
+                    "covariates[{i}].{what} must be an array of numbers"
+                ))
+            })?;
+            a.iter()
+                .map(|n| {
+                    n.as_f64()
+                        .map(|f| f as f32)
+                        .filter(|f| f.is_finite())
+                        .ok_or_else(|| {
+                            bad(format!(
+                                "covariates[{i}].{what} holds a value that is not a finite number"
+                            ))
+                        })
+                })
+                .collect()
+        };
+    let mut out = ForecastCovariates {
+        past: Vec::with_capacity(list.len()),
+        future: Vec::with_capacity(list.len()),
+    };
+    for (i, c) in list.iter().enumerate() {
+        let history = c
+            .get("history")
+            .ok_or_else(|| bad(format!("covariates[{i}] needs 'history'")))?;
+        let past = numbers(history, "history", i)?;
+        if past.is_empty() {
+            return Err(bad(format!("covariates[{i}].history must not be empty")));
+        }
+        let future = match c.get("future") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(v) => numbers(v, "future", i)?,
+        };
+        if future.len() > horizon {
+            return Err(bad(format!(
+                "covariates[{i}].future holds {} values, more than the horizon of {}",
+                future.len(),
+                horizon
+            )));
+        }
+        out.past.push(past);
+        out.future.push(future);
+    }
+    Ok(Some(out))
+}
+
 /// `tenzro_forecast`: run a forecast on a registered model.
 ///
 /// Params: `{ model_id, history: [f32, ...], horizon: usize,
-///            quantiles?: [f32, ...], frequency_seconds?: u64 }`
+///            quantiles?: [f32, ...], frequency_seconds?: u64,
+///            covariates?: [{ history: [f32, ...], future?: [f32, ...] }, ...] }`
+///
+/// An answer to a call that sent covariates carries
+/// `covariates_read: { count, known_ahead }`: how many were read and how many of
+/// them with values known ahead.
+///
+/// A covariate is another series read beside the target: `history` is its past,
+/// aligned with the target's at the newest sample, and `future` what is already
+/// known of it over the forecast steps (a holiday, a planned event). A model
+/// that does not read covariates refuses a call that sends them, rather than
+/// answer as though they had been read.
 async fn handle_forecast(
     node: &Arc<TenzroNode>,
     params: Option<Value>,
@@ -14396,12 +14551,36 @@ async fn forecast_here(
         frequency_seconds,
     };
 
+    let covariates = forecast_covariates(&p, horizon)?;
+    let covariate_bytes = covariates.as_ref().map_or(0, ForecastCovariates::bytes);
+    // Said back in the answer, so a caller can tell a node that read its
+    // covariates from an older one that ignored a field it did not know.
+    let covariates_read = covariates.as_ref().map(|c| {
+        (
+            c.past.len(),
+            c.future.iter().filter(|f| !f.is_empty()).count(),
+        )
+    });
+
     let history_len = history.len();
-    let result = node
-        .timeseries_runtime
-        .forecast(model_id, history, cfg)
-        .await
-        .map_err(forecast_err)?;
+    let result = match covariates {
+        None => {
+            node.timeseries_runtime
+                .forecast(model_id, history, cfg)
+                .await
+        }
+        Some(c) if c.any_known_ahead() => {
+            node.timeseries_runtime
+                .forecast_with_known_future(model_id, history, c.past, c.future, cfg)
+                .await
+        }
+        Some(c) => {
+            node.timeseries_runtime
+                .forecast_with_covariates(model_id, history, c.past, cfg)
+                .await
+        }
+    }
+    .map_err(forecast_err)?;
 
     // A forecast bills per point emitted: one target series times the horizon
     // steps answered. The quantile levels at a step ride on that point, and the
@@ -14411,7 +14590,7 @@ async fn forecast_here(
     let units = tenzro_types::model::BillableUnits::default()
         .with_forecast_points(points.min(u32::MAX as usize) as u32);
     let emitted = points.saturating_add(result.quantiles.iter().map(|q| q.len()).sum::<usize>());
-    let bytes_in = (history_len * std::mem::size_of::<f32>()) as u64;
+    let bytes_in = (history_len * std::mem::size_of::<f32>()) as u64 + covariate_bytes;
     let bytes_out = (emitted * std::mem::size_of::<f32>()) as u64;
     let latency_ms = result.generation_time_ms;
     let (cost_wei, settlement, generation_id) = bill_local_units(
@@ -14444,6 +14623,12 @@ async fn forecast_here(
         obj.insert("units".to_string(), units_to_json(&units));
         obj.insert("cost_wei".to_string(), Value::String(cost_wei.to_string()));
         obj.insert("settlement".to_string(), settlement.to_json());
+        if let Some((read, known_ahead)) = covariates_read {
+            obj.insert(
+                "covariates_read".to_string(),
+                serde_json::json!({ "count": read, "known_ahead": known_ahead }),
+            );
+        }
         obj.insert("generation_id".to_string(), Value::String(generation_id));
     }
     Ok(out)
@@ -17019,7 +17204,7 @@ pub(crate) fn pinned_identity_key(
     node: &Arc<TenzroNode>,
     model_id: &str,
     provider: &str,
-) -> Option<tenzro_crypto::composite::CompositePublicKey> {
+) -> Option<tenzro_crypto::account_signature::AccountPublicKey> {
     let did = node
         .network_models_snapshot()
         .into_iter()
@@ -17034,7 +17219,7 @@ fn pinned_identity_key_for_address(
     node: &Arc<TenzroNode>,
     model_id: &str,
     provider: &Address,
-) -> Option<tenzro_crypto::composite::CompositePublicKey> {
+) -> Option<tenzro_crypto::account_signature::AccountPublicKey> {
     let did = node
         .network_models_snapshot()
         .into_iter()
@@ -17056,7 +17241,7 @@ fn verify_forwarded_provenance(
     value: Option<&Value>,
     output: &[u8],
     model_id: &str,
-    registered_pubkey: Option<&tenzro_crypto::composite::CompositePublicKey>,
+    registered_pubkey: Option<&tenzro_crypto::account_signature::AccountPublicKey>,
     provider_label: &str,
 ) -> Option<tenzro_types::ContentProvenanceManifest> {
     let value = value.filter(|v| !v.is_null())?;
@@ -17089,7 +17274,7 @@ pub(crate) struct ForwardedJurisdiction<'a> {
     pub request_input: &'a [u8],
     pub output: &'a [u8],
     pub model_id: &'a str,
-    pub registered_pubkey: Option<&'a tenzro_crypto::composite::CompositePublicKey>,
+    pub registered_pubkey: Option<&'a tenzro_crypto::account_signature::AccountPublicKey>,
     pub jurisdiction_pin: Option<&'a str>,
     pub provider_label: &'a str,
 }
@@ -17693,7 +17878,7 @@ pub(crate) fn challenge_committee_candidates(
         .map(|e| crate::inference_challenge::CommitteeCandidate {
             voter: crate::inference_challenge::canonical_voter(&hex::encode(e.address.as_bytes())),
             stake: e.self_stake,
-            consensus_pubkey: e.p256_pubkey.clone(),
+            consensus_pubkey: e.ml_dsa_pubkey.clone(),
         })
         .collect())
 }
@@ -21409,7 +21594,13 @@ async fn handle_openai_forecasts(
     if let Some(model) = body.get("model") {
         params.insert("model_id".into(), model.clone());
     }
-    for field in ["history", "horizon", "quantiles", "frequency_seconds"] {
+    for field in [
+        "history",
+        "horizon",
+        "quantiles",
+        "frequency_seconds",
+        "covariates",
+    ] {
         if let Some(v) = body.get(field) {
             params.insert(field.into(), v.clone());
         }
@@ -24171,18 +24362,18 @@ async fn handle_set_settlement_preference(
         }
     };
     let public_key_hex = need("public_key")?;
-    let signature: tenzro_crypto::composite::CompositeSignature = params
+    let signature: tenzro_crypto::account_signature::AccountSignature = params
         .get("signature")
         .cloned()
         .ok_or_else(|| JsonRpcError {
             code: -32602,
-            message: "missing required parameter: signature (a composite signature)".to_string(),
+            message: "missing required parameter: signature (an account signature)".to_string(),
             data: None,
         })
         .and_then(|v| {
             serde_json::from_value(v).map_err(|e| JsonRpcError {
                 code: -32602,
-                message: format!("Invalid composite signature: {e}"),
+                message: format!("Invalid account signature: {e}"),
                 data: None,
             })
         })?;
@@ -24222,15 +24413,15 @@ async fn handle_set_settlement_preference(
             message: "public_key must be hex".to_string(),
             data: None,
         })?;
-    if pk_bytes.len() != 64 {
+    if pk_bytes.len() != tenzro_crypto::ML_DSA_65_VK_LEN {
         return Err(JsonRpcError {
             code: -32602,
-            message: "public_key must be a P-256 key, x || y (64 bytes hex)".to_string(),
+            message: "public_key must be an ML-DSA-65 key (1952 bytes hex)".to_string(),
             data: None,
         });
     }
-    // The payee's ML-DSA-65 key is the one enrolled in chain state for this
-    // P-256 key; the signature must carry that leg.
+    // The SLH-DSA key the payee's account enrolled in chain state, when it
+    // enrolled one: a signature that carries that leg is checked against it.
     let enrolled_pq = {
         let chain_storage = node.storage().cloned().ok_or_else(|| JsonRpcError {
             code: -32000,
@@ -24240,46 +24431,29 @@ async fn handle_set_settlement_preference(
         let state = tenzro_vm::StateAdapter::with_storage(
             chain_storage as Arc<dyn tenzro_storage::KvStore>,
         );
-        tenzro_vm::account_keys::enrolled_pq_key(&state, &pk_bytes)
+        tenzro_vm::account_keys::enrolled_slh_dsa_key(&state, &pk_bytes)
     };
     let public_key =
-        tenzro_crypto::composite::CompositePublicKey::new(pk_bytes.clone(), enrolled_pq).map_err(
+        tenzro_crypto::account_signature::AccountPublicKey::new(pk_bytes.clone(), enrolled_pq).map_err(
             |e| JsonRpcError {
                 code: -32602,
-                message: format!("public_key must be a P-256 key, x || y (64 bytes hex): {e}"),
+                message: format!("public_key must be an ML-DSA-65 key (1952 bytes hex): {e}"),
                 data: None,
             },
         )?;
 
-    // The key must be one the DID declares for authentication, or anyone
-    // could sign with a key of their own and claim to be the payee.
+    // The key must be the identity's own ML-DSA-65 key, or anyone could sign
+    // with a key of their own and claim to be the payee.
     //
-    // Checked against `public_keys`, not `wallet_address`: the wallet address
-    // is the payee's wallet, bound to identity key material that has
-    // no relationship to the identity key they sign with. Comparing against it
-    // would refuse every legitimate payee — which is what an end-to-end test
-    // caught and no unit test could.
-    //
-    // Constant-time, so a near-miss does not leak how near it was.
-    let authenticates = identity
-        .public_keys
-        .iter()
-        .filter(|k| {
-            k.purposes
-                .contains(&tenzro_identity::KeyPurpose::Authentication)
-                || k.purposes
-                    .contains(&tenzro_identity::KeyPurpose::AssertionMethod)
-        })
-        .any(|k| {
-            k.public_key.len() == pk_bytes.len()
-                && bool::from(k.public_key.as_slice().ct_eq(pk_bytes.as_slice()))
-        });
+    // Checked against the identity's key, not `wallet_address`: the wallet
+    // address is the payee's wallet, which names no key the identity signs
+    // with. Constant-time, so a near-miss does not leak how near it was.
+    let authenticates = identity.ml_dsa_key.len() == pk_bytes.len()
+        && bool::from(identity.ml_dsa_key.as_slice().ct_eq(pk_bytes.as_slice()));
     if !authenticates {
         return Err(JsonRpcError {
             code: -32001,
-            message: format!(
-                "public_key is not one of the authentication keys declared by {payee_did}"
-            ),
+            message: format!("public_key is not the identity key of {payee_did}"),
             data: None,
         });
     }
@@ -24290,12 +24464,12 @@ async fn handle_set_settlement_preference(
         timestamp_ms,
     );
 
-    tenzro_crypto::composite::verify_composite(
+    tenzro_crypto::account_signature::verify_account_signature(
         &public_key,
-        tenzro_crypto::composite::SignatureContext::AccountOwner,
+        tenzro_crypto::account_signature::SignatureContext::AccountOwner,
         &preimage,
         &signature,
-        tenzro_crypto::composite::PqPolicy::Required,
+        tenzro_crypto::account_signature::SlhDsaPolicy::WhenPresent,
     )
     .map_err(|_| JsonRpcError {
         code: -32001,
@@ -26120,7 +26294,7 @@ async fn handle_submit_reserve_attestation(
     // unsigned attestation lets any caller fabricate reserves.
     let signature = att.signature.as_ref().ok_or_else(|| JsonRpcError {
         code: -32001,
-        message: "reserve attestation requires a composite signature".to_string(),
+        message: "reserve attestation requires an account signature".to_string(),
         data: None,
     })?;
     let registry = node.identity_registry().ok_or_else(|| JsonRpcError {
@@ -26138,28 +26312,18 @@ async fn handle_submit_reserve_attestation(
             ),
             data: None,
         })?;
-    let p256_xy = identity
-        .public_keys
-        .iter()
-        .filter(|pk| {
-            pk.key_type == "P-256"
-                && pk
-                    .purposes
-                    .contains(&tenzro_identity::KeyPurpose::AssertionMethod)
-        })
-        .find_map(|pk| match pk.public_key.as_slice() {
-            [0x04, xy @ ..] if xy.len() == 64 => Some(xy.to_vec()),
-            xy if xy.len() == 64 => Some(xy.to_vec()),
-            _ => None,
-        })
-        .ok_or_else(|| JsonRpcError {
+    // The attestor signs with its identity's ML-DSA-65 key.
+    let attestor_key = identity.ml_dsa_key.clone();
+    if attestor_key.is_empty() {
+        return Err(JsonRpcError {
             code: -32001,
             message: format!(
-                "reserve attestor {} has no P-256 assertion key on file",
+                "reserve attestor {} has no ML-DSA-65 key on file",
                 att.attestor_did
             ),
             data: None,
-        })?;
+        });
+    }
     let chain_storage = node.storage().cloned().ok_or_else(|| JsonRpcError {
         code: -32000,
         message: "Storage not available".to_string(),
@@ -26167,21 +26331,21 @@ async fn handle_submit_reserve_attestation(
     })?;
     let state =
         tenzro_vm::StateAdapter::with_storage(chain_storage as Arc<dyn tenzro_storage::KvStore>);
-    let enrolled = tenzro_vm::account_keys::enrolled_pq_key(&state, &p256_xy);
+    let enrolled = tenzro_vm::account_keys::enrolled_slh_dsa_key(&state, &attestor_key);
     let key =
-        tenzro_crypto::composite::CompositePublicKey::new(p256_xy, enrolled).map_err(|e| {
+        tenzro_crypto::account_signature::AccountPublicKey::new(attestor_key, enrolled).map_err(|e| {
             JsonRpcError {
                 code: -32001,
                 message: format!("reserve attestor key: {e}"),
                 data: None,
             }
         })?;
-    tenzro_crypto::composite::verify_composite(
+    tenzro_crypto::account_signature::verify_account_signature(
         &key,
-        tenzro_crypto::composite::SignatureContext::ReserveAttestation,
+        tenzro_crypto::account_signature::SignatureContext::ReserveAttestation,
         &att.signing_payload(),
         signature,
-        tenzro_crypto::composite::PqPolicy::WhenPresent,
+        tenzro_crypto::account_signature::SlhDsaPolicy::WhenPresent,
     )
     .map_err(|_| JsonRpcError {
         code: -32001,
@@ -26987,15 +27151,15 @@ async fn handle_get_role(node: &Arc<TenzroNode>) -> std::result::Result<Value, J
 /// Every failure returns JSON-RPC `-32602` so the caller cannot tell "wrong
 /// key" from "wrong signature".
 ///
-/// [`SignatureContext::AccountOwner`]: tenzro_crypto::composite::SignatureContext::AccountOwner
+/// [`SignatureContext::AccountOwner`]: tenzro_crypto::account_signature::SignatureContext::AccountOwner
 fn verify_creator_signature(
     state: &dyn tenzro_vm::traits::VmState,
     creator: &[u8],
     params: &Value,
     message: &[u8],
 ) -> std::result::Result<(), JsonRpcError> {
-    use tenzro_crypto::composite::{
-        CompositeSignature, PqPolicy, SignatureContext, verify_composite,
+    use tenzro_crypto::account_signature::{
+        AccountSignature, SlhDsaPolicy, SignatureContext, verify_account_signature,
     };
 
     let invalid = |msg: &str| JsonRpcError {
@@ -27005,7 +27169,7 @@ fn verify_creator_signature(
     };
     let missing = |name: &str| {
         invalid(&format!(
-            "Missing '{name}' - this RPC requires a composite signature by the account owner"
+            "Missing '{name}' - this RPC requires an account signature by the account owner"
         ))
     };
     let pk_bytes = params
@@ -27016,24 +27180,24 @@ fn verify_creator_signature(
             hex::decode(v.trim_start_matches("0x"))
                 .map_err(|_| invalid("Invalid public_key hex encoding"))
         })?;
-    let signature: CompositeSignature = params
+    let signature: AccountSignature = params
         .get("signature")
         .cloned()
         .ok_or_else(|| missing("signature"))
         .and_then(|v| {
-            serde_json::from_value(v).map_err(|_| invalid("Invalid composite signature"))
+            serde_json::from_value(v).map_err(|_| invalid("Invalid account signature"))
         })?;
     if creator.len() != 32 {
         return Err(invalid("Internal: creator slot must be 32 bytes"));
     }
     let key = tenzro_vm::account_keys::account_key(state, &pk_bytes, creator)
         .map_err(|_| invalid("The P-256 key does not name the claimed account address"))?;
-    verify_composite(
+    verify_account_signature(
         &key,
         SignatureContext::AccountOwner,
         message,
         &signature,
-        PqPolicy::Required,
+        SlhDsaPolicy::WhenPresent,
     )
     .map_err(|_| invalid("Signature verification failed"))?;
     Ok(())
@@ -27145,7 +27309,7 @@ async fn handle_verify_signature(
             .and_then(|v| v.as_str())
             .ok_or_else(|| missing("message_hex"))?,
     )?;
-    let signature: tenzro_crypto::composite::CompositeSignature = serde_json::from_value(
+    let signature: tenzro_crypto::account_signature::AccountSignature = serde_json::from_value(
         params
             .get("signature")
             .cloned()
@@ -27153,30 +27317,30 @@ async fn handle_verify_signature(
     )
     .map_err(|e| JsonRpcError {
         code: -32602,
-        message: format!("Invalid composite signature: {e}"),
+        message: format!("Invalid account signature: {e}"),
         data: None,
     })?;
     let state = chain_state(node)?;
-    let key = tenzro_crypto::composite::CompositePublicKey::new(
+    let key = tenzro_crypto::account_signature::AccountPublicKey::new(
         pk_bytes.clone(),
-        tenzro_vm::account_keys::enrolled_pq_key(&state, &pk_bytes),
+        tenzro_vm::account_keys::enrolled_slh_dsa_key(&state, &pk_bytes),
     )
     .map_err(|e| JsonRpcError {
         code: -32602,
         message: format!("public_key: {e}"),
         data: None,
     })?;
-    let legs = tenzro_crypto::composite::verify_composite(
+    let legs = tenzro_crypto::account_signature::verify_account_signature(
         &key,
-        tenzro_crypto::composite::SignatureContext::SignedMessage,
+        tenzro_crypto::account_signature::SignatureContext::SignedMessage,
         &message_bytes,
         &signature,
-        tenzro_crypto::composite::PqPolicy::WhenPresent,
+        tenzro_crypto::account_signature::SlhDsaPolicy::WhenPresent,
     );
     Ok(serde_json::json!({
         "valid": legs.is_ok(),
-        "pq_leg_verified": legs.map(|l| l.pq).unwrap_or(false),
-        "pq_enrolled": key.pq.is_some(),
+        "slh_dsa_leg_verified": legs.map(|l| l.slh_dsa).unwrap_or(false),
+        "slh_dsa_enrolled": key.slh_dsa.is_some(),
     }))
 }
 
@@ -27878,6 +28042,64 @@ mod onnx_runtime_rpc_tests {
     // ── ModelError → JsonRpcError mapping ─────────────────────────────
 
     #[test]
+    fn forecast_covariates_reads_past_and_what_is_known_ahead() {
+        let none = serde_json::json!({ "history": [1, 2] });
+        assert!(forecast_covariates(&none, 4).unwrap().is_none());
+        let empty = serde_json::json!({ "covariates": [] });
+        assert!(forecast_covariates(&empty, 4).unwrap().is_none());
+
+        let p = serde_json::json!({ "covariates": [
+            { "history": [0, 1, 0], "future": [1, 0] },
+            { "history": [5.5, 6.5, 7.5] },
+        ] });
+        let c = forecast_covariates(&p, 4).unwrap().unwrap();
+        assert_eq!(c.past, vec![vec![0.0, 1.0, 0.0], vec![5.5, 6.5, 7.5]]);
+        assert_eq!(c.future, vec![vec![1.0, 0.0], Vec::<f32>::new()]);
+        assert!(c.any_known_ahead());
+        assert_eq!(c.bytes(), 8 * 4);
+
+        let past_only = serde_json::json!({ "covariates": [{ "history": [1, 2, 3] }] });
+        assert!(
+            !forecast_covariates(&past_only, 4)
+                .unwrap()
+                .unwrap()
+                .any_known_ahead()
+        );
+    }
+
+    #[test]
+    fn forecast_covariates_refuses_what_it_cannot_read_whole() {
+        let refused = |v: serde_json::Value| forecast_covariates(&v, 2).err().map(|e| e.code);
+        assert_eq!(
+            refused(serde_json::json!({ "covariates": "x" })),
+            Some(-32602)
+        );
+        assert_eq!(
+            refused(serde_json::json!({ "covariates": [{ "future": [1] }] })),
+            Some(-32602)
+        );
+        assert_eq!(
+            refused(serde_json::json!({ "covariates": [{ "history": [] }] })),
+            Some(-32602)
+        );
+        assert_eq!(
+            refused(serde_json::json!({ "covariates": [{ "history": [1, "two", 3] }] })),
+            Some(-32602)
+        );
+        assert_eq!(
+            refused(serde_json::json!({ "covariates": [{ "history": [1], "future": [1, 2, 3] }] })),
+            Some(-32602)
+        );
+        let many: Vec<serde_json::Value> = (0..=FORECAST_MAX_COVARIATES)
+            .map(|_| serde_json::json!({ "history": [1] }))
+            .collect();
+        assert_eq!(
+            refused(serde_json::json!({ "covariates": many })),
+            Some(-32602)
+        );
+    }
+
+    #[test]
     fn forecast_err_maps_model_not_found() {
         let e = forecast_err(tenzro_model::ModelError::ModelNotFound("x".into()));
         assert_eq!(e.code, -32004);
@@ -28066,41 +28288,41 @@ mod onnx_runtime_rpc_tests {
 mod creator_signature_tests {
     use super::verify_creator_signature;
     use serde_json::{Value, json};
-    use tenzro_crypto::composite::testing::TestHybridSigner;
-    use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
+    use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
     use tenzro_vm::StateAdapter;
 
-    /// State in which `owner`'s account enrolled its ML-DSA-65 key.
-    fn enrolled(owner: &TestHybridSigner) -> StateAdapter {
+    /// State in which `owner`'s account enrolled its SLH-DSA key.
+    fn enrolled(owner: &TestAccountSigner) -> StateAdapter {
         let mut state = StateAdapter::new();
         let pk = owner.public_key();
-        tenzro_vm::account_keys::set_enrolled_pq_key(
+        tenzro_vm::account_keys::set_enrolled_slh_dsa_key(
             &mut state,
-            &pk.p256,
-            pk.pq.clone().expect("hybrid"),
+            &pk.ml_dsa,
+            pk.slh_dsa.clone().expect("an SLH-DSA signer"),
             &mut Vec::new(),
         );
         state
     }
 
-    fn slot(signer: &TestHybridSigner) -> [u8; 32] {
+    fn slot(signer: &TestAccountSigner) -> [u8; 32] {
         signer.public_key().account_slot()
     }
 
     /// The owner-proof params for `signer` over `msg`.
-    fn proof(signer: &TestHybridSigner, msg: &[u8]) -> Value {
+    fn proof(signer: &TestAccountSigner, msg: &[u8]) -> Value {
         let sig = signer
             .sign(SignatureContext::AccountOwner, msg)
             .expect("sign");
         json!({
-            "public_key": hex::encode(&signer.public_key().p256),
+            "public_key": hex::encode(&signer.public_key().ml_dsa),
             "signature": serde_json::to_value(&sig).expect("json"),
         })
     }
 
     #[test]
     fn the_owner_of_the_account_verifies() {
-        let owner = TestHybridSigner::hybrid(0x61);
+        let owner = TestAccountSigner::with_slh_dsa(0x61);
         let state = enrolled(&owner);
         let msg = b"tenzro:deploy_contract:evm:0xdeadbeef";
         verify_creator_signature(&state, &slot(&owner), &proof(&owner, msg), msg)
@@ -28108,34 +28330,47 @@ mod creator_signature_tests {
     }
 
     #[test]
-    fn a_stripped_ml_dsa_leg_does_not_prove_ownership_once_enrolled() {
-        let owner = TestHybridSigner::hybrid(0x62);
+    fn a_stripped_slh_dsa_leg_does_not_prove_ownership_once_enrolled() {
+        let owner = TestAccountSigner::with_slh_dsa(0x62);
         let state = enrolled(&owner);
         let msg = b"m";
         let mut p = proof(&owner, msg);
-        p["signature"].as_object_mut().unwrap().remove("pq");
+        p["signature"].as_object_mut().unwrap().remove("slh_dsa");
         assert!(verify_creator_signature(&state, &slot(&owner), &p, msg).is_err());
-        // With nothing enrolled the P-256 leg alone proves nothing.
-        let empty = StateAdapter::new();
-        let p256 = TestHybridSigner::p256_only(0x62);
-        assert!(verify_creator_signature(&empty, &slot(&p256), &proof(&p256, msg), msg).is_err());
+    }
+
+    /// A P-256 signature, with the device's P-256 key, proves nothing: that
+    /// key names no account.
+    #[test]
+    fn a_p256_signature_does_not_prove_ownership() {
+        let owner = TestAccountSigner::new(0x62);
+        let state = StateAdapter::new();
+        let msg = b"m";
+        let p256 = owner.sign_external(msg).expect("external signature");
+        let p = json!({
+            "public_key": hex::encode(owner.external_public_key()),
+            "signature": serde_json::to_value(
+                tenzro_crypto::account_signature::AccountSignature::new(p256)
+            ).expect("json"),
+        });
+        assert!(verify_creator_signature(&state, &slot(&owner), &p, msg).is_err());
     }
 
     #[test]
-    fn a_foreign_ml_dsa_leg_does_not_prove_ownership() {
-        let owner = TestHybridSigner::hybrid(0x63);
-        let other = TestHybridSigner::hybrid(0x64);
+    fn a_foreign_slh_dsa_leg_does_not_prove_ownership() {
+        let owner = TestAccountSigner::with_slh_dsa(0x63);
+        let other = TestAccountSigner::with_slh_dsa(0x64);
         let state = enrolled(&owner);
         let msg = b"m";
         let mut p = proof(&owner, msg);
-        p["signature"]["pq"] = proof(&other, msg)["signature"]["pq"].clone();
+        p["signature"]["slh_dsa"] = proof(&other, msg)["signature"]["slh_dsa"].clone();
         assert!(verify_creator_signature(&state, &slot(&owner), &p, msg).is_err());
     }
 
     #[test]
     fn rejects_someone_elses_account() {
-        let owner = TestHybridSigner::hybrid(0x65);
-        let victim = TestHybridSigner::hybrid(0x66);
+        let owner = TestAccountSigner::with_slh_dsa(0x65);
+        let victim = TestAccountSigner::new(0x66);
         let state = enrolled(&owner);
         let msg = b"m";
         assert!(
@@ -28145,7 +28380,7 @@ mod creator_signature_tests {
 
     #[test]
     fn rejects_a_signature_over_another_message_or_context() {
-        let owner = TestHybridSigner::hybrid(0x67);
+        let owner = TestAccountSigner::with_slh_dsa(0x67);
         let state = enrolled(&owner);
         assert!(
             verify_creator_signature(&state, &slot(&owner), &proof(&owner, b"a"), b"b").is_err()
@@ -28154,7 +28389,7 @@ mod creator_signature_tests {
             .sign(SignatureContext::Transaction, b"m")
             .expect("sign");
         let p = json!({
-            "public_key": hex::encode(&owner.public_key().p256),
+            "public_key": hex::encode(&owner.public_key().ml_dsa),
             "signature": serde_json::to_value(&sig).expect("json"),
         });
         assert!(verify_creator_signature(&state, &slot(&owner), &p, b"m").is_err());
@@ -28162,7 +28397,7 @@ mod creator_signature_tests {
 
     #[test]
     fn rejects_a_missing_field_or_non_32_byte_slot() {
-        let owner = TestHybridSigner::hybrid(0x68);
+        let owner = TestAccountSigner::with_slh_dsa(0x68);
         let state = enrolled(&owner);
         let msg = b"m";
         for field in ["signature", "public_key"] {
@@ -29054,11 +29289,7 @@ mod inference_admission_params_tests {
             escrow_id: [0x11; 32],
             cumulative_amount: 1,
             public_key: vec![0x04; 65],
-            signature: tenzro_crypto::composite::CompositeSignature::classical(
-                tenzro_crypto::composite::ClassicalProof::Raw {
-                    signature: vec![0u8; 64],
-                },
-            ),
+            signature: tenzro_crypto::account_signature::AccountSignature::new(vec![0u8; 64]),
             agent: None,
             attribution: None,
         };
@@ -29093,7 +29324,7 @@ mod inference_admission_params_tests {
         ceiling: u128,
         price: u128,
     ) -> (tempfile::TempDir, Arc<TenzroNode>, JsonRpcRequest) {
-        use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+        use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
         let tmp = tempfile::tempdir().expect("temp dir");
         let config = crate::config::NodeConfig {
             data_dir: tmp.path().to_path_buf(),
@@ -29124,18 +29355,11 @@ mod inference_admission_params_tests {
                 last_seen: std::time::Instant::now(),
             },
         );
-        let payer = tenzro_crypto::composite::testing::TestHybridSigner::hybrid(43);
+        let payer = tenzro_crypto::account_signature::testing::TestAccountSigner::new(43);
         {
             use tenzro_vm::traits::VmState as _;
             let mut state = tenzro_vm::StateAdapter::with_storage(node.storage().unwrap().clone());
             state.set_balance(payer.address().as_bytes(), u128::MAX / 4);
-            // A payment authorization needs the payer's enrolled ML-DSA-65 leg.
-            tenzro_vm::account_keys::set_enrolled_pq_key(
-                &mut state,
-                &payer.public_key().p256,
-                payer.public_key().pq.clone().unwrap(),
-                &mut Vec::new(),
-            );
             state.commit().unwrap();
         }
         let binding = tenzro_types::payment_authorization::PaymentBinding {
@@ -29152,7 +29376,7 @@ mod inference_admission_params_tests {
             &binding,
         );
         let authorization = tenzro_types::payment_authorization::PaymentAuthorization {
-            public_key: payer.public_key().p256.clone(),
+            public_key: payer.public_key().ml_dsa.clone(),
             signature: payer
                 .sign(SignatureContext::PaymentAuthorization, &preimage)
                 .unwrap(),
@@ -29509,14 +29733,10 @@ mod slow_request_real_path_tests {
                 key_type: "p256".into(),
                 wallet_id: String::new(),
                 wallet_address: ready,
-                pq_verifying_key: Vec::new(),
+                slh_dsa_verifying_key: Vec::new(),
                 metadata: Default::default(),
                 proof: tenzro_types::identity::RegistrationProof::Hardware {
-                    signature: tenzro_types::account_signature::CompositeSignature::classical(
-                        tenzro_types::account_signature::ClassicalProof::Raw {
-                            signature: Vec::new(),
-                        },
-                    ),
+                    signature: tenzro_crypto::account_signature::AccountSignature::new(Vec::new()),
                 },
             })
             .unwrap(),
@@ -29597,8 +29817,8 @@ mod size_admission_tests {
     use super::*;
 
     fn transfer_with_memo(memo: usize) -> SignedTransaction {
-        use tenzro_crypto::composite::HybridSigner as _;
-        let signer = tenzro_crypto::composite::testing::TestHybridSigner::p256_only(1);
+        use tenzro_crypto::account_signature::AccountSigner as _;
+        let signer = tenzro_crypto::account_signature::testing::TestAccountSigner::new(1);
         let mut tx = tenzro_types::transaction::Transaction::new(
             tenzro_types::primitives::ChainId::from(1),
             tenzro_types::primitives::Address::default(),
@@ -29611,11 +29831,11 @@ mod size_admission_tests {
         tx.memo = Some("m".repeat(memo));
         let sig = signer
             .sign(
-                tenzro_crypto::composite::SignatureContext::Transaction,
+                tenzro_crypto::account_signature::SignatureContext::Transaction,
                 tx.hash().as_bytes(),
             )
             .unwrap();
-        SignedTransaction::new(tx, signer.public_key().p256.clone(), sig)
+        SignedTransaction::new(tx, signer.public_key().ml_dsa.clone(), sig)
     }
 
     /// The largest checkpoint record the type admits, signed as a
@@ -29624,8 +29844,8 @@ mod size_admission_tests {
     /// byte longer is refused by the type and would no longer travel.
     #[test]
     fn the_largest_checkpoint_record_travels_and_one_byte_more_does_not() {
-        use tenzro_crypto::composite::HybridSigner as _;
-        let signer = tenzro_crypto::composite::testing::TestHybridSigner::hybrid(1);
+        use tenzro_crypto::account_signature::AccountSigner as _;
+        let signer = tenzro_crypto::account_signature::testing::TestAccountSigner::new(1);
         let record = |bytes: usize| {
             let tx = tenzro_types::transaction::Transaction::new(
                 tenzro_types::primitives::ChainId::from(1),
@@ -29640,11 +29860,11 @@ mod size_admission_tests {
             );
             let sig = signer
                 .sign(
-                    tenzro_crypto::composite::SignatureContext::Transaction,
+                    tenzro_crypto::account_signature::SignatureContext::Transaction,
                     tx.hash().as_bytes(),
                 )
                 .unwrap();
-            let signed = SignedTransaction::new(tx, signer.public_key().p256.clone(), sig);
+            let signed = SignedTransaction::new(tx, signer.public_key().ml_dsa.clone(), sig);
             (signed.validate(), signed)
         };
         let part = tenzro_consensus::batch::part_budget(
@@ -29663,7 +29883,7 @@ mod size_admission_tests {
         let (accepted, tx) = record(largest + 1);
         assert_eq!(
             accepted,
-            Err("certificate must be 1 to 1044865 bytes"),
+            Err("certificate must be 1 to 1041165 bytes"),
             "one byte more is refused by the type"
         );
         assert_eq!(bincode::serialized_size(&tx).unwrap() as usize, size + 1);
@@ -29712,7 +29932,6 @@ mod validator_entry_json_tests {
         ValidatorRegistryEntry {
             address: Address::new([7; 32]),
             ml_dsa_pubkey: Vec::new(),
-            p256_pubkey: Vec::new(),
             node_key: [0; 32],
             withdrawal_address: Address::new([8; 32]),
             self_stake: 0,

@@ -4,8 +4,10 @@ import type { RpcClient } from "./rpc";
  * Node access: sign in for a DPoP-bound access token, and administer who may
  * use a node.
  *
- * A caller proves who it is once, with a passkey or a hardware key, and
- * receives a short-lived ES256 access token bound to its DPoP key. Every
+ * A caller proves who it is once, with the ML-DSA-65 key its passkey unlocks
+ * or with a hardware device key, and receives a short-lived ES256 access
+ * token (a JWS, an external format) bound to its DPoP key (RFC 9449, ES256).
+ * Signing in is a login: it opens a session and authorises nothing on chain. Every
  * later request carries the token and a fresh DPoP proof; the node
  * re-evaluates its access policy for the token's DID on each one.
  *
@@ -30,9 +32,9 @@ export interface AccessCredential {
 /** A sign-in challenge. */
 export interface AccessChallenge {
   challenge_id: string;
-  /** The challenge a passkey signs (`webauthn.get`), base64url. */
+  /** The challenge an account key signs, base64url (32 bytes). */
   challenge: string;
-  /** The message a hardware key signs, hex. */
+  /** The message a hardware device key signs, hex. */
   device_message: string;
   expires_in: number;
 }
@@ -40,18 +42,20 @@ export interface AccessChallenge {
 /** The answer to a sign-in challenge. */
 export type SignInProof =
   | {
-      kind: "passkey";
-      account_address: string;
+      kind: "account_key";
+      /** The account, hex; leave out and the node finds it from the credential. */
+      account_address?: string;
+      /** Base64url id of the keystore credential whose key signed. */
       credential_id: string;
-      authenticator_data: string;
-      client_data_json: string;
-      signature: string;
+      /** Hex: the ML-DSA-65 signature over the challenge's 32 bytes under the account-owner context. */
+      ml_dsa_signature: string;
     }
   | {
+      /** A hardware device-key login factor (attestation-grade evidence of the machine); not account authority. */
       kind: "device";
       /** Hex: the key the DID derives from, or one registered on it. */
       public_key: string;
-      /** Hex: ECDSA P-256 `r || s` over SHA-256 of the message, or Ed25519 over the message. */
+      /** Hex: the device key's signature over `device_message`. */
       signature: string;
     };
 

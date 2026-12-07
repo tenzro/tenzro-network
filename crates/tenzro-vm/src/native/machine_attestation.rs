@@ -19,7 +19,7 @@ use tenzro_tee::identity_evidence::TPM_ATTESTATION_KEY;
 use tenzro_tee::tpm_attest::{MachineAttestation, admission_challenge, attestation_key_sec1};
 use tenzro_types::identity::{AttachMachineAttestationOp, attach_attestation_nonce};
 
-/// Gas for one attach: a composite signature, a quote verification and
+/// Gas for one attach: an identity signature, a quote verification and
 /// three records.
 pub const GAS_ATTACH_MACHINE_ATTESTATION: u64 = 200_000;
 /// Topic of the log an attach emits; nodes mirror it into their registry.
@@ -90,16 +90,13 @@ pub fn attach(
     if record.wallet_address.as_bytes() != from {
         return Err(refuse(format!("an attach for {did} is sent by its wallet")));
     }
-    let controller_xy = match record.controller_pubkey.as_slice() {
-        [0x04, xy @ ..] if xy.len() == 64 => xy,
-        other => other,
-    };
-    let enrolled_pq = crate::account_keys::enrolled_pq_key(&*state, controller_xy);
+    let enrolled_slh_dsa =
+        crate::account_keys::enrolled_slh_dsa_key(&*state, &record.controller_pubkey);
     if !tenzro_tee::identity_evidence::controller_signature_holds(
         &record.controller_pubkey,
         &op.statement(),
         &op.signature,
-        enrolled_pq.as_deref(),
+        enrolled_slh_dsa.as_deref(),
     ) {
         return Err(refuse(format!(
             "the attach is not signed by {did}'s identity key"

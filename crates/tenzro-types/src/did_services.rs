@@ -4,8 +4,8 @@
 //! returns the same document for a DID. Each change is an
 //! [`IdentityServiceOp`] in an `IdentityServices` transaction, approved by
 //! the DID's root through the one root-approval check every root-signed
-//! operation uses: for a human, a passkey its keystore links (any linked
-//! device, as its policy allows); for an autonomous machine, the hardware key
+//! operation uses: for a human, an ML-DSA-65 key its keystore lists (any listed
+//! key, as its policy allows); for an autonomous machine, the hardware key
 //! its registration binds. The approval signs [`IdentityServiceOp::target`],
 //! which names the DID, the version of its service list being changed and
 //! the change, so an approval applies once.

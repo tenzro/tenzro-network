@@ -152,6 +152,10 @@ pub enum RoleStakeCapacity {
         pq_public_key: String,
         /// ML-DSA-65 signature over the bridge signer digest, hex.
         pq_proof: String,
+        /// The SLH-DSA-SHAKE-192s verifying key, hex.
+        slh_dsa_public_key: String,
+        /// SLH-DSA-SHAKE-192s signature over the bridge signer digest, hex.
+        slh_dsa_proof: String,
     },
 }
 
@@ -334,27 +338,14 @@ pub struct EvidenceAuditProof {
     pub committer: String,
 }
 
-/// The P-256 leg of a signature.
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(tag = "form", rename_all = "snake_case")]
-pub enum EvidenceClassicalProof {
-    /// `r || s` or DER from a TPM or Secure Enclave, hex.
-    Raw { signature: String },
-    /// A passkey assertion, each field hex.
-    WebAuthn {
-        authenticator_data: String,
-        client_data_json: String,
-        signature: String,
-    },
-}
-
-/// A hardware composite signature.
+/// A hardware identity signature.
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct EvidenceSignature {
-    pub classical: EvidenceClassicalProof,
-    /// The ML-DSA-65 leg, hex, when present.
+    /// The ML-DSA-65 signature, hex.
+    pub ml_dsa: String,
+    /// The SLH-DSA signature, hex, when the signer's key has an SLH-DSA key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pq: Option<String>,
+    pub slh_dsa: Option<String>,
 }
 
 /// What an off-chain document is.
@@ -1055,6 +1046,10 @@ pub struct TeeAttestationVerified {
     /// `0x` hex.
     pub platform_id_hex: String,
     pub tcb_status: String,
+    /// `provider_datacentre` when the evidence is signed by a key issued only
+    /// to a cloud provider's fleet, else `operator_owned`: the operator can
+    /// reach the hardware, and attestation does not cover physical attacks.
+    pub hardware_custody: String,
     /// The facility the chip is placed in, when a claim was presented.
     pub facility: Option<String>,
 }
@@ -1198,28 +1193,15 @@ pub struct DataIntegrityProof {
     pub proof_value: String,
 }
 
-/// The P-256 leg of a hardware signature, hex bytes.
+/// An account signature: the ML-DSA-65 signature and, when the signer's key
+/// has an SLH-DSA key, the SLH-DSA leg.
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(tag = "form", rename_all = "snake_case")]
-pub enum HardwareClassicalProof {
-    /// `r || s` or DER from a TPM or Secure Enclave.
-    Raw { signature: String },
-    /// A passkey assertion.
-    WebAuthn {
-        authenticator_data: String,
-        client_data_json: String,
-        signature: String,
-    },
-}
-
-/// A composite signature: the P-256 leg and, when the signer holds one, the
-/// hardware ML-DSA-65 leg.
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct HardwareCompositeSignature {
-    pub classical: HardwareClassicalProof,
-    /// ML-DSA-65 signature, hex.
+pub struct HardwareAccountSignature {
+    /// The ML-DSA-65 signature, hex.
+    pub ml_dsa: String,
+    /// The SLH-DSA signature, hex, when the signer's key has an SLH-DSA key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pq: Option<String>,
+    pub slh_dsa: Option<String>,
 }
 
 // ─── Node DID document and DID envelopes ───
@@ -1351,10 +1333,10 @@ pub struct ReserveAttestationRecord {
     pub attestor_did: String,
     /// Unix seconds.
     pub attested_at: i64,
-    /// The attestor's composite signature (context ReserveAttestation) over the
+    /// The attestor's account signature (context ReserveAttestation) over the
     /// attestation; required for a submission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signature: Option<HardwareCompositeSignature>,
+    pub signature: Option<HardwareAccountSignature>,
 }
 
 // ─── OAuth: RAR and AAP claims ───
@@ -1787,28 +1769,23 @@ pub struct PasskeyEnrolledOutput {
     pub anchor: Option<KeystoreAnchorWire>,
 }
 
-/// A WebAuthn assertion. Byte fields are arrays of byte values.
+/// A signature by an account: ML-DSA-65 and, for a key with an SLH-DSA key,
+/// the SLH-DSA-SHAKE-192s leg. Both hex.
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct WebAuthnAssertionWire {
-    pub authenticator_data: Vec<u8>,
-    /// `clientDataJSON` exactly as the client produced it.
-    pub client_data_json: Vec<u8>,
-    pub signature: Vec<u8>,
+pub struct AccountSignatureWire {
+    pub ml_dsa: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user_handle: Option<Vec<u8>>,
+    pub slh_dsa: Option<String>,
 }
 
-/// The approval of a custody challenge by a passkey enrolled on the account.
+/// The approval of a custody challenge by a key enrolled on the account.
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CustodyAuthorizationWire {
     pub challenge_id: String,
     pub credential_id_hex: String,
-    /// The assertion over the challenge's webauthn_challenge.
-    pub assertion: WebAuthnAssertionWire,
-    /// The hardware ML-DSA-65 leg over the same digest, hex.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ml_dsa_signature_hex: Option<String>,
-    /// For an account with no keystore on chain yet: its first passkey.
+    /// The key's signature over the challenge digest (account-owner context).
+    pub signature: AccountSignatureWire,
+    /// For an account with no keystore on chain yet: its first key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<KeystoreAnchorWire>,
 }
@@ -2982,18 +2959,16 @@ pub struct GovProvenRecord {
     pub proof: GovStateProof,
 }
 
-/// A validator's composite key: ML-DSA-65 and P-256, arrays of byte values.
+/// A validator's key: ML-DSA, an array of byte values.
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GovValidatorKey {
     pub ml_dsa: Vec<u8>,
-    pub p256: Vec<u8>,
 }
 
-/// A composite signature: ML-DSA-65 and P-256 legs, arrays of byte values.
+/// A validator's signature: ML-DSA, an array of byte values.
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GovValidatorSignature {
     pub ml_dsa: Vec<u8>,
-    pub p256: Vec<u8>,
 }
 
 /// A committee member. `address` is an array of 32 byte values.
@@ -3098,7 +3073,7 @@ pub struct ChainTransactionOutput {
     pub status: String,
     /// Hex.
     pub public_key: String,
-    pub signature: HardwareCompositeSignature,
+    pub signature: HardwareAccountSignature,
 }
 
 /// A TEE provider record stored under a `tee:` key.

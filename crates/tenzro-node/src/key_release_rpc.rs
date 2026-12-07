@@ -118,6 +118,7 @@ pub(crate) async fn handle_request_key_release(
             gpu_roots: &roots,
             gpu_references: &references,
             now: (now_ms().max(0) / 1000) as u64,
+            minimums: tenzro_tee::verify::minimums::MINIMUMS,
         },
     )
     .map_err(|e| refused(format!("key release refused: {e}")))?;

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use tenzro_sdk::TenzroClient;
 use tenzro_sdk::error::SdkResult;
 use tenzro_sdk::types::Address;
-use tenzro_sdk::wallet::HybridSigner;
+use tenzro_sdk::wallet::AccountSigner;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// A node that answers each method from a reply table (`"0x1"` for a method
@@ -1585,20 +1585,23 @@ async fn compute_bonds_claims_feed_and_rental() {
 struct FixedSigner;
 
 #[async_trait::async_trait]
-impl HybridSigner for FixedSigner {
-    fn p256_public_key(&self) -> [u8; 64] {
-        [7; 64]
+impl AccountSigner for FixedSigner {
+    fn ml_dsa_public_key(&self) -> Vec<u8> {
+        vec![7; 1952]
     }
-    fn ml_dsa_public_key(&self) -> Option<Vec<u8>> {
+    fn slh_dsa_public_key(&self) -> Option<Vec<u8>> {
         None
     }
-    async fn sign_composite(&self, _m_prime: &[u8]) -> SdkResult<([u8; 64], Option<Vec<u8>>)> {
-        Ok(([9; 64], None))
+    async fn sign_ml_dsa(&self, _m_prime: &[u8]) -> SdkResult<Vec<u8>> {
+        Ok(vec![9; 3309])
     }
-    async fn sign_ml_dsa_leg(&self, _m_prime: &[u8]) -> SdkResult<Vec<u8>> {
-        unreachable!("this signer holds no ML-DSA-65 key")
+    async fn sign_slh_dsa(&self, _m_prime: &[u8]) -> SdkResult<Vec<u8>> {
+        unreachable!("this signer holds no SLH-DSA key")
     }
-    async fn sign_p256(&self, _message: &[u8]) -> SdkResult<[u8; 64]> {
+    fn external_public_key(&self) -> [u8; 64] {
+        [7; 64]
+    }
+    async fn sign_external(&self, _data: &[u8]) -> SdkResult<[u8; 64]> {
         Ok([9; 64])
     }
 }

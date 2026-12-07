@@ -3,22 +3,20 @@
 //! the spending floor and its wait, removal, replay, recovery, agent roots
 //! and payments from the shared account.
 
-use tenzro_crypto::composite::testing::TestHybridSigner;
-use tenzro_crypto::composite::{CompositeSignature, HybridSigner, SignatureContext};
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
+use tenzro_crypto::account_signature::{AccountSignature, AccountSigner, SignatureContext};
 use tenzro_types::keystore::{
     ADD_DEVICE_WAIT_MS, KeystoreAnchor, KeystoreApproval, KeystoreCredential, KeystoreOp,
     KeystoreRecord, KeystoreUpdate, RecoveryCodeCommitment, RecoveryRole, RecoverySigner,
     SecondFactorPolicy, recovery_code_claim, recovery_code_commitment, smart_account_address,
 };
 use tenzro_vm::keystore::{
-    SELECTOR_KEYSTORE_UPDATE, check_passkey_root, read_record, resolve_credential,
+    SELECTOR_KEYSTORE_UPDATE, check_human_root, read_record, resolve_credential,
 };
 use tenzro_vm::traits::VmState;
 use tenzro_vm::{MultiVmRuntime, StateAdapter, VmConfig, VmTransaction, VmType};
 
 const ONE_TNZO: u128 = 1_000_000_000_000_000_000;
-const UP_UV: u8 = 0x05;
-const BE_BS: u8 = 0x18;
 const T0: i64 = 1_800_000_000_000;
 const GAS_PRICE: u128 = 1_000_000_000;
 /// The chain every network here runs, unless a test names another.
@@ -27,7 +25,7 @@ const CHAIN: u64 = 1337;
 /// A passkey: its key, where it lives and the wallet provider it is
 /// registered with.
 struct Device {
-    signer: TestHybridSigner,
+    signer: TestAccountSigner,
     credential_id: Vec<u8>,
     aaguid: u8,
     synced: bool,
@@ -37,7 +35,7 @@ struct Device {
 impl Device {
     fn synced(seed: u8, provider: u8) -> Self {
         Self {
-            signer: TestHybridSigner::hybrid(seed),
+            signer: TestAccountSigner::new(seed),
             credential_id: vec![seed; 16],
             aaguid: provider,
             synced: true,
@@ -56,31 +54,38 @@ impl Device {
         Self { rp_id, ..self }
     }
     fn key(&self) -> Vec<u8> {
-        self.signer.public_key().p256.clone()
+        self.signer.public_key().ml_dsa.clone()
     }
-    fn flags(&self) -> u8 {
-        if self.synced { UP_UV | BE_BS } else { UP_UV }
+    /// The same device, holding an SLH-DSA key beside its ML-DSA-65 key.
+    fn with_slh_dsa(self) -> Self {
+        Self {
+            signer: TestAccountSigner::with_slh_dsa(self.credential_id[0]),
+            ..self
+        }
     }
-    fn assert(&self, context: SignatureContext, msg: &[u8]) -> CompositeSignature {
-        self.assert_at(self.rp_id, &format!("https://{}", self.rp_id), context, msg)
+    /// The signature of the device's ML-DSA-65 key over `msg`, with the leg
+    /// of its SLH-DSA key when it holds one.
+    fn sign(&self, context: SignatureContext, msg: &[u8]) -> AccountSignature {
+        self.signer.sign(context, msg).unwrap()
     }
-    /// An assertion claiming the relying party `rp_id`, made at `origin`.
-    fn assert_at(
-        &self,
-        rp_id: &str,
-        origin: &str,
-        context: SignatureContext,
-        msg: &[u8],
-    ) -> CompositeSignature {
-        let mut sig = CompositeSignature::classical(self.signer.sign_passkey_at(
-            rp_id,
-            origin,
-            self.flags(),
-            context,
-            msg,
-        ));
-        sig.pq = self.signer.sign(context, msg).unwrap().pq;
-        sig
+    /// A WebAuthn assertion by the device's passkey over `msg`, claiming the
+    /// relying party `rp_id` and made at `origin`, in the place of a
+    /// signature: authenticator data, client data and the P-256 signature
+    /// over both. A passkey unlocks the device's key; its assertion is not
+    /// authority.
+    fn passkey_assertion(&self, rp_id: &str, origin: &str, msg: &[u8]) -> AccountSignature {
+        use sha2::{Digest, Sha256};
+        let mut authenticator_data = Sha256::digest(rp_id.as_bytes()).to_vec();
+        authenticator_data.push(if self.synced { 0x1d } else { 0x05 });
+        authenticator_data.extend_from_slice(&1u32.to_be_bytes());
+        let client_data = format!(
+            r#"{{"type":"webauthn.get","challenge":"{}","origin":"{origin}"}}"#,
+            hex::encode(msg)
+        );
+        let mut signed = authenticator_data.clone();
+        signed.extend_from_slice(&Sha256::digest(client_data.as_bytes()));
+        let signature = self.signer.sign_external(&signed).unwrap();
+        AccountSignature::new([authenticator_data, client_data.into_bytes(), signature].concat())
     }
     fn credential(&self) -> KeystoreCredential {
         KeystoreCredential {
@@ -112,7 +117,7 @@ impl Device {
     fn approve(&self, update: &KeystoreUpdate) -> KeystoreApproval {
         KeystoreApproval {
             public_key: self.key(),
-            signature: self.assert(SignatureContext::AccountOwner, &update.digest()),
+            signature: self.sign(SignatureContext::AccountOwner, &update.digest()),
         }
     }
 }
@@ -126,7 +131,7 @@ fn slot(account: &[u8]) -> Vec<u8> {
 fn signed_tx(
     from: &[u8],
     key: &[u8],
-    sig: CompositeSignature,
+    sig: AccountSignature,
     data: Vec<u8>,
     to: Option<Vec<u8>>,
     value: u128,
@@ -154,7 +159,7 @@ fn signed_tx(
 
 /// A keystore change sent and paid for by `payer`, an ordinary account.
 fn relayed(
-    payer: &TestHybridSigner,
+    payer: &TestAccountSigner,
     update: &KeystoreUpdate,
     nonce: u64,
     at: i64,
@@ -166,7 +171,7 @@ fn relayed(
     let system = tenzro_vm::native::SYSTEM_ADDRESS.to_vec();
     let mut tx = signed_tx(
         payer.address().as_bytes(),
-        &payer.public_key().p256,
+        &payer.public_key().ml_dsa,
         sig,
         data,
         Some(system),
@@ -189,7 +194,7 @@ fn sent_by_account(
     let mut data = SELECTOR_KEYSTORE_UPDATE.to_vec();
     data.extend_from_slice(&serde_json::to_vec(update).unwrap());
     let digest = vec![nonce as u8 ^ 0x5a; 32];
-    let sig = device.assert(SignatureContext::Transaction, &digest);
+    let sig = device.sign(SignatureContext::Transaction, &digest);
     let system = tenzro_vm::native::SYSTEM_ADDRESS.to_vec();
     signed_tx(
         &slot(account),
@@ -206,7 +211,7 @@ fn sent_by_account(
 /// A transfer from the passkey account, signed by one of its passkeys.
 fn transfer(device: &Device, account: &[u8], to: &[u8], nonce: u64, at: i64) -> VmTransaction {
     let digest = vec![nonce as u8 ^ 0x5a; 32];
-    let sig = device.assert(SignatureContext::Transaction, &digest);
+    let sig = device.sign(SignatureContext::Transaction, &digest);
     signed_tx(
         &slot(account),
         &device.key(),
@@ -255,29 +260,16 @@ fn add(
             credential: new.credential(),
         },
     );
-    u.possession = Some(new.assert(SignatureContext::AccountOwner, &u.digest()));
+    u.possession = Some(new.sign(SignatureContext::AccountOwner, &u.digest()));
     u.approvals = vec![approver.approve(&u)];
     u
 }
 
-/// Records the ML-DSA-65 key of every test signer `TestHybridSigner::hybrid`
-/// makes (seeds 1 to 255) as the one enrolled for its P-256 key.
-fn enroll_test_keys(state: &mut StateAdapter) {
-    for seed in 1..=255u8 {
-        let key = TestHybridSigner::hybrid(seed).public_key().clone();
-        tenzro_vm::account_keys::set_enrolled_pq_key(
-            state,
-            &key.p256,
-            key.pq.clone().unwrap(),
-            &mut Vec::new(),
-        );
-    }
-}
 
 struct Net {
     runtime: MultiVmRuntime,
     state: StateAdapter,
-    payer: TestHybridSigner,
+    payer: TestAccountSigner,
     chain_id: u64,
 }
 
@@ -287,9 +279,8 @@ impl Net {
     }
     /// A network with its own chain id, starting from the same state.
     async fn on_chain(chain_id: u64) -> Self {
-        let payer = TestHybridSigner::hybrid(200);
+        let payer = TestAccountSigner::new(200);
         let mut state = StateAdapter::new();
-        enroll_test_keys(&mut state);
         state.set_balance(payer.address().as_bytes(), 100 * ONE_TNZO);
         state.set_storage(
             &tenzro_vm::native::SYSTEM_ADDRESS,
@@ -568,11 +559,11 @@ async fn the_two_passkey_policy_needs_two_approvals_and_stops_lone_spending() {
 async fn recovery_waits_and_any_passkey_can_cancel_it() {
     let mut net = Net::new().await;
     let phone = Device::synced(40, 0xaa);
-    let backup = TestHybridSigner::hybrid(41);
+    let backup = TestAccountSigner::new(41);
     let account = phone.account();
     let signer = RecoverySigner {
         rp_id: String::new(),
-        public_key: backup.public_key().p256.clone(),
+        public_key: backup.public_key().ml_dsa.clone(),
         aaguid: vec![0; 16],
         backup_eligible: false,
         backup_state: false,
@@ -601,9 +592,9 @@ async fn recovery_waits_and_any_passkey_can_cancel_it() {
                 credential: newphone.credential(),
             },
         );
-        u.possession = Some(newphone.assert(SignatureContext::AccountOwner, &u.digest()));
+        u.possession = Some(newphone.sign(SignatureContext::AccountOwner, &u.digest()));
         u.approvals = vec![KeystoreApproval {
-            public_key: backup.public_key().p256.clone(),
+            public_key: backup.public_key().ml_dsa.clone(),
             signature: backup
                 .sign(SignatureContext::RecoveryApproval, &u.digest())
                 .unwrap(),
@@ -689,7 +680,7 @@ async fn a_completed_recovery_retires_every_passkey_the_account_held() {
     net.enact(tenzro_vm::native::identity_keys::GATE);
     let stolen = Device::synced(44, 0xaa);
     let key = Device::bound(45);
-    let backup = TestHybridSigner::hybrid(46);
+    let backup = TestAccountSigner::new(46);
     let account = stolen.account();
     net.state.set_balance(&slot(&account), 10 * ONE_TNZO);
     net.send(
@@ -706,7 +697,7 @@ async fn a_completed_recovery_retires_every_passkey_the_account_held() {
         KeystoreOp::SetRecovery {
             signers: vec![RecoverySigner {
                 rp_id: String::new(),
-                public_key: backup.public_key().p256.clone(),
+                public_key: backup.public_key().ml_dsa.clone(),
                 aaguid: vec![0; 16],
                 backup_eligible: false,
                 backup_state: false,
@@ -738,9 +729,9 @@ async fn a_completed_recovery_retires_every_passkey_the_account_held() {
             credential: newphone.credential(),
         },
     );
-    start.possession = Some(newphone.assert(SignatureContext::AccountOwner, &start.digest()));
+    start.possession = Some(newphone.sign(SignatureContext::AccountOwner, &start.digest()));
     start.approvals = vec![KeystoreApproval {
-        public_key: backup.public_key().p256.clone(),
+        public_key: backup.public_key().ml_dsa.clone(),
         signature: backup
             .sign(SignatureContext::RecoveryApproval, &start.digest())
             .unwrap(),
@@ -765,9 +756,9 @@ async fn a_completed_recovery_retires_every_passkey_the_account_held() {
         },
     );
     second_recovery.possession =
-        Some(thief.assert(SignatureContext::AccountOwner, &second_recovery.digest()));
+        Some(thief.sign(SignatureContext::AccountOwner, &second_recovery.digest()));
     second_recovery.approvals = vec![KeystoreApproval {
-        public_key: backup.public_key().p256.clone(),
+        public_key: backup.public_key().ml_dsa.clone(),
         signature: backup
             .sign(
                 SignatureContext::RecoveryApproval,
@@ -838,7 +829,7 @@ async fn a_completed_recovery_retires_every_passkey_the_account_held() {
             credential: thief.credential(),
         },
     );
-    again.possession = Some(thief.assert(SignatureContext::AccountOwner, &again.digest()));
+    again.possession = Some(thief.sign(SignatureContext::AccountOwner, &again.digest()));
     again.approvals = vec![stolen.approve(&again), key.approve(&again)];
     assert!(net.send(&again, ready + 1).await.is_err());
     assert_eq!(read_record(&net.state, &account).unwrap(), record);
@@ -870,7 +861,7 @@ async fn a_completed_recovery_retires_every_passkey_the_account_held() {
 async fn until_rotation_is_voted_in_a_recovery_adds_its_passkey_beside_the_others() {
     let mut net = Net::new().await;
     let phone = Device::synced(54, 0xaa);
-    let backup = TestHybridSigner::hybrid(55);
+    let backup = TestAccountSigner::new(55);
     let account = phone.account();
     let mut u = update(
         &account,
@@ -879,7 +870,7 @@ async fn until_rotation_is_voted_in_a_recovery_adds_its_passkey_beside_the_other
         KeystoreOp::SetRecovery {
             signers: vec![RecoverySigner {
                 rp_id: String::new(),
-                public_key: backup.public_key().p256.clone(),
+                public_key: backup.public_key().ml_dsa.clone(),
                 aaguid: vec![0; 16],
                 backup_eligible: false,
                 backup_state: false,
@@ -900,9 +891,9 @@ async fn until_rotation_is_voted_in_a_recovery_adds_its_passkey_beside_the_other
             credential: newphone.credential(),
         },
     );
-    start.possession = Some(newphone.assert(SignatureContext::AccountOwner, &start.digest()));
+    start.possession = Some(newphone.sign(SignatureContext::AccountOwner, &start.digest()));
     start.approvals = vec![KeystoreApproval {
-        public_key: backup.public_key().p256.clone(),
+        public_key: backup.public_key().ml_dsa.clone(),
         signature: backup
             .sign(SignatureContext::RecoveryApproval, &start.digest())
             .unwrap(),
@@ -936,11 +927,11 @@ async fn one_passkey_alone_does_not_cancel_a_recovery_the_signers_started() {
     let mut net = Net::new().await;
     net.enact(tenzro_vm::keystore::RECOVERY_CANCEL_GATE);
     let phone = Device::synced(40, 0xaa);
-    let backup = TestHybridSigner::hybrid(41);
+    let backup = TestAccountSigner::new(41);
     let account = phone.account();
     let signer = RecoverySigner {
         rp_id: String::new(),
-        public_key: backup.public_key().p256.clone(),
+        public_key: backup.public_key().ml_dsa.clone(),
         aaguid: vec![0; 16],
         backup_eligible: false,
         backup_state: false,
@@ -969,9 +960,9 @@ async fn one_passkey_alone_does_not_cancel_a_recovery_the_signers_started() {
                 credential: newphone.credential(),
             },
         );
-        u.possession = Some(newphone.assert(SignatureContext::AccountOwner, &u.digest()));
+        u.possession = Some(newphone.sign(SignatureContext::AccountOwner, &u.digest()));
         u.approvals = vec![KeystoreApproval {
-            public_key: backup.public_key().p256.clone(),
+            public_key: backup.public_key().ml_dsa.clone(),
             signature: backup
                 .sign(SignatureContext::RecoveryApproval, &u.digest())
                 .unwrap(),
@@ -1004,7 +995,7 @@ async fn one_passkey_alone_does_not_cancel_a_recovery_the_signers_started() {
             .is_some()
     );
     cancel.approvals = vec![KeystoreApproval {
-        public_key: backup.public_key().p256.clone(),
+        public_key: backup.public_key().ml_dsa.clone(),
         signature: backup
             .sign(SignatureContext::RecoveryApproval, &cancel.digest())
             .unwrap(),
@@ -1080,7 +1071,7 @@ async fn two_independent_passkeys_cancel_a_recovery_the_signers_started() {
     net.enact(tenzro_vm::keystore::RECOVERY_CANCEL_GATE);
     let phone = Device::synced(60, 0xaa);
     let key = Device::bound(61);
-    let backup = TestHybridSigner::hybrid(62);
+    let backup = TestAccountSigner::new(62);
     let account = phone.account();
     net.send(
         &add(&net.state, &account, Some(phone.anchor()), &phone, &key),
@@ -1096,7 +1087,7 @@ async fn two_independent_passkeys_cancel_a_recovery_the_signers_started() {
         KeystoreOp::SetRecovery {
             signers: vec![RecoverySigner {
                 rp_id: String::new(),
-                public_key: backup.public_key().p256.clone(),
+                public_key: backup.public_key().ml_dsa.clone(),
                 aaguid: vec![0; 16],
                 backup_eligible: false,
                 backup_state: false,
@@ -1118,9 +1109,9 @@ async fn two_independent_passkeys_cancel_a_recovery_the_signers_started() {
             credential: intruder.credential(),
         },
     );
-    start.possession = Some(intruder.assert(SignatureContext::AccountOwner, &start.digest()));
+    start.possession = Some(intruder.sign(SignatureContext::AccountOwner, &start.digest()));
     start.approvals = vec![KeystoreApproval {
-        public_key: backup.public_key().p256.clone(),
+        public_key: backup.public_key().ml_dsa.clone(),
         signature: backup
             .sign(SignatureContext::RecoveryApproval, &start.digest())
             .unwrap(),
@@ -1153,14 +1144,14 @@ fn a_linked_passkey_roots_agents_and_an_unlinked_one_stops() {
     let mut state = StateAdapter::new();
 
     // Before the identity has a keystore, only the passkey its DID derives from.
-    check_passkey_root(&state, &did, &phone.key(), T0 as u64).unwrap();
-    assert!(check_passkey_root(&state, &did, &laptop.key(), T0 as u64).is_err());
+    check_human_root(&state, &did, &phone.key(), T0 as u64).unwrap();
+    assert!(check_human_root(&state, &did, &laptop.key(), T0 as u64).is_err());
 
     let mut record = KeystoreRecord::genesis(&phone.anchor());
     record.credentials.push(laptop.credential());
     record.version = 1;
     tenzro_vm::keystore::write_record(&mut state, None, &record, &mut Vec::new()).unwrap();
-    check_passkey_root(&state, &did, &laptop.key(), T0 as u64).unwrap();
+    check_human_root(&state, &did, &laptop.key(), T0 as u64).unwrap();
 
     let previous = record.clone();
     record.credentials.retain(|c| c.public_key != phone.key());
@@ -1168,16 +1159,16 @@ fn a_linked_passkey_roots_agents_and_an_unlinked_one_stops() {
     tenzro_vm::keystore::write_record(&mut state, Some(&previous), &record, &mut Vec::new())
         .unwrap();
     assert!(
-        check_passkey_root(&state, &did, &phone.key(), T0 as u64).is_err(),
+        check_human_root(&state, &did, &phone.key(), T0 as u64).is_err(),
         "an unlinked first passkey no longer roots"
     );
-    check_passkey_root(&state, &did, &laptop.key(), T0 as u64).unwrap();
+    check_human_root(&state, &did, &laptop.key(), T0 as u64).unwrap();
 }
 
 /// Multiple wallet providers: a passkey registered with any provider's
 /// domain joins an account with the approval of a passkey already on it,
-/// and from then on approves and spends like any other, for its own
-/// relying party and no other.
+/// and from then on approves and spends like any other. A passkey
+/// assertion itself approves and spends nothing.
 #[tokio::test]
 async fn passkeys_from_two_wallet_providers_act_for_one_account() {
     let mut net = Net::new().await;
@@ -1221,8 +1212,8 @@ async fn passkeys_from_two_wallet_providers_act_for_one_account() {
         .await
         .unwrap();
 
-    // An assertion carrying another relying party, or made at a site that is
-    // not its relying party, is refused.
+    // A passkey assertion approves nothing, whichever relying party it
+    // names and wherever it was made.
     let key = Device::bound(63);
     let mut u = update(
         &account,
@@ -1232,15 +1223,16 @@ async fn passkeys_from_two_wallet_providers_act_for_one_account() {
             credential: key.credential(),
         },
     );
-    u.possession = Some(key.assert(SignatureContext::AccountOwner, &u.digest()));
+    u.possession = Some(key.sign(SignatureContext::AccountOwner, &u.digest()));
     for (rp, origin) in [
+        ("wallet.example.org", "https://wallet.example.org"),
         ("tenzro.com", "https://tenzro.com"),
         ("wallet.example.org", "https://evil.example.net"),
     ] {
         let mut wrong = u.clone();
         wrong.approvals = vec![KeystoreApproval {
             public_key: other.key(),
-            signature: other.assert_at(rp, origin, SignatureContext::AccountOwner, &u.digest()),
+            signature: other.passkey_assertion(rp, origin, &u.digest()),
         }];
         assert!(
             net.send(&wrong, later).await.is_err(),
@@ -1257,15 +1249,14 @@ async fn passkeys_from_two_wallet_providers_act_for_one_account() {
         .await
         .unwrap();
     let mut forged = transfer(&other, &account, &to, net.nonce(&account), later);
-    forged.signature = Some(other.assert_at(
-        "tenzro.com",
-        "https://tenzro.com",
-        SignatureContext::Transaction,
+    forged.signature = Some(other.passkey_assertion(
+        "wallet.example.org",
+        "https://wallet.example.org",
         forged.signing_digest.as_deref().unwrap(),
     ));
     assert!(
         net.run(forged).await.is_err(),
-        "an assertion for another relying party does not spend"
+        "a passkey assertion does not spend"
     );
     assert_eq!(net.state.get_balance(&to), 2 * ONE_TNZO);
 }
@@ -1302,7 +1293,7 @@ async fn recovery_works_across_wallet_providers() {
     u.approvals = vec![phone.approve(&u)];
     net.send(&u, T0).await.unwrap();
 
-    let start = |state: &StateAdapter, rp: &str, origin: &str| {
+    let start = |state: &StateAdapter, assertion: Option<(&str, &str)>| {
         let mut u = update(
             &account,
             state,
@@ -1311,26 +1302,26 @@ async fn recovery_works_across_wallet_providers() {
                 credential: newphone.credential(),
             },
         );
-        u.possession = Some(newphone.assert(SignatureContext::AccountOwner, &u.digest()));
+        u.possession = Some(newphone.sign(SignatureContext::AccountOwner, &u.digest()));
         u.approvals = vec![KeystoreApproval {
             public_key: guardian.key(),
-            signature: guardian.assert_at(
-                rp,
-                origin,
-                SignatureContext::RecoveryApproval,
-                &u.digest(),
-            ),
+            signature: match assertion {
+                Some((rp, origin)) => guardian.passkey_assertion(rp, origin, &u.digest()),
+                None => guardian.sign(SignatureContext::RecoveryApproval, &u.digest()),
+            },
         }];
         u
     };
     net.state.set_balance(&slot(&account), 2 * ONE_TNZO);
 
-    // A guardian approval made for another provider's relying party is refused.
+    // A guardian's passkey assertion approves no recovery, whichever relying
+    // party it names.
     for (rp, origin) in [
+        ("guardians.example.net", "https://guardians.example.net"),
         ("tenzro.com", "https://tenzro.com"),
         ("guardians.example.net", "https://evil.example.org"),
     ] {
-        let refused = start(&net.state, rp, origin);
+        let refused = start(&net.state, Some((rp, origin)));
         assert!(
             net.run(sent_by_account(
                 &newphone,
@@ -1345,11 +1336,7 @@ async fn recovery_works_across_wallet_providers() {
         );
     }
 
-    let approved = start(
-        &net.state,
-        "guardians.example.net",
-        "https://guardians.example.net",
-    );
+    let approved = start(&net.state, None);
     net.run(sent_by_account(
         &newphone,
         &account,
@@ -1413,13 +1400,13 @@ fn service_change(
             account: account.to_vec(),
             nonce,
             root_public_key: device.key(),
-            signature: device.assert(SignatureContext::AccountOwner, &digest),
+            signature: device.sign(SignatureContext::AccountOwner, &digest),
         },
     }
 }
 
 fn services_tx(
-    payer: &TestHybridSigner,
+    payer: &TestAccountSigner,
     op: &tenzro_types::did_services::IdentityServiceOp,
     nonce: u64,
     at: i64,
@@ -1431,7 +1418,7 @@ fn services_tx(
     let system = tenzro_vm::native::SYSTEM_ADDRESS.to_vec();
     let mut tx = signed_tx(
         payer.address().as_bytes(),
-        &payer.public_key().p256,
+        &payer.public_key().ml_dsa,
         sig,
         data,
         Some(system),
@@ -1719,7 +1706,7 @@ async fn a_recovery_code_restores_access_once_after_its_claim_and_wait() {
                 credential: who.credential(),
             },
         );
-        u.possession = Some(who.assert(SignatureContext::AccountOwner, &u.digest()));
+        u.possession = Some(who.sign(SignatureContext::AccountOwner, &u.digest()));
         u
     };
     assert!(
@@ -1793,7 +1780,7 @@ async fn a_passkey_still_waiting_to_count_approves_nothing() {
 
     // While it waits, it cannot remove the passkey that counts, set the
     // recovery signers or code, change the policy or cancel anything.
-    let backup = TestHybridSigner::hybrid(92);
+    let backup = TestAccountSigner::new(92);
     let ops = vec![
         KeystoreOp::RemoveCredential {
             credential_id: phone.credential_id.clone(),
@@ -1801,7 +1788,7 @@ async fn a_passkey_still_waiting_to_count_approves_nothing() {
         KeystoreOp::SetRecovery {
             signers: vec![RecoverySigner {
                 rp_id: String::new(),
-                public_key: backup.public_key().p256.clone(),
+                public_key: backup.public_key().ml_dsa.clone(),
                 aaguid: vec![0; 16],
                 backup_eligible: false,
                 backup_state: false,
@@ -1890,8 +1877,8 @@ async fn a_passkey_still_waiting_to_count_approves_nothing() {
 async fn a_recovery_counts_only_approvals_that_verify() {
     let mut net = Net::new().await;
     let phone = Device::synced(94, 0xaa);
-    let backup = TestHybridSigner::hybrid(95);
-    let forger = TestHybridSigner::hybrid(96);
+    let backup = TestAccountSigner::new(95);
+    let forger = TestAccountSigner::new(96);
     let account = phone.account();
     let mut u = update(
         &account,
@@ -1900,7 +1887,7 @@ async fn a_recovery_counts_only_approvals_that_verify() {
         KeystoreOp::SetRecovery {
             signers: vec![RecoverySigner {
                 rp_id: String::new(),
-                public_key: backup.public_key().p256.clone(),
+                public_key: backup.public_key().ml_dsa.clone(),
                 aaguid: vec![0; 16],
                 backup_eligible: false,
                 backup_state: false,
@@ -1924,7 +1911,7 @@ async fn a_recovery_counts_only_approvals_that_verify() {
                 credential: thief.credential(),
             },
         );
-        u.possession = Some(thief.assert(SignatureContext::AccountOwner, &u.digest()));
+        u.possession = Some(thief.sign(SignatureContext::AccountOwner, &u.digest()));
         u
     };
     let digest = base(&net.state).digest();
@@ -1938,12 +1925,10 @@ async fn a_recovery_counts_only_approvals_that_verify() {
     let mut garbage = backup
         .sign(SignatureContext::RecoveryApproval, &digest)
         .unwrap();
-    if let tenzro_crypto::composite::ClassicalProof::Raw { signature } = &mut garbage.classical {
-        for b in signature.iter_mut() {
-            *b ^= 0xff;
-        }
+    for b in garbage.ml_dsa.iter_mut() {
+        *b ^= 0xff;
     }
-    let refused: Vec<(&str, CompositeSignature)> = vec![
+    let refused: Vec<(&str, AccountSignature)> = vec![
         ("altered bytes", garbage),
         (
             "another key",
@@ -1969,11 +1954,11 @@ async fn a_recovery_counts_only_approvals_that_verify() {
         // The same approval named twice does not count twice either.
         u.approvals = vec![
             KeystoreApproval {
-                public_key: backup.public_key().p256.clone(),
+                public_key: backup.public_key().ml_dsa.clone(),
                 signature: signature.clone(),
             },
             KeystoreApproval {
-                public_key: backup.public_key().p256.clone(),
+                public_key: backup.public_key().ml_dsa.clone(),
                 signature,
             },
         ];
@@ -1993,7 +1978,7 @@ async fn a_stranger_cannot_spend_the_accounts_balance_on_refused_recoveries() {
     let mut net = Net::new().await;
     let phone = Device::synced(101, 0xaa);
     let account = phone.account();
-    let backup = TestHybridSigner::hybrid(102);
+    let backup = TestAccountSigner::new(102);
     let mut u = update(
         &account,
         &net.state,
@@ -2001,7 +1986,7 @@ async fn a_stranger_cannot_spend_the_accounts_balance_on_refused_recoveries() {
         KeystoreOp::SetRecovery {
             signers: vec![RecoverySigner {
                 rp_id: String::new(),
-                public_key: backup.public_key().p256.clone(),
+                public_key: backup.public_key().ml_dsa.clone(),
                 aaguid: vec![0; 16],
                 backup_eligible: false,
                 backup_state: false,
@@ -2029,7 +2014,7 @@ async fn a_stranger_cannot_spend_the_accounts_balance_on_refused_recoveries() {
             credential: stranger.credential(),
         },
     );
-    start.possession = Some(stranger.assert(SignatureContext::AccountOwner, &start.digest()));
+    start.possession = Some(stranger.sign(SignatureContext::AccountOwner, &start.digest()));
     let mut reveal = update(
         &account,
         &net.state,
@@ -2039,7 +2024,7 @@ async fn a_stranger_cannot_spend_the_accounts_balance_on_refused_recoveries() {
             credential: stranger.credential(),
         },
     );
-    reveal.possession = Some(stranger.assert(SignatureContext::AccountOwner, &reveal.digest()));
+    reveal.possession = Some(stranger.sign(SignatureContext::AccountOwner, &reveal.digest()));
     for (i, u) in [start, reveal].iter().enumerate() {
         let _ = net
             .run(sent_by_account(
@@ -2073,13 +2058,13 @@ fn a_passkey_still_waiting_to_count_roots_no_agent() {
     record.version = 1;
     tenzro_vm::keystore::write_record(&mut state, None, &record, &mut Vec::new()).unwrap();
     assert!(
-        check_passkey_root(&state, &did, &intruder.key(), counts_from - 1).is_err(),
+        check_human_root(&state, &did, &intruder.key(), counts_from - 1).is_err(),
         "a passkey inside its add-device wait approved as the human root"
     );
     // The passkey that counts is unaffected, and the new one roots once its
     // wait has passed.
-    check_passkey_root(&state, &did, &phone.key(), T0 as u64).unwrap();
-    check_passkey_root(&state, &did, &intruder.key(), counts_from).unwrap();
+    check_human_root(&state, &did, &phone.key(), T0 as u64).unwrap();
+    check_human_root(&state, &did, &intruder.key(), counts_from).unwrap();
 }
 
 /// The same passkey derives the same account on every chain, and every
@@ -2130,7 +2115,7 @@ async fn a_keystore_approval_for_one_chain_is_refused_on_another() {
         },
     );
     fresh.chain_id = mainnet.chain_id;
-    fresh.possession = Some(laptop.assert(SignatureContext::AccountOwner, &fresh.digest()));
+    fresh.possession = Some(laptop.sign(SignatureContext::AccountOwner, &fresh.digest()));
     fresh.approvals = vec![phone.approve(&fresh)];
     mainnet.send(&fresh, T0).await.unwrap();
     assert!(
@@ -2277,10 +2262,10 @@ async fn an_account_outlives_its_wallet_providers_and_a_lost_passkey_over_twenty
                 credential: restored.credential(),
             },
         );
-        u.possession = Some(restored.assert(SignatureContext::AccountOwner, &u.digest()));
+        u.possession = Some(restored.sign(SignatureContext::AccountOwner, &u.digest()));
         u.approvals = vec![KeystoreApproval {
             public_key: g.key(),
-            signature: g.assert(SignatureContext::RecoveryApproval, &u.digest()),
+            signature: g.sign(SignatureContext::RecoveryApproval, &u.digest()),
         }];
         u
     };
@@ -2344,16 +2329,16 @@ async fn an_account_outlives_its_wallet_providers_and_a_lost_passkey_over_twenty
 
 /// A transaction from the passkey account `account`, signed by `device`
 /// with `sig`, requiring the ML-DSA-65 leg of every key acting for it.
-fn require_pq_leg(
+fn require_slh_dsa_leg(
     device: &Device,
     account: &[u8],
     nonce: u64,
     at: i64,
-    sig: CompositeSignature,
+    sig: AccountSignature,
 ) -> VmTransaction {
     let mut data = tenzro_vm::account_keys::SELECTOR_ACCOUNT_KEYS.to_vec();
     data.extend_from_slice(
-        &serde_json::to_vec(&tenzro_types::account_signature::AccountKeysOp::RequirePqLeg {})
+        &serde_json::to_vec(&tenzro_types::account_signature::AccountKeysOp::RequireSlhDsaLeg {})
             .unwrap(),
     );
     signed_tx(
@@ -2373,49 +2358,72 @@ fn tx_digest(nonce: u64) -> Vec<u8> {
     vec![nonce as u8 ^ 0x5a; 32]
 }
 
-/// `device`'s passkey assertion over `digest`, with the ML-DSA-65 leg of `pq`.
-fn with_pq_leg(
-    device: &Device,
-    pq: &TestHybridSigner,
-    context: SignatureContext,
-    digest: &[u8],
-) -> CompositeSignature {
-    let mut sig = device.assert(context, digest);
-    sig.pq = pq.sign(context, digest).unwrap().pq;
-    sig
-}
-
-/// The ML-DSA-65 leg is required of every passkey acting for an account: a
-/// linked passkey with no ML-DSA-65 key enrolled spends nothing, approves no
-/// change and authorizes no payment for it, so a break of that passkey's
-/// P-256 key moves nothing. Only a key that carries the leg turns the
-/// per-account requirement on.
+/// An account may require the SLH-DSA leg of every key acting for it. Only a
+/// key with an SLH-DSA key enrolled, signing with both legs, turns the
+/// requirement on; from then on a linked key with no SLH-DSA key enrolled
+/// spends nothing and approves no change for the account.
 #[tokio::test]
-async fn an_account_refuses_a_passkey_without_an_ml_dsa_key_and_a_p256_leg_alone() {
-    use tenzro_types::account_signature::enrolled_pq_key_storage_key;
-    use tenzro_vm::account_keys::pq_required;
+async fn an_account_that_requires_the_slh_dsa_leg_refuses_a_key_without_one() {
+    use tenzro_vm::account_keys::{set_enrolled_slh_dsa_key, slh_dsa_required};
     use tenzro_vm::keystore::account_signing_key;
     let mut net = Net::new().await;
-    let phone = Device::synced(10, 0xaa);
+    let phone = Device::synced(10, 0xaa).with_slh_dsa();
     let key = Device::bound(11);
     let account = phone.account();
     net.state.set_balance(&slot(&account), 10 * ONE_TNZO);
     let to = vec![0x78u8; 20];
+
+    // The phone has an SLH-DSA key enrolled; the device-bound key has none.
+    set_enrolled_slh_dsa_key(
+        &mut net.state,
+        &phone.key(),
+        phone.signer.public_key().slh_dsa.clone().unwrap(),
+        &mut Vec::new(),
+    );
     let u = add(&net.state, &account, Some(phone.anchor()), &phone, &key);
     net.send(&u, T0).await.unwrap();
     let at = T0 + ADD_DEVICE_WAIT_MS as i64;
 
-    // The phone's passkey has an ML-DSA-65 key enrolled; the device-bound
-    // key has none.
-    let phone_pq = TestHybridSigner::hybrid(10);
-    let slot_of_key = tenzro_crypto::composite::account_slot(&key.key());
-    net.state.set_storage(
-        &tenzro_vm::native::SYSTEM_ADDRESS,
-        enrolled_pq_key_storage_key(&slot_of_key).as_bytes(),
-        Vec::new(),
-    );
+    // Not required yet: the device-bound key spends with its ML-DSA-65
+    // signature.
+    let before = net.state.get_balance(&to);
+    net.run(transfer(&key, &account, &to, net.nonce(&account), at))
+        .await
+        .unwrap();
+    assert_eq!(net.state.get_balance(&to), before + ONE_TNZO);
 
-    // The device-bound key spends, approves and pays nothing.
+    // It cannot turn the requirement on: it has no SLH-DSA key.
+    let n = net.nonce(&account);
+    let sig = key.sign(SignatureContext::Transaction, &tx_digest(n));
+    assert!(
+        net.run(require_slh_dsa_leg(&key, &account, n, at, sig))
+            .await
+            .is_err()
+    );
+    assert!(!slh_dsa_required(&net.state, &slot(&account)));
+
+    // The phone with its ML-DSA-65 signature alone cannot either.
+    let n = net.nonce(&account);
+    let mut sig = phone.sign(SignatureContext::Transaction, &tx_digest(n));
+    assert!(sig.slh_dsa.is_some());
+    sig.slh_dsa = None;
+    assert!(
+        net.run(require_slh_dsa_leg(&phone, &account, n, at, sig))
+            .await
+            .is_err()
+    );
+    assert!(!slh_dsa_required(&net.state, &slot(&account)));
+
+    // The phone, with both legs, turns it on.
+    let n = net.nonce(&account);
+    let sig = phone.sign(SignatureContext::Transaction, &tx_digest(n));
+    net.run(require_slh_dsa_leg(&phone, &account, n, at, sig))
+        .await
+        .unwrap();
+    assert!(slh_dsa_required(&net.state, &slot(&account)));
+    assert!(account_signing_key(&net.state, &key.key(), &slot(&account), at as u64).is_err());
+
+    // From here the device-bound key spends and approves nothing.
     let before = net.state.get_balance(&to);
     assert!(
         net.run(transfer(&key, &account, &to, net.nonce(&account), at))
@@ -2427,45 +2435,10 @@ async fn an_account_refuses_a_passkey_without_an_ml_dsa_key_and_a_p256_leg_alone
     assert!(net.send(&u, at).await.is_err());
     assert_eq!(net.state.get_balance(&to), before);
 
-    // Nor can it turn the requirement on.
+    // The phone spends with both legs and not with ML-DSA-65 alone.
     let n = net.nonce(&account);
-    let sig = key.assert(SignatureContext::Transaction, &tx_digest(n));
-    assert!(
-        net.run(require_pq_leg(&key, &account, n, at, sig))
-            .await
-            .is_err()
-    );
-    assert!(!pq_required(&net.state, &slot(&account)));
-
-    // The phone with its P-256 leg alone cannot either.
-    let n = net.nonce(&account);
-    let mut sig = phone.assert(SignatureContext::Transaction, &tx_digest(n));
-    sig.pq = None;
-    assert!(
-        net.run(require_pq_leg(&phone, &account, n, at, sig))
-            .await
-            .is_err()
-    );
-    assert!(!pq_required(&net.state, &slot(&account)));
-
-    // The phone, with both legs, turns it on.
-    let n = net.nonce(&account);
-    let sig = with_pq_leg(
-        &phone,
-        &phone_pq,
-        SignatureContext::Transaction,
-        &tx_digest(n),
-    );
-    net.run(require_pq_leg(&phone, &account, n, at, sig))
-        .await
-        .unwrap();
-    assert!(pq_required(&net.state, &slot(&account)));
-    assert!(account_signing_key(&net.state, &key.key(), &slot(&account), at as u64).is_err());
-
-    // The phone spends with both legs and not with P-256 alone.
-    let n = net.nonce(&account);
-    let mut alone = phone.assert(SignatureContext::Transaction, &tx_digest(n));
-    alone.pq = None;
+    let mut alone = phone.sign(SignatureContext::Transaction, &tx_digest(n));
+    alone.slh_dsa = None;
     assert!(
         net.run(signed_tx(
             &slot(&account),
@@ -2481,12 +2454,7 @@ async fn an_account_refuses_a_passkey_without_an_ml_dsa_key_and_a_p256_leg_alone
         .is_err()
     );
     let n = net.nonce(&account);
-    let sig = with_pq_leg(
-        &phone,
-        &phone_pq,
-        SignatureContext::Transaction,
-        &tx_digest(n),
-    );
+    let sig = phone.sign(SignatureContext::Transaction, &tx_digest(n));
     net.run(signed_tx(
         &slot(&account),
         &phone.key(),
@@ -2523,7 +2491,7 @@ fn outflow_tx(net: &Net, op: &OutflowOp, at: i64) -> VmTransaction {
         .unwrap();
     let mut tx = signed_tx(
         net.payer.address().as_bytes(),
-        &net.payer.public_key().p256,
+        &net.payer.public_key().ml_dsa,
         sig,
         data,
         Some(tenzro_vm::native::SYSTEM_ADDRESS.to_vec()),
@@ -2535,9 +2503,10 @@ fn outflow_tx(net: &Net, op: &OutflowOp, at: i64) -> VmTransaction {
     tx
 }
 
-/// The guardian's passkey approval of `action` on release `id` at counter
-/// `step`, optionally claiming another relying party or carrying the
-/// ML-DSA-65 leg of `pq`.
+/// The guardian's approval of `action` on release `id` at counter `step`:
+/// its ML-DSA-65 signature, with the SLH-DSA leg of `slh_dsa` when given; or,
+/// with `passkey_rp`, a passkey assertion for that relying party in the
+/// signature's place.
 fn guardian_approval(
     device: &Device,
     account: &[u8],
@@ -2545,23 +2514,21 @@ fn guardian_approval(
     id: u64,
     step: u64,
     n: u8,
-    pq: Option<&TestHybridSigner>,
-    rp: Option<&str>,
+    slh_dsa: Option<&TestAccountSigner>,
+    passkey_rp: Option<&str>,
 ) -> AgentTermsApproval {
     let nonce = [n; 16];
     let target = approval_target(account, action, id, step);
     let digest = custody_challenge_digest(CHAIN, account, OP_OUTFLOW_GUARDIAN, &target, &nonce);
-    let mut signature = match rp {
-        Some(r) => device.assert_at(
-            r,
-            &format!("https://{r}"),
-            SignatureContext::AccountOwner,
-            &digest,
-        ),
-        None => device.assert(SignatureContext::AccountOwner, &digest),
+    let mut signature = match passkey_rp {
+        Some(r) => device.passkey_assertion(r, &format!("https://{r}"), &digest),
+        None => device.sign(SignatureContext::AccountOwner, &digest),
     };
-    if let Some(p) = pq {
-        signature.pq = p.sign(SignatureContext::AccountOwner, &digest).unwrap().pq;
+    if let Some(s) = slh_dsa {
+        signature.slh_dsa = s
+            .sign(SignatureContext::AccountOwner, &digest)
+            .unwrap()
+            .slh_dsa;
     }
     AgentTermsApproval {
         account: account.to_vec(),
@@ -2572,12 +2539,12 @@ fn guardian_approval(
 }
 
 /// With a guardian set, the owner's key alone cannot claim early or cancel;
-/// the guardian's passkey assertion, on the right relying party, for exactly
-/// that action and counter, with the ML-DSA-65 leg once enrolled, can; and
+/// the guardian's signature, for exactly that action and counter, with the
+/// SLH-DSA leg once enrolled, can; a passkey assertion cannot; and
 /// an approval is good once.
 #[tokio::test]
 async fn the_guardian_passkey_is_needed_to_claim_early_or_cancel() {
-    use tenzro_vm::account_keys::set_enrolled_pq_key;
+    use tenzro_vm::account_keys::set_enrolled_slh_dsa_key;
     let mut net = Net::new().await;
     let phone = Device::synced(21, 0xaa);
     let laptop = Device::bound(22).at("wallet.example.org");
@@ -2649,7 +2616,7 @@ async fn the_guardian_passkey_is_needed_to_claim_early_or_cancel() {
             .await
             .is_err()
     );
-    // An assertion claiming another relying party is refused.
+    // A passkey assertion in the signature's place is refused.
     let wrong_rp = guardian_approval(
         &phone,
         &owner,
@@ -2658,7 +2625,7 @@ async fn the_guardian_passkey_is_needed_to_claim_early_or_cancel() {
         0,
         4,
         None,
-        Some("evil.example"),
+        Some("tenzro.com"),
     );
     assert!(
         net.run(outflow_tx(&net, &claim(0, Some(wrong_rp)), t))
@@ -2675,20 +2642,20 @@ async fn the_guardian_passkey_is_needed_to_claim_early_or_cancel() {
     assert_eq!(net.state.get_balance(&shop), 0, "nothing moved");
 
     // The guardian's approval needs both legs.
-    let phone_pq = TestHybridSigner::hybrid(21);
-    set_enrolled_pq_key(
+    let phone_slh_dsa = TestAccountSigner::with_slh_dsa(21);
+    set_enrolled_slh_dsa_key(
         &mut net.state,
         &phone.key(),
-        phone_pq.public_key().pq.clone().unwrap(),
+        phone_slh_dsa.public_key().slh_dsa.clone().unwrap(),
         &mut Vec::new(),
     );
-    let mut p256_only = guardian_approval(&phone, &owner, "claim_release", 0, 0, 6, None, None);
-    p256_only.signature.pq = None;
+    let ml_dsa_only = guardian_approval(&phone, &owner, "claim_release", 0, 0, 6, None, None);
+    assert!(ml_dsa_only.signature.slh_dsa.is_none());
     assert!(
-        net.run(outflow_tx(&net, &claim(0, Some(p256_only)), t))
+        net.run(outflow_tx(&net, &claim(0, Some(ml_dsa_only)), t))
             .await
             .is_err(),
-        "the P-256 leg alone no longer passes"
+        "the ML-DSA-65 signature alone no longer passes"
     );
     let both = guardian_approval(
         &phone,
@@ -2697,7 +2664,7 @@ async fn the_guardian_passkey_is_needed_to_claim_early_or_cancel() {
         0,
         0,
         7,
-        Some(&phone_pq),
+        Some(&phone_slh_dsa),
         None,
     );
     net.run(outflow_tx(&net, &claim(0, Some(both.clone())), t))
@@ -2727,7 +2694,7 @@ async fn the_guardian_passkey_is_needed_to_claim_early_or_cancel() {
         1,
         step,
         8,
-        Some(&phone_pq),
+        Some(&phone_slh_dsa),
         None,
     );
     let stale = guardian_approval(
@@ -2737,7 +2704,7 @@ async fn the_guardian_passkey_is_needed_to_claim_early_or_cancel() {
         2,
         step,
         9,
-        Some(&phone_pq),
+        Some(&phone_slh_dsa),
         None,
     );
     net.run(outflow_tx(&net, &cancel(1, Some(first)), t + 3))
@@ -2750,7 +2717,7 @@ async fn the_guardian_passkey_is_needed_to_claim_early_or_cancel() {
         "an approval made for a counter that has moved is refused"
     );
     // A passkey from another wallet provider, linked to the identity, also
-    // approves, on its own relying party.
+    // approves.
     let fresh = guardian_approval(
         &laptop,
         &owner,
@@ -2761,11 +2728,11 @@ async fn the_guardian_passkey_is_needed_to_claim_early_or_cancel() {
         None,
         None,
     );
-    let laptop_has_pq = net
+    let by_laptop = net
         .run(outflow_tx(&net, &cancel(2, Some(fresh)), t + 5))
         .await;
-    // The ML-DSA-65 key enrolled for the phone does not bind the laptop's.
-    laptop_has_pq.unwrap();
+    // The SLH-DSA key enrolled for the phone does not bind the laptop's.
+    by_laptop.unwrap();
 
     // The owner's key alone still claims a release once its hold has run out.
     net.run(outflow_tx(&net, &request(ONE_TNZO), t + 6))

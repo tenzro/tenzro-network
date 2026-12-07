@@ -433,6 +433,7 @@ mod tests {
             groups: vec![],
             missing_tools: vec![],
             node_binary: None,
+            tpm_manufacturer: None,
             keys_provisioned: Some(true),
             package_managers: vec![],
             clock_synced: None,

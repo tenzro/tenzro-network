@@ -10,6 +10,8 @@
 //!   identity and CRLs for TDX, the VCEK's TCB values for SEV-SNP;
 //! - the workload is not debuggable (TDX debug attribute, SNP policy debug
 //!   bit, an all-zero Nitro PCR0, NVIDIA `dbgstat`), and SNP runs at VMPL 0;
+//! - the platform reports at least the level [`minimums::MINIMUMS`] sets for
+//!   it, which is where the vendors' published fixes are required;
 //! - the report's user data equals exactly what the verifier asked for.
 //!
 //! The last point is how freshness is proven. The verifier issues a nonce
@@ -22,6 +24,7 @@
 //! hardware carries no vendor signature and fails the first check.
 
 pub mod facility;
+pub mod minimums;
 pub mod nonce;
 pub mod transparency;
 
@@ -62,6 +65,9 @@ pub struct VerifyPolicy {
     /// The NVIDIA attestation service's signing keys (a JWKS document).
     /// NVIDIA evidence is refused when this is `None`.
     pub nvidia_jwks: Option<String>,
+    /// The lowest platform levels accepted: [`minimums::MINIMUMS`], or
+    /// [`minimums::NOT_IN_FORCE`] for a block before the rule's epoch.
+    pub minimums: minimums::Minimums,
 }
 
 /// The NVIDIA attestation service key set this process verifies GPU evidence
@@ -114,6 +120,35 @@ impl VerifyPolicy {
             expected_user_data,
             max_age_secs: 600,
             nvidia_jwks: nvidia_jwks_in_force(),
+            minimums: minimums::MINIMUMS,
+        }
+    }
+}
+
+/// Who can physically reach the machine, as far as its evidence says.
+///
+/// Attestation proves which code runs on which chip, not who can open the
+/// case. Whoever can reads and forges the secrets of TDX and SEV-SNP from the
+/// memory bus (Battering RAM, WireTap, TEE.fail), and Intel and AMD place
+/// that outside their threat models. Verification does not refuse on this:
+/// it reports it, so a caller or a routing rule that needs confidentiality
+/// from the operator can require [`HardwareCustody::ProviderDatacentre`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HardwareCustody {
+    /// Nothing in the evidence places the machine in a provider's datacentre,
+    /// so it is taken to be in the operator's own hands. A TDX quote and a
+    /// chip-key (VCEK) SEV-SNP report are always this, wherever they ran.
+    OperatorOwned,
+    /// The evidence is signed by a key the vendor issues only to a cloud
+    /// provider's fleet: an SEV-SNP VLEK, or the AWS Nitro root.
+    ProviderDatacentre,
+}
+
+impl HardwareCustody {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OperatorOwned => "operator_owned",
+            Self::ProviderDatacentre => "provider_datacentre",
         }
     }
 }
@@ -132,8 +167,19 @@ pub struct VerifiedAttestation {
     /// A per-platform identifier: SNP `CHIP_ID`, TDX PPID, Nitro module id,
     /// NVIDIA `ueid`.
     pub platform_id: Vec<u8>,
+    /// Whether the evidence places the machine in a provider's datacentre or
+    /// leaves it in the operator's hands.
+    pub custody: HardwareCustody,
     pub measurements: Vec<Measurement>,
     pub details: BTreeMap<String, String>,
+}
+
+impl VerifiedAttestation {
+    /// Whether the operator can be assumed to hold the hardware, and so to be
+    /// able to attack it physically.
+    pub fn operator_owned(&self) -> bool {
+        self.custody == HardwareCustody::OperatorOwned
+    }
 }
 
 /// Verify `report` against `policy`, dispatching on its vendor.
@@ -149,7 +195,7 @@ pub fn verify_report(
         #[cfg(feature = "aws-nitro")]
         TeeVendor::AwsNitro | TeeVendor::AWSNitro => nitro::verify(report, policy),
         #[cfg(feature = "nvidia-gpu")]
-        TeeVendor::NvidiaGpu => nvidia::verify_composite(report, policy),
+        TeeVendor::NvidiaGpu => nvidia::verify_account_signature(report, policy),
         other => Err(fail(format!("no verifier for {} evidence", other.as_str()))),
     }
 }

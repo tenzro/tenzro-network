@@ -72,12 +72,14 @@ fn rpc_request(method: &str, params: Value) -> Value {
 }
 
 /// Build a JSON-RPC 2.0 request without params.
-/// The public half of a caller-held wallet key and the passkey credential
-/// that holds it. The node never mints a wallet key.
+/// The public half of a caller-held wallet key (ML-DSA-65 and SLH-DSA) and
+/// the passkey credential that holds it. The node never mints a wallet key.
 fn wallet_key_params(seed: u8) -> Value {
-    let key = tenzro_crypto::p256::P256KeyPair::from_secret_bytes(&[seed; 32]).unwrap();
+    use tenzro_crypto::account_signature::AccountSigner as _;
+    let signer = tenzro_crypto::account_signature::testing::TestAccountSigner::with_slh_dsa(seed);
     json!({
-        "public_key": hex::encode(key.public_key_bytes()),
+        "public_key": hex::encode(&signer.public_key().ml_dsa),
+        "slh_dsa_public_key": hex::encode(signer.public_key().slh_dsa.as_ref().unwrap()),
         "credential_id": hex::encode([seed; 16]),
     })
 }
@@ -541,8 +543,8 @@ async fn test_rpc_register_identity_records_nothing_without_its_replication_tx()
     let (base_url, shutdown_tx, handle, _tmp, node) = setup_test_server().await;
     let client = reqwest::Client::new();
 
-    use tenzro_crypto::composite::{HybridSigner as _, SignatureContext};
-    let signer = tenzro_crypto::composite::testing::TestHybridSigner::p256_only(0x32);
+    use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
+    let signer = tenzro_crypto::account_signature::testing::TestAccountSigner::with_slh_dsa(0x32);
     let mut params = wallet_key_params(0x32);
     params["identity_type"] = json!("human");
     params["display_name"] = json!("Test User");
@@ -554,7 +556,7 @@ async fn test_rpc_register_identity_records_nothing_without_its_replication_tx()
         .unwrap();
     params["proof"] = serde_json::to_value(&proof).unwrap();
     let public_key = hex::decode(params["public_key"].as_str().unwrap()).unwrap();
-    let did = tenzro_identity::TenzroDid::from_passkey(&public_key).to_string();
+    let did = tenzro_identity::TenzroDid::from_human_key(&public_key).to_string();
     let resp = rpc_call(
         &client,
         &base_url,
@@ -590,9 +592,10 @@ async fn test_rpc_register_machine_under_a_controller_needs_its_envelope() {
     let (base_url, shutdown_tx, handle, _tmp, node) = setup_test_server().await;
     let client = reqwest::Client::new();
 
-    use tenzro_crypto::composite::{HybridSigner as _, SignatureContext};
+    use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
     let proof_of = |seed: u8| {
-        let signer = tenzro_crypto::composite::testing::TestHybridSigner::p256_only(seed);
+        let signer =
+            tenzro_crypto::account_signature::testing::TestAccountSigner::with_slh_dsa(seed);
         let proof = signer
             .sign(
                 SignatureContext::IdentityRegistration,
@@ -602,13 +605,18 @@ async fn test_rpc_register_machine_under_a_controller_needs_its_envelope() {
         serde_json::to_value(&proof).unwrap()
     };
 
-    let human = wallet_key_params(0x41);
+    let _human = wallet_key_params(0x41);
     let controller = node
         .identity_registry()
         .expect("identity registry")
         .register_human_via_binder(
             vec![0x41; 16],
-            hex::decode(human["public_key"].as_str().unwrap()).unwrap(),
+            {
+                use tenzro_crypto::account_signature::AccountSigner as _;
+                tenzro_crypto::account_signature::testing::TestAccountSigner::with_slh_dsa(0x41)
+                    .public_key()
+                    .clone()
+            },
             "Controller".to_string(),
         )
         .await
@@ -643,8 +651,8 @@ async fn test_rpc_register_machine_under_a_controller_needs_its_envelope() {
 
 /// A registration proof by the test key from `seed`.
 fn registration_proof(seed: u8) -> Value {
-    use tenzro_crypto::composite::{HybridSigner as _, SignatureContext};
-    let signer = tenzro_crypto::composite::testing::TestHybridSigner::p256_only(seed);
+    use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
+    let signer = tenzro_crypto::account_signature::testing::TestAccountSigner::new(seed);
     let proof = signer
         .sign(
             SignatureContext::IdentityRegistration,
@@ -657,13 +665,13 @@ fn registration_proof(seed: u8) -> Value {
 /// A human whose key is the test signer from `seed`, already registered on
 /// `node` as if its registration had replicated; returns its DID.
 async fn register_signing_human(node: &TenzroNode, seed: u8) -> String {
-    use tenzro_crypto::composite::HybridSigner as _;
-    let signer = tenzro_crypto::composite::testing::TestHybridSigner::p256_only(seed);
+    use tenzro_crypto::account_signature::AccountSigner as _;
+    let signer = tenzro_crypto::account_signature::testing::TestAccountSigner::with_slh_dsa(seed);
     node.identity_registry()
         .expect("identity registry")
         .register_human_via_binder(
             vec![seed; 16],
-            signer.public_key().p256.clone(),
+            signer.public_key().clone(),
             format!("Controller {seed}"),
         )
         .await
@@ -675,11 +683,11 @@ async fn register_signing_human(node: &TenzroNode, seed: u8) -> String {
 /// `params` with `did`'s envelope for `method`, signed by the test key from
 /// `seed`, over every field.
 fn with_envelope(mut params: Value, did: &str, method: &str, seed: u8) -> Value {
-    use tenzro_crypto::composite::{HybridSigner as _, SignatureContext};
+    use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
     use tenzro_identity::envelope::{
         TenzroDidEnvelope, canonical_preimage, params_hash, request_binding,
     };
-    let signer = tenzro_crypto::composite::testing::TestHybridSigner::p256_only(seed);
+    let signer = tenzro_crypto::account_signature::testing::TestAccountSigner::new(seed);
     let mut env = TenzroDidEnvelope {
         did: did.to_string(),
         method: method.to_string(),

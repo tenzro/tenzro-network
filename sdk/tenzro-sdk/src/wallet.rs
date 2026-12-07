@@ -10,48 +10,62 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-/// A hardware signer for a Tenzro account. The P-256 key of a TPM, Secure
-/// Enclave or other hardware module names the account; where the same
-/// hardware holds an ML-DSA-65 key and the account enrolled it in state, that
-/// key signs the post-quantum leg. The SDK never holds a private key: this
-/// trait is implemented over the hardware, and it is what lets
+/// The ML-DSA-65 verifying key length, bytes.
+pub const ML_DSA_65_VK_LEN: usize = 1952;
+
+/// The ML-DSA-65 signature length, bytes.
+pub const ML_DSA_65_SIG_LEN: usize = 3309;
+
+/// The SLH-DSA-SHAKE-192s verifying key length, bytes.
+pub const SLH_DSA_VK_LEN: usize = 48;
+
+/// The SLH-DSA-SHAKE-192s signature length, bytes.
+pub const SLH_DSA_SIG_LEN: usize = 16224;
+
+/// A signer for a Tenzro account. The ML-DSA-65 key is the account's sole
+/// authority: it names the account ([`account_address`]) and its signature is
+/// the only one a Tenzro verifier accepts. The key is held in hardware, or
+/// its seed is derived from or sealed to hardware (a TPM, the Secure Enclave,
+/// a passkey's PRF output). Root objects (an identity root and its rotation,
+/// a validator's registration, a release manifest) also carry the SLH-DSA
+/// leg, which a signer with an SLH-DSA key signs on every message. The SDK
+/// never holds a private key: this trait is what lets
 /// `WalletClient::send_self_custody` and `TypedTxClient::send` build the
-/// canonical transaction hash, obtain the composite signature and submit it
-/// via `tenzro_sendRawTransaction`.
+/// canonical transaction hash, obtain the signature and submit it via
+/// `tenzro_sendRawTransaction`.
+///
+/// A signer also holds a P-256 device key for the external protocols that fix
+/// that format ([`AccountSigner::sign_external`]): evidence a hardware key
+/// vouches for, never Tenzro authority.
 #[async_trait]
 // The async_trait expansion already marks the returned future must_use.
 #[allow(clippy::double_must_use)]
-pub trait HybridSigner: Send + Sync {
-    /// The hardware P-256 public key, `x || y`. It derives the account
+pub trait AccountSigner: Send + Sync {
+    /// The ML-DSA-65 verifying key, 1952 bytes. It derives the account
     /// address ([`account_address`]).
-    fn p256_public_key(&self) -> [u8; 64];
+    fn ml_dsa_public_key(&self) -> Vec<u8>;
 
-    /// The hardware ML-DSA-65 verifying key (1952 bytes), when the hardware
-    /// holds one: the account's enrolled key, or the key an `AccountKeys`
-    /// transaction enrolls ([`crate::account_keys::AccountKeysClient`]).
-    fn ml_dsa_public_key(&self) -> Option<Vec<u8>>;
+    /// The SLH-DSA-SHAKE-192s verifying key, 48 bytes, when the signer has
+    /// one. A signer with one signs every message with both legs.
+    fn slh_dsa_public_key(&self) -> Option<Vec<u8>>;
 
-    /// Sign the composite message representative `m_prime` (built by
-    /// [`composite_message_representative`]): the P-256 leg as a prehash
-    /// signature `r || s` over `SHA-256(m_prime)`, and, when the hardware
-    /// holds an ML-DSA-65 key ([`HybridSigner::ml_dsa_public_key`]), the
-    /// ML-DSA-65 leg over
-    /// `m_prime` with the FIPS 204 context string
-    /// [`COMPOSITE_LABEL_MLDSA65_P256`].
-    async fn sign_composite(&self, m_prime: &[u8]) -> SdkResult<([u8; 64], Option<Vec<u8>>)>;
+    /// Sign the message representative `m_prime` (built by
+    /// [`message_representative`]) with ML-DSA-65 under the FIPS 204 context
+    /// string [`LABEL_MLDSA65`]: 3309 bytes.
+    async fn sign_ml_dsa(&self, m_prime: &[u8]) -> SdkResult<Vec<u8>>;
 
-    /// Sign `m_prime` with the ML-DSA-65 key alone, under the same FIPS 204
-    /// context string as [`HybridSigner::sign_composite`]. For statements
-    /// whose P-256 leg is made some other way, so the hardware does not
-    /// prompt for a P-256 signature that would be thrown away. Only called
-    /// when [`HybridSigner::ml_dsa_public_key`] is `Some`.
-    async fn sign_ml_dsa_leg(&self, m_prime: &[u8]) -> SdkResult<Vec<u8>>;
+    /// Sign `m_prime` with SLH-DSA-SHAKE-192s under the FIPS 205 context
+    /// string [`LABEL_SLH_DSA`]: 16224 bytes. Only called when
+    /// [`AccountSigner::slh_dsa_public_key`] is `Some`.
+    async fn sign_slh_dsa(&self, m_prime: &[u8]) -> SdkResult<Vec<u8>>;
 
-    /// Sign `message` with the P-256 key alone: `r || s` over
-    /// `SHA-256(message)`. Statements the node verifies as a plain P-256
-    /// signature (a post-quantum rotation's authority leg, a TEE measurement
-    /// publication) use this.
-    async fn sign_p256(&self, message: &[u8]) -> SdkResult<[u8; 64]>;
+    /// The device's P-256 key, `x || y`, that [`AccountSigner::sign_external`]
+    /// signs with: for external protocols and attestation publications that
+    /// fix that format. It is never account authority.
+    fn external_public_key(&self) -> [u8; 64];
+
+    /// Sign `data` with the device's P-256 key: `r || s` over `SHA-256(data)`.
+    async fn sign_external(&self, data: &[u8]) -> SdkResult<[u8; 64]>;
 }
 
 /// Signature context of a request the account owner signs over RPC.
@@ -65,12 +79,15 @@ pub fn p256_sec1(p256_xy: &[u8; 64]) -> [u8; 65] {
     out
 }
 
-/// Fixed prefix of every composite message representative.
-pub const COMPOSITE_PREFIX: &[u8] = b"CompositeAlgorithmSignatures2025";
+/// Fixed prefix of every message representative.
+pub const SIGNATURE_PREFIX: &[u8] = b"TenzroSignature2026";
 
-/// Composite label for ML-DSA-65 paired with ECDSA P-256, and the FIPS 204
-/// context string the ML-DSA-65 component signs under.
-pub const COMPOSITE_LABEL_MLDSA65_P256: &[u8] = b"COMPSIG-MLDSA65-ECDSA-P256-SHA512";
+/// Label of ML-DSA-65 over a SHA-512 pre-hash: part of the message
+/// representative and the FIPS 204 context of the ML-DSA-65 leg.
+pub const LABEL_MLDSA65: &[u8] = b"TENZRO-MLDSA65-SHA512";
+
+/// FIPS 205 context of the SLH-DSA leg.
+pub const LABEL_SLH_DSA: &[u8] = b"TENZRO-SLHDSA-SHAKE192S-SHA512";
 
 /// Signature context of a ledger transaction.
 pub const TRANSACTION_SIGNATURE_CONTEXT: &[u8] = b"tenzro/tx";
@@ -79,51 +96,114 @@ pub const TRANSACTION_SIGNATURE_CONTEXT: &[u8] = b"tenzro/tx";
 /// transaction's fee.
 pub const FEE_PAYER_SIGNATURE_CONTEXT: &[u8] = b"tenzro/tx/fee-payer";
 
-/// The 32-byte ledger account slot of a hardware P-256 key, identical to
+/// The 32-byte ledger account slot of an ML-DSA-65 key, identical to
 /// `tenzro_crypto::account_slot`:
-/// `SHA-256("tenzro/account" || 0x02 || 0x40 || x || y)[..20]` followed by 12
-/// zero bytes. The address commits to the P-256 key only, so enrolling or
-/// rotating the ML-DSA-65 key never moves an account.
-pub fn account_address(p256_xy: &[u8; 64]) -> [u8; 32] {
+/// `SHA-256("tenzro/account" || 0x03 || vk)[..20]` followed by 12 zero bytes.
+/// The address commits to the ML-DSA-65 key only, so enrolling or replacing
+/// an SLH-DSA key never moves an account.
+pub fn account_address(ml_dsa_vk: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(b"tenzro/account");
-    h.update([2u8, 64u8]);
-    h.update(p256_xy);
+    h.update([3u8]);
+    h.update(ml_dsa_vk);
     let digest = h.finalize();
     let mut slot = [0u8; 32];
     slot[..20].copy_from_slice(&digest[..20]);
     slot
 }
 
-/// The composite message representative both components sign, identical to
-/// `tenzro_crypto::composite::message_representative`:
+/// The message representative both legs sign, identical to
+/// `tenzro_crypto::account_signature::message_representative`:
 /// `Prefix || Label || len(ctx) || ctx || SHA-512(message)`.
-pub fn composite_message_representative(context: &[u8], message: &[u8]) -> Vec<u8> {
+pub fn message_representative(context: &[u8], message: &[u8]) -> Vec<u8> {
     use sha2::{Digest, Sha512};
     let ph = Sha512::digest(message);
-    let mut out = Vec::with_capacity(
-        COMPOSITE_PREFIX.len() + COMPOSITE_LABEL_MLDSA65_P256.len() + 1 + context.len() + 64,
-    );
-    out.extend_from_slice(COMPOSITE_PREFIX);
-    out.extend_from_slice(COMPOSITE_LABEL_MLDSA65_P256);
+    let mut out =
+        Vec::with_capacity(SIGNATURE_PREFIX.len() + LABEL_MLDSA65.len() + 1 + context.len() + 64);
+    out.extend_from_slice(SIGNATURE_PREFIX);
+    out.extend_from_slice(LABEL_MLDSA65);
     out.push(context.len() as u8);
     out.extend_from_slice(context);
     out.extend_from_slice(&ph);
     out
 }
 
-/// The JSON form of a composite signature with a raw P-256 leg:
-/// `{"classical": {"form": "raw", "signature": hex}, "pq": hex}`, `pq`
-/// omitted when the signer has no ML-DSA-65 key enrolled.
-pub fn composite_signature_json(p256_rs: &[u8; 64], ml_dsa: Option<&[u8]>) -> serde_json::Value {
-    let mut sig = serde_json::json!({
-        "classical": { "form": "raw", "signature": hex::encode(p256_rs) },
-    });
-    if let Some(pq) = ml_dsa {
-        sig["pq"] = serde_json::Value::String(hex::encode(pq));
+/// The JSON form of an account signature: `{"ml_dsa": hex}` with
+/// `"slh_dsa": hex` when the account has an SLH-DSA key.
+pub fn account_signature_json(ml_dsa: &[u8], slh_dsa: Option<&[u8]>) -> serde_json::Value {
+    let mut sig = serde_json::json!({ "ml_dsa": hex::encode(ml_dsa) });
+    if let Some(slh) = slh_dsa {
+        sig["slh_dsa"] = serde_json::Value::String(hex::encode(slh));
     }
     sig
+}
+
+/// The signer's ML-DSA-65 key, checked to be 1952 bytes.
+pub fn checked_ml_dsa_key(signer: &dyn AccountSigner) -> SdkResult<Vec<u8>> {
+    let key = signer.ml_dsa_public_key();
+    if key.len() != ML_DSA_65_VK_LEN {
+        return Err(SdkError::InvalidParameter(format!(
+            "an ML-DSA-65 key is {ML_DSA_65_VK_LEN} bytes, the signer gave {}",
+            key.len()
+        )));
+    }
+    Ok(key)
+}
+
+/// The signer's SLH-DSA key checked to be 48 bytes, or
+/// `None` when it has none.
+pub fn checked_slh_dsa_key(signer: &dyn AccountSigner) -> SdkResult<Option<Vec<u8>>> {
+    match signer.slh_dsa_public_key() {
+        Some(key) if key.len() != SLH_DSA_VK_LEN => Err(SdkError::InvalidParameter(format!(
+            "an SLH-DSA-SHAKE-192s key is {SLH_DSA_VK_LEN} bytes, the signer gave {}",
+            key.len()
+        ))),
+        other => Ok(other),
+    }
+}
+
+/// Sign `message` for `context` as the account of `signer`: the ML-DSA-65
+/// signature and, when the signer has an SLH-DSA key, the SLH-DSA leg. Both
+/// legs sign the same message representative. Returns the signature JSON.
+pub async fn sign_account(
+    signer: &dyn AccountSigner,
+    context: &[u8],
+    message: &[u8],
+) -> SdkResult<serde_json::Value> {
+    let (ml_dsa, slh_dsa) = sign_legs(signer, context, message).await?;
+    Ok(account_signature_json(&ml_dsa, slh_dsa.as_deref()))
+}
+
+/// The legs of [`sign_account`]: the ML-DSA-65 signature, and the SLH-DSA
+/// signature when the signer has an SLH-DSA key. Each is checked to be the
+/// length of its scheme.
+pub async fn sign_legs(
+    signer: &dyn AccountSigner,
+    context: &[u8],
+    message: &[u8],
+) -> SdkResult<(Vec<u8>, Option<Vec<u8>>)> {
+    let m_prime = message_representative(context, message);
+    let ml_dsa = signer.sign_ml_dsa(&m_prime).await?;
+    if ml_dsa.len() != ML_DSA_65_SIG_LEN {
+        return Err(SdkError::InvalidParameter(format!(
+            "an ML-DSA-65 signature is {ML_DSA_65_SIG_LEN} bytes, the signer gave {}",
+            ml_dsa.len()
+        )));
+    }
+    let slh_dsa = if checked_slh_dsa_key(signer)?.is_some() {
+        let sig = signer.sign_slh_dsa(&m_prime).await?;
+        if sig.len() != SLH_DSA_SIG_LEN {
+            return Err(SdkError::InvalidParameter(format!(
+                "an SLH-DSA signature is {SLH_DSA_SIG_LEN} bytes, the signer gave {}",
+                sig.len()
+            )));
+        }
+        Some(sig)
+    } else {
+        None
+    };
+    Ok((ml_dsa, slh_dsa))
 }
 
 /// Builds the canonical `Transaction::hash()` preimage for a native TNZO
@@ -274,7 +354,7 @@ impl WalletClient {
         })
     }
 
-    /// Signs a TNZO transfer with a hardware [`HybridSigner`] and submits it
+    /// Signs a TNZO transfer with a hardware [`AccountSigner`] and submits it
     /// via `tenzro_sendRawTransaction`; the node never holds the key.
     ///
     /// The account of the signer's P-256 key is the `from` account. This
@@ -291,7 +371,7 @@ impl WalletClient {
     /// [`Self::send_self_custody_confirmed`] is used with the full address.
     pub async fn send_self_custody(
         &self,
-        signer: &Arc<dyn HybridSigner>,
+        signer: &Arc<dyn AccountSigner>,
         to: Address,
         amount_wei: u128,
     ) -> SdkResult<String> {
@@ -352,12 +432,12 @@ impl WalletClient {
     /// it back; it must match or nothing is signed.
     pub async fn send_self_custody_confirmed(
         &self,
-        signer: &Arc<dyn HybridSigner>,
+        signer: &Arc<dyn AccountSigner>,
         to: Address,
         amount_wei: u128,
         acknowledged_address: Option<&str>,
     ) -> SdkResult<String> {
-        let public_key = signer.p256_public_key();
+        let public_key = checked_ml_dsa_key(signer.as_ref())?;
         let from_arr = account_address(&public_key);
         let from_hex = format!("0x{}", hex::encode(from_arr));
         let assessment = self.assess_recipient(&from_hex, &to).await?;
@@ -399,8 +479,8 @@ impl WalletClient {
             valid_until_ms,
             amount_wei,
         );
-        let m_prime = composite_message_representative(TRANSACTION_SIGNATURE_CONTEXT, &hash);
-        let (p256_sig, ml_dsa_sig) = signer.sign_composite(&m_prime).await?;
+        let signature =
+            sign_account(signer.as_ref(), TRANSACTION_SIGNATURE_CONTEXT, &hash).await?;
 
         self.rpc
             .call(
@@ -416,7 +496,7 @@ impl WalletClient {
                     "timestamp": timestamp_ms,
                     "valid_until": valid_until_ms,
                     "public_key": hex::encode(public_key),
-                    "signature": composite_signature_json(&p256_sig, ml_dsa_sig.as_deref()),
+                    "signature": signature,
                 }),
             )
             .await
@@ -470,16 +550,30 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// Fixed vector shared with `tenzro_crypto::composite` tests, so the
-    /// SDK and the node derive the same account.
+    /// The `account` and `representative` vectors of `sdk/fixtures/signing`,
+    /// shared with `tenzro_crypto`, so the SDK and the node derive the same
+    /// account and the same message representative.
     #[test]
-    fn account_address_matches_the_node_vector() {
-        let slot = account_address(&[7u8; 64]);
-        assert_eq!(
-            hex::encode(&slot[..20]),
-            "625503fe7bf351f5823f2bbdb5e077a0b6548643"
-        );
-        assert_eq!(&slot[20..], &[0u8; 12]);
+    fn account_address_and_representative_match_the_shared_vectors() {
+        let raw = include_str!("../../fixtures/signing/composite.txt");
+        let (mut accounts, mut representatives) = (0, 0);
+        for line in raw.lines().filter(|l| !l.starts_with('#')) {
+            let f: Vec<&str> = line.split('|').collect();
+            match f[0] {
+                "account" => {
+                    let slot = account_address(&hex::decode(f[1]).unwrap());
+                    assert_eq!(hex::encode(slot), f[2]);
+                    accounts += 1;
+                }
+                "representative" => {
+                    let got = message_representative(f[1].as_bytes(), &hex::decode(f[2]).unwrap());
+                    assert_eq!(hex::encode(got), f[3]);
+                    representatives += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(accounts > 0 && representatives > 0);
     }
     /// A signer that records whether it was asked to sign.
     #[derive(Default)]
@@ -488,21 +582,24 @@ mod tests {
     }
 
     #[async_trait]
-    impl HybridSigner for RecordingSigner {
-        fn p256_public_key(&self) -> [u8; 64] {
-            [7; 64]
+    impl AccountSigner for RecordingSigner {
+        fn ml_dsa_public_key(&self) -> Vec<u8> {
+            vec![7; ML_DSA_65_VK_LEN]
         }
-        fn ml_dsa_public_key(&self) -> Option<Vec<u8>> {
+        fn slh_dsa_public_key(&self) -> Option<Vec<u8>> {
             None
         }
-        async fn sign_composite(&self, _m_prime: &[u8]) -> SdkResult<([u8; 64], Option<Vec<u8>>)> {
+        async fn sign_ml_dsa(&self, _m_prime: &[u8]) -> SdkResult<Vec<u8>> {
             self.signed.store(true, Ordering::SeqCst);
-            Ok(([9; 64], None))
+            Ok(vec![9; ML_DSA_65_SIG_LEN])
         }
-        async fn sign_ml_dsa_leg(&self, _m_prime: &[u8]) -> SdkResult<Vec<u8>> {
-            unreachable!("this signer holds no ML-DSA-65 key")
+        async fn sign_slh_dsa(&self, _m_prime: &[u8]) -> SdkResult<Vec<u8>> {
+            unreachable!("this signer holds no SLH-DSA key")
         }
-        async fn sign_p256(&self, _message: &[u8]) -> SdkResult<[u8; 64]> {
+        fn external_public_key(&self) -> [u8; 64] {
+            unreachable!()
+        }
+        async fn sign_external(&self, _data: &[u8]) -> SdkResult<[u8; 64]> {
             unreachable!()
         }
     }
@@ -566,7 +663,7 @@ mod tests {
     ) -> (SdkResult<String>, Vec<serde_json::Value>, bool, String) {
         let unset = serde_json::json!({ "error": { "code": -32601, "message": "not set" } });
         let paid = serde_json::json!({ "transactions": [{
-            "from": format!("0x{}", hex::encode(account_address(&[7u8; 64]))),
+            "from": format!("0x{}", hex::encode(account_address(&[7u8; ML_DSA_65_VK_LEN]))),
             "to": format!("0x{}", hex::encode([3u8; 32])),
         }] });
         let mut all = vec![unset.clone(), unset, paid];
@@ -578,7 +675,7 @@ mod tests {
         let rpc = RpcClient::new(&url, std::time::Duration::from_secs(10), None).unwrap();
         let wallet = WalletClient::new(Arc::new(rpc));
         let recording = Arc::new(RecordingSigner::default());
-        let signer: Arc<dyn HybridSigner> = recording.clone();
+        let signer: Arc<dyn AccountSigner> = recording.clone();
         let out = wallet
             .send_self_custody(&signer, Address::new([3; 32]), 5)
             .await;
@@ -665,5 +762,94 @@ mod tests {
         for bad in ["", "0x", "0x+1", "0x1g", " 0x1", "0x1_0"] {
             assert!(parse_quantity(bad).is_err(), "{bad:?}");
         }
+    }
+}
+
+/// A software signer for tests: a real ML-DSA-65 key and a software P-256
+/// device key, standing in for the hardware.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use ml_dsa::signature::Keypair;
+    use ml_dsa::{B32, EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, SigningKey};
+    use p256::ecdsa::signature::Signer as _;
+
+    /// Signs with the ML-DSA-65 key of `seed` and the P-256 key of `seed`.
+    /// With an SLH-DSA key it reports a fixed 48-byte key and answers with a
+    /// signature of the right length that verifies under nothing, enough for
+    /// tests of wire shape and length checks.
+    pub(crate) struct SoftSigner {
+        ml_dsa: SigningKey<MlDsa65>,
+        external: p256::ecdsa::SigningKey,
+        slh_dsa: bool,
+    }
+
+    impl SoftSigner {
+        pub(crate) fn new(seed: u8) -> Self {
+            Self {
+                ml_dsa: SigningKey::<MlDsa65>::from_seed(&B32::from([seed; 32])),
+                external: p256::ecdsa::SigningKey::from_slice(&[seed; 32]).expect("key"),
+                slh_dsa: false,
+            }
+        }
+
+        pub(crate) fn with_slh_dsa(seed: u8) -> Self {
+            Self {
+                slh_dsa: true,
+                ..Self::new(seed)
+            }
+        }
+    }
+
+    #[async_trait]
+    impl AccountSigner for SoftSigner {
+        fn ml_dsa_public_key(&self) -> Vec<u8> {
+            self.ml_dsa.verifying_key().encode().to_vec()
+        }
+        fn slh_dsa_public_key(&self) -> Option<Vec<u8>> {
+            self.slh_dsa.then(|| vec![5; SLH_DSA_VK_LEN])
+        }
+        async fn sign_ml_dsa(&self, m_prime: &[u8]) -> SdkResult<Vec<u8>> {
+            Ok(self
+                .ml_dsa
+                .expanded_key()
+                .sign_deterministic(m_prime, LABEL_MLDSA65)
+                .expect("context under 256 bytes")
+                .encode()
+                .to_vec())
+        }
+        async fn sign_slh_dsa(&self, _m_prime: &[u8]) -> SdkResult<Vec<u8>> {
+            Ok(vec![6; SLH_DSA_SIG_LEN])
+        }
+        fn external_public_key(&self) -> [u8; 64] {
+            let point = self.external.verifying_key().to_encoded_point(false);
+            point.as_bytes()[1..].try_into().expect("x || y")
+        }
+        async fn sign_external(&self, data: &[u8]) -> SdkResult<[u8; 64]> {
+            let sig: p256::ecdsa::Signature = self.external.sign(data);
+            Ok(sig.to_bytes().into())
+        }
+    }
+
+    /// Whether `sig` is an ML-DSA-65 signature by `vk` over `m_prime` under
+    /// [`LABEL_MLDSA65`].
+    pub(crate) fn ml_dsa_verifies(vk: &[u8], m_prime: &[u8], sig: &[u8]) -> bool {
+        if vk.len() != ML_DSA_65_VK_LEN || sig.len() != ML_DSA_65_SIG_LEN {
+            return false;
+        }
+        let mut vk_arr: EncodedVerifyingKey<MlDsa65> = Default::default();
+        let dst: &mut [u8] = vk_arr.as_mut();
+        dst.copy_from_slice(vk);
+        let mut sig_arr: EncodedSignature<MlDsa65> = Default::default();
+        let dst: &mut [u8] = sig_arr.as_mut();
+        dst.copy_from_slice(sig);
+        let Some(sig) = Signature::<MlDsa65>::decode(&sig_arr) else {
+            return false;
+        };
+        ml_dsa::VerifyingKey::<MlDsa65>::decode(&vk_arr).verify_with_context(
+            m_prime,
+            LABEL_MLDSA65,
+            &sig,
+        )
     }
 }

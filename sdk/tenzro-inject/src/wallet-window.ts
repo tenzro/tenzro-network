@@ -3,7 +3,7 @@
  *
  * Every request that needs the user's authority runs in the open wallet
  * (default https://wallet.tenzro.com), on its own origin, where the user's
- * passkey signs it. The page opens the window, sends one request, and gets
+ * account key signs it. The page opens the window, sends one request, and gets
  * the answer by postMessage (protocol `tenzro-wallet/popup/v1`). The wallet
  * sees the page's real origin and shows it to the user; both sides check
  * origins exactly. The extension is never in this path and holds nothing.

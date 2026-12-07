@@ -277,10 +277,6 @@ reentry_cooldown_epochs = 4
 "inference.optimistic.penalty_payment_bps" = 200000
 "inference.optimistic.penalty_floor_micro_usd" = 100000
 
-# Post-quantum from block 0.
-# Stored records (receipts, billing, SLA answers, availability attestations)
-# carry hybrid Ed25519 / ML-DSA-65 session signatures from the first block.
-"session.hybrid_records_from_ms" = 0
 # Beacon contributions commit to a hardware-derived secret and reveal it; the
 # mix takes it beside the VRF output.
 "beacon.commit_reveal.status" = 0
@@ -289,9 +285,6 @@ reentry_cooldown_epochs = 4
 # endpoint records to the machine's ML-DSA key from the first record.
 "staking.validator_signature_schemes" = 3
 "staking.validator_machine_identity.status" = 0
-# An account that enrolls an ML-DSA-65 key requires that leg of every key
-# acting for it from then on.
-"accounts.ml_dsa_leg_on_enrolment.status" = 0
 # Key exchange between endpoints is X25519MLKEM768 only in every build; no
 # parameter turns it off. The hardware root stays classical: TPM attestation
 # keys are ECDSA P-256, and no TPM in the field implements the ML-DSA objects
@@ -673,7 +666,7 @@ bridge_outflow = [
 # The finality program (RISC Zero image id) whose wrapped proofs the chain
 # accepts: the guest as RISC Zero's guest-builder container builds it, which the
 # prover embeds; `tenzro-finality-prover image-id` prints the same id anywhere.
-finality_program = "b55ad0d5b678ab4fda264abd31db0ccc779af98e367eede3feb18ceb6c2eae9d"
+finality_program = "dcf2a7c17cea8b4ecabc0424d6ced829b8c3b3070843bd78f4a6d58e3e6aaee4"
 
 # Bridge routes the network starts with. Chain selectors are written as
 # strings, since TOML integers stop at 2^63 - 1. Every route below is a

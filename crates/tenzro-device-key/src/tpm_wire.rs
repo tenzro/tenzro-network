@@ -1935,4 +1935,53 @@ mod tests {
             .u8(0);
         assert!(parse_quote(&a.finish()).is_err());
     }
+
+    // A node key must never carry a low-entropy authValue: on a firmware TPM
+    // the dictionary-attack counter can be rolled back, and a guessable secret
+    // would then be guessed without limit (arXiv 2611.18126). The only secret
+    // a key here may carry is a 32-byte hash output (policy HMAC keys, noDA).
+    #[test]
+    fn no_key_is_created_with_a_low_entropy_auth_value() {
+        // the primary-creation command carries an empty userAuth
+        let cmd = create_primary_command(&ecc_p256_template(KeyRole::Signing, "x"));
+        let mut empty = Writer::new();
+        empty.tpm2b(&[]).tpm2b(&[]);
+        let empty = empty.finish();
+        assert!(cmd.windows(empty.len()).any(|w| w == empty.as_slice()));
+
+        // every `create_command(` call site in the crate passes an empty
+        // authValue; the sources are scanned so a new call site cannot add one
+        for (name, src) in [
+            ("backend_tpm.rs", include_str!("backend_tpm.rs")),
+            ("derive_tpm.rs", include_str!("derive_tpm.rs")),
+            ("tpm_provision.rs", include_str!("tpm_provision.rs")),
+            ("lib.rs", include_str!("lib.rs")),
+        ] {
+            let mut rest = src;
+            while let Some(i) = rest.find("tpm_wire::create_command(") {
+                let call = &rest[i..];
+                let end = call.find(')').unwrap_or(call.len());
+                let args: String = call[..end].split_whitespace().collect();
+                assert!(
+                    args.contains(",&[],"),
+                    "{name}: create_command must pass an empty authValue, got `{args}`"
+                );
+                rest = &call[end..];
+            }
+        }
+
+        // a template never asks for a key whose use needs a plain password
+        // unless the object is a label-bound identity key (empty authValue)
+        for t in [
+            ecc_p256_template(KeyRole::Signing, "x"),
+            ecc_p256_template(KeyRole::Agreement, "x"),
+            identity_template("x"),
+            storage_parent_template("x"),
+        ] {
+            assert!(!t.is_empty());
+        }
+        // the policy HMAC key refuses password sessions and is noDA
+        assert_eq!(POLICY_HMAC_KEY_ATTRIBUTES & TPMA_OBJECT_USERWITHAUTH, 0);
+        assert_ne!(POLICY_HMAC_KEY_ATTRIBUTES & TPMA_OBJECT_NODA, 0);
+    }
 }

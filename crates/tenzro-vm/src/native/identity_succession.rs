@@ -90,7 +90,7 @@ pub fn authorize(state: &dyn VmState, op: &IdentitySuccessionOp, now_ms: i64) ->
             "{successor} is not a root and cannot succeed one"
         )));
     };
-    if network_param(state, SUCCESSOR_HUMAN_ONLY_PARAM) != 0 && kind != RootKind::Passkey {
+    if network_param(state, SUCCESSOR_HUMAN_ONLY_PARAM) != 0 && kind != RootKind::Human {
         return Err(refuse(format!(
             "{successor} is not a human identity; a successor is a human root"
         )));

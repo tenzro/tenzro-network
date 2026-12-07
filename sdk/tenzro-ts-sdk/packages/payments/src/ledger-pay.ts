@@ -15,8 +15,8 @@
  * with its code, a quote none of whose accepted assets can settle is
  * refused, and a receipt the two endpoints disagree on is refused.
  */
-import type { RpcClient, HybridSigner } from "@tenzro/core";
-import { accountAddress, compositeMessageRepresentative, compositeSignatureJson, stringifyExact } from "@tenzro/core";
+import type { RpcClient, AccountSigner } from "@tenzro/core";
+import { accountAddress, messageRepresentative, accountSignatureJson, stringifyExact } from "@tenzro/core";
 import { PAYMENT_AUTHORIZATION_CONTEXT } from "./web/fetch";
 
 /** Why a payment step was refused. */
@@ -384,7 +384,7 @@ export class MemoryChargeStore implements ChargeStore {
 /** Options for {@link LedgerPayments.pay}. */
 export interface PayOptions {
   /** The payer's hardware or passkey signer; the SDK never takes a raw key. */
-  signer: HybridSigner;
+  signer: AccountSigner;
   /** The caller's key for this payment; every retry with it settles once. */
   idempotencyKey: string;
   /** The account paid from (32 bytes of hex), when not the one the signer's key names. */
@@ -449,7 +449,7 @@ export class LedgerPayments {
    * idempotency key looks the payment up first and never pays twice.
    */
   async pay(q: LedgerQuote, o: PayOptions): Promise<LedgerReceipt> {
-    const payer = o.account ? bytes32(o.account, "account") : await accountAddress(o.signer.p256PublicKey());
+    const payer = o.account ? bytes32(o.account, "account") : await accountAddress(o.signer.mlDsaPublicKey());
     const payee = bytes32(q.payee, "payee");
     const id = await paymentId(o.idempotencyKey, payer, payee, q.requestDigest);
     const expected = {
@@ -475,7 +475,7 @@ export class LedgerPayments {
       usdE6: q.usdE6,
       resellers: q.resellers,
     });
-    const [p256, pq] = await o.signer.signComposite(await compositeMessageRepresentative(PAYMENT_AUTHORIZATION_CONTEXT, message));
+    const legs = await o.signer.signAccount(await messageRepresentative(PAYMENT_AUTHORIZATION_CONTEXT, message));
     const params = {
       payee: hex(payee),
       amount: q.chosen.amount.toString(),
@@ -483,8 +483,8 @@ export class LedgerPayments {
         payer: hex(payer),
         payment_id: id,
         authorization: {
-          public_key: hex(o.signer.p256PublicKey()),
-          signature: compositeSignatureJson(p256, pq),
+          public_key: hex(o.signer.mlDsaPublicKey()),
+          signature: accountSignatureJson(legs),
           max_amount: q.chosen.amount.toString(),
           asset: q.chosen.asset,
           binding: {

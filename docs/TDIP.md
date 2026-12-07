@@ -6,7 +6,7 @@
 **Authors:** Tenzro Network Contributors
 **Created:** March 19, 2026
 **Last Updated:** March 19, 2026
-**Platform:** Tenzro Network (DAG BFT with post-quantum checkpoint certificates, hybrid post-quantum signatures)
+**Platform:** Tenzro Network (DAG BFT with post-quantum checkpoint certificates, ML-DSA-65 signatures)
 
 ---
 
@@ -289,19 +289,19 @@ pub struct DelegationEntry {
 
 A delegated agent's authority is its consensus Terms and nothing else: the scope, per-transaction and per-period limits, counterparties, chains, payment protocols and expiry its root (a human passkey or a machine TPM / Secure Enclave key) approved with `SetAgentTerms`. Every payment entry point (the payment gateway behind x402, MPP and the HTTP 402 gates, AP2 mandate pairs, ACP checkout, paid registry invocations, intent-routed inference, template agent steps) asks the same check over chain state, `check_agent_payment`: the agent must be live (not paused, quarantined or revoked), bonded as its Terms require, and within them. Spend is counted in consensus state by the agent's `AgentAct` transactions, so every node sees the same running totals. A DID with no Terms is not a delegated agent and pays under its own key; an agent DID with no Terms has no authority at all.
 
-**Roots.** An agent has exactly one root, and its DID derives from it: `did:tenzro:machine:{root_id}:{id}`, with `root_id` the root's own identifier. A root is a human (`did:tenzro:human:{id}`, derived from a passkey) or an autonomous machine (`did:tenzro:machine:{id}`, derived from its TPM or Secure Enclave P-256 key and registered on chain with `RegisterIdentity`). A delegated machine or agent roots nothing. The Terms record on chain carries `root` (`passkey` or `machine`).
+**Roots.** An agent has exactly one root, and its DID derives from it: `did:tenzro:machine:{root_id}:{id}`, with `root_id` the root's own identifier. A root is a human (`did:tenzro:human:{id}`, derived from its ML-DSA-65 key, which a passkey unlocks) or an autonomous machine (`did:tenzro:machine:{id}`, derived from its ML-DSA-65 machine key, held by or sealed to its TPM or Secure Enclave, and registered on chain with `RegisterIdentity`). A delegated machine or agent roots nothing. The Terms record on chain carries `root` (`passkey` or `machine`).
 
-Every approval a root gives (creating, changing or revoking an agent's Terms, a step-up) is one custody challenge digest, `SHA-256("tenzro/custody-challenge/v2" || chain_id || len-prefixed account, operation, target || nonce)`, where `chain_id` is the network's chain id as 8 bytes big-endian (genesis records it in state, and the VM checks every approval against it, so an approval signed on one network is refused on every other), signed as a composite under the account-owner context, and validators check it with one function, `verify_root_approval`:
+Every approval a root gives (creating, changing or revoking an agent's Terms, a step-up) is one custody challenge digest, `SHA-256("tenzro/custody-challenge/v2" || chain_id || len-prefixed account, operation, target || nonce)`, where `chain_id` is the network's chain id as 8 bytes big-endian (genesis records it in state, and the VM checks every approval against it, so an approval signed on one network is refused on every other), signed with ML-DSA-65 under the account-owner context, and validators check it with one function, `verify_root_approval`:
 
-- For a human root, the key is any passkey a keystore of the root's identity links (any linked device, from any wallet provider, verified for the relying party the keystore records for it), unless that wallet requires two passkeys; before the identity has a keystore on chain, only the passkey its DID derives from. For a machine root it is the key its on-chain registration binds, and the registration must be live (a revoked machine identity approves nothing).
-- A human root signs with a passkey (WebAuthn form, user verification required, challenge `base64url(SHA-256(M'))`); a machine root signs with its TPM or Secure Enclave (raw form, `r || s` over `SHA-256(M')`).
-- The ML-DSA-65 key comes from chain state, never from the approval. The ML-DSA-65 leg is mandatory (an account with no key enrolled signs nothing until it enrols one), so the P-256 leg alone cannot pass.
+- For a human root, the key is any ML-DSA-65 key a keystore of the root's identity links (any linked device), unless that wallet requires two; before the identity has a keystore on chain, only the key its DID derives from. For a machine root it is the key its on-chain registration binds, and the registration must be live (a revoked machine identity approves nothing).
+- Both kinds of root sign the digest with ML-DSA-65 under the account-owner context: a human's key is derived in the browser from the passkey (WebAuthn PRF), a machine's is its hardware-held machine key. A WebAuthn assertion is not an approval.
+- The public key comes from chain state, never from the approval. Once an SLH-DSA-SHAKE-192s key is enrolled for the root's key its leg is mandatory; a change of an identity root's own keys always needs it.
 
 A machine cannot approve Terms for another machine's agent: the approving key must be the one the controller DID derives from and is registered with. Pausing, quarantining, lifting and revoking an agent are transactions sent from the root's own account (the account the root's identity is registered with), so a machine root does them with its hardware-signed transactions.
 
 Once the root pause is live (`feature.root_pause.activation_epoch`, dormant until a vote sets it), a root stops every agent it delegated with one pause that names the root itself as both agent and controller, sent from the wallet the root is registered with (`tenzro agent pause` with the root's DID). One record is written whatever the number of agents; each agent's actions and payments are refused while it runs, and its bond stays. It ends at its `until` time, and a later pause with an earlier time lifts it. Grants the agents already hold on other chains are not voided by it and run to their expiry; revoking the root is the step that voids them.
 
-On the node, `tenzro_createCustodyChallenge` (`delegate_agent`, `update_agent_terms`, `revoke_identity`) accepts either root and names the account the approval covers: a human's smart account, or for a machine root the account its hardware key names. A machine root then passes `authorization` = `{challenge_id, signature}`, the composite JSON its hardware produced over `challenge_hex` under the account-owner context (`tenzro agent delegation sign` in the CLI; `machine_root_authorization` and `machine_root_step_up` in the Rust SDK; `machineRootAuthorization` and `machineRootStepUp` in the TypeScript SDK). The node verifies it exactly as validators do before it submits the Terms. Which roots an application accepts is that application's policy, not a chain rule.
+On the node, `tenzro_createCustodyChallenge` (`delegate_agent`, `update_agent_terms`, `revoke_identity`) accepts either root and names the account the approval covers: a human's smart account, or for a machine root the account its hardware key names. A machine root then passes `authorization` = `{challenge_id, signature}`, the account-signature JSON its machine key produced over `challenge_hex` under the account-owner context (`tenzro agent delegation sign` in the CLI; `machine_root_authorization` and `machine_root_step_up` in the Rust SDK; `machineRootAuthorization` and `machineRootStepUp` in the TypeScript SDK). The node verifies it exactly as validators do before it submits the Terms. Which roots an application accepts is that application's policy, not a chain rule.
 
 No node keeps a second authority store: there are no node-side spending policies, delegation-scope setters, mandate stores, or DID-to-wallet indexes beside the identity record. `tenzro_getAgentTerms` reads an agent's full Terms, its root kind (passkey or machine), its status, and its spend today and this hour against each limit from consensus.
 
@@ -340,7 +340,7 @@ The VM keeps the day's and the hour's spend and action counts in chain state, so
 | `step_up_above` | One moving more than this many wei |
 | `step_up_new_counterparty` | The first payment to a counterparty the agent has not paid before |
 
-`tenzro_agentAct` refuses a held action with error data `step_up`: the custody challenge for `agent_step_up` (`account`, `nonce`, `target` = the action digest, `chain_id`, `challenge_hex`, the digest a TPM or Secure Enclave signs under the account-owner context, and `webauthn_challenge`, what a passkey signs). The agent sends the same action again with `step_up` = `{account, nonce, root_public_key}` (hex) and `signature`, the root's composite signature. The VM checks it with `verify_root_approval` (section 6.5). An approval covers exactly one action, since the digest includes the action nonce, and it never lifts a hard limit.
+`tenzro_agentAct` refuses a held action with error data `step_up`: the custody challenge for `agent_step_up` (`account`, `nonce`, `target` = the action digest, `chain_id`, `challenge_hex`, the digest the root's ML-DSA-65 key signs under the account-owner context). The agent sends the same action again with `step_up` = `{account, nonce, root_public_key}` (hex) and `signature`, the root's account signature. The VM checks it with `verify_root_approval` (section 6.5). An approval covers exactly one action, since the digest includes the action nonce, and it never lifts a hard limit.
 
 **Typed actions only.** Everything a delegated agent asks a node to do is a typed proposal (an operation, and the model it names) that the scope check validates against the terms before anything runs:
 
@@ -377,7 +377,7 @@ Certifications, ratings and KYC are not stored on the identity. They are W3C VC 
 ```rust
 pub struct PublicKeyInfo {
     pub key_id: String,
-    pub key_type: String,           // "Ed25519", "Secp256k1"
+    pub key_type: String,           // "ML-KEM-768", or "Secp256k1" for an EVM account key
     pub public_key: Vec<u8>,
     pub purposes: Vec<KeyPurpose>,
 }
@@ -397,10 +397,10 @@ pub struct PublicKeyInfo {
 
 | Algorithm | Key Type | Use |
 |-----------|----------|-----|
-| ML-DSA-65 (FIPS 204) | `MlDsa65VerificationKey2026` | Signing, authentication; preferred |
-| Ed25519 | `Ed25519VerificationKey2020` | Signing, authentication |
-| Secp256k1 | `EcdsaSecp256k1VerificationKey2019` | EVM compatibility |
-| X25519 | `X25519KeyAgreementKey2020` | Key agreement |
+| ML-DSA-65 (FIPS 204) | `MlDsa65VerificationKey2026` | Signing, authentication |
+| SLH-DSA-SHAKE-192s (FIPS 205) | `SlhDsaShake192sVerificationKey2026` | Second key of an identity root |
+| Secp256k1 | `EcdsaSecp256k1VerificationKey2019` | EVM account key (external format) |
+| ML-KEM-768 with X25519 | key agreement | Hybrid key agreement |
 
 ---
 
@@ -408,35 +408,32 @@ pub struct PublicKeyInfo {
 
 ### 9.1 W3C DID Document Export
 
-Every TDIP identity can be exported as a W3C DID Document. An identity that
-holds an ML-DSA-65 key publishes it as a `MlDsa65VerificationKey2026` method
-(`#pq-key-1`, `publicKeyMultibase` base58btc) and the document lists it ahead
-of the classical methods, in `verificationMethod` and in the `authentication`
-and `assertionMethod` relationships, so a verifier that takes the first method
-it understands takes the post-quantum one. `DidDocument::
-preferred_authentication_method` returns it.
+Every TDIP identity can be exported as a W3C DID Document. An identity
+publishes its ML-DSA-65 key as a `MlDsa65VerificationKey2026` method
+(`#pq-key-1`, `publicKeyMultibase` base58btc), and its SLH-DSA-SHAKE-192s key,
+when it has one, as a `SlhDsaShake192sVerificationKey2026` method, in
+`verificationMethod` and in the `authentication` and `assertionMethod`
+relationships. `DidDocument::preferred_authentication_method` returns the
+ML-DSA-65 method.
 
-KERI key event logs take ML-DSA-65 signing keys by default: a log made with
-`KeyEventLog::new` refuses Ed25519 keys at inception and rotation, and
-signatures on its events are ML-DSA-65 under the context
-`tenzro/keri/event/ml-dsa-65`. `KeyEventLog::interoperating` also takes
-Ed25519 keys, for logs that third-party KERI verifiers resolve. An example
-document with a classical method follows:
+KERI key event logs take ML-DSA-65 signing keys only: an Ed25519 key, alone
+or beside an ML-DSA-65 key, makes an event invalid, and signatures on events
+are ML-DSA-65 under the context `tenzro/keri/event/ml-dsa-65`. An example
+document follows:
 
 ```json
 {
   "@context": [
     "https://www.w3.org/ns/did/v1",
-    "https://w3id.org/security/suites/ed25519-2020/v1",
     "https://tenzro.com/ns/identity/v1"
   ],
   "id": "did:tenzro:human:550e8400-e29b-41d4-a716-446655440000",
   "verificationMethod": [
     {
       "id": "did:tenzro:human:550e8400...#key-1",
-      "type": "Ed25519VerificationKey2020",
+      "type": "MlDsa65VerificationKey2026",
       "controller": "did:tenzro:human:550e8400...",
-      "publicKeyMultibase": "z6MkhaXgBZDvotDkL..."
+      "publicKeyMultibase": "z..."
     }
   ],
   "authentication": ["did:tenzro:human:550e8400...#key-1"],
@@ -529,8 +526,8 @@ Every TDIP identity is automatically provisioned with a wallet bound to the iden
 
 | Property | Value |
 |----------|-------|
-| Signing key | P-256 key held in a passkey (human) or a TPM 2.0 / Secure Enclave (machine) |
-| Post-quantum key | Hardware ML-DSA-65 verifying key; an identity whose hardware has none is not registered |
+| Signing key | ML-DSA-65 key: derived in the browser from a passkey (human) or held by or sealed to a TPM 2.0 / Secure Enclave (machine) |
+| Second key | SLH-DSA-SHAKE-192s verifying key for an identity root; optional for other accounts |
 | Key shares | None: the key never leaves the device and the network holds no part of it |
 | Recovery | Any linked passkey, or the account's recovery signers after a wait during which the recovery can be cancelled; never a stored share |
 
@@ -540,10 +537,9 @@ Every TDIP identity is automatically provisioned with a wallet bound to the iden
 pub struct WalletBinding {
     pub wallet_id: String,
     pub address: Address,
-    /// P-256 public key, x || y (64 bytes): the passkey or TPM / Secure Enclave key.
-    pub public_key: Vec<u8>,
-    /// Hardware ML-DSA-65 verifying key. `RegisterIdentity` is refused when it is empty.
-    pub pq_verifying_key: Vec<u8>,
+    /// The wallet's key: the holder's ML-DSA-65 key and, when it has one,
+    /// its SLH-DSA key.
+    pub public_key: AccountPublicKey,
 }
 ```
 
@@ -597,7 +593,7 @@ TDIP identities can have registrations on multiple chains:
 |-------|-----------|
 | Tenzro (TDIP) | Native registration |
 | EVM (ERC-8004) | The node mirrors machine registrations into the `IdentityRegistry` contract on Tenzro's EVM (`erc8004_mirror.rs`) |
-| Solana | The Tenzro registrar program registers the agent in `agent_registry_8004` on behalf of a P-256 key (`erc8004_svm_registrar.rs`) |
+| Solana | The Tenzro registrar program registers the agent in `agent_registry_8004` on behalf of a P-256 key, the Solana program's external verification format (`erc8004_svm_registrar.rs`) |
 
 -------|-------------|------|
 | Tenzro (TDIP) | Always, native | TNZO fee |
@@ -835,7 +831,7 @@ replayed later against a machine that has since changed hands.
 ## Identity key history
 
 An identity signs what it issues (delegations, batch roots, receipts) with an
-Ed25519 and an ML-DSA-65 key. The chain records every such key with a version
+ML-DSA-65 key. The chain records every such key with a version
 that rises by one and the block time it took effect, so a verifier judges a
 record by the key that was in force when the record was made, and a rotation
 does not invalidate what was signed before it.
@@ -846,12 +842,12 @@ agent's terms name, or the root a delegated machine's DID is derived under):
 
 | Change | Effect | Log |
 |---|---|---|
-| `update` | records the next key (`version`, `ed25519`, `ml_dsa`) and, optionally, `next_commitment` | `IdentityKeyUpdated` |
+| `update` | records the next key (`version`, `ml_dsa`) and, optionally, `next_commitment` | `IdentityKeyUpdated` |
 | `compromised` | declares the key of `version` compromised from this block on; it vouches for nothing made afterwards | `IdentityKeyCompromised` |
 | `revoke_delegation` | records that the identity revoked the delegation `delegation_id`; it vouches for nothing made afterwards | `IdentityDelegationRevoked` |
 
-**Pre-rotation.** `next_commitment` is `SHA-256("tenzro/identity/next-key/v1" ‖
-ed25519 ‖ len(ml_dsa) ‖ ml_dsa)` of the key that will replace the one being
+**Pre-rotation.** `next_commitment` is `SHA-256("tenzro/identity/next-key/v2" ‖
+len(ml_dsa) ‖ ml_dsa)` of the key that will replace the one being
 recorded. While the key in force carries a commitment, the next update must
 reveal exactly the committed key or it is refused. A commitment is a hash, so
 it still decides the successor when the key in force is broken. One case
@@ -892,7 +888,7 @@ with evidence the chain checks itself:
   key)`, for the relying party that origin names, whose attestation chains
   to a root governance set with the `WebauthnRootsSet` policy, for a
   credential that cannot sync (not backup eligible), made with user
-  verification, whose key is the controller key and is held in hardware.
+  verification, whose key is the controller key and is held in hardware (unverified against the ML-DSA-65 key model).
 
 Delegated identities answer to the root they are derived under, which is
 itself held to this rule. Institutions are not changed by it. Until the vote,
@@ -1114,7 +1110,7 @@ State about *who* is filed under the identity, not the machine hosting it:
 | `identities/<did>/devices/` | bound devices |
 | `identities/<did>/chat-history/` | conversation transcripts |
 | `identities/<did>/passkey/` | passkey companion material |
-| `identities/<did>/hybrid_key.json` | that identity's sealed hybrid key |
+| `identities/<did>/hybrid_key.json` | that identity's sealed key |
 
 A machine hosts identities; it does not own them. Chat history and passkey
 material filed at machine level answer "what happened on this box", which is

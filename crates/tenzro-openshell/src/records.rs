@@ -12,8 +12,8 @@
 //! A log given a directory ([`RecordLog::with_export_dir`]) also appends
 //! every entry, as it is signed, to `<session id hex>.jsonl` there (one
 //! `SignedAuditEntry` JSON per line) and writes `identity.json`: the
-//! hardware identity the session keys sign for (`p256`, and `pq` when it
-//! holds an ML-DSA-65 key) and `hybrid_records_from_ms`. That directory is
+//! identity the session keys sign for (`ml_dsa`, and `slh_dsa` when it
+//! holds an SLH-DSA key). That directory is
 //! what a verifier reads; nothing in it is secret.
 
 use std::collections::HashMap;
@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use tenzro_crypto::batch::{RecordSignature, RecordSigner};
-use tenzro_crypto::composite::CompositePublicKey;
+use tenzro_crypto::account_signature::AccountPublicKey;
 use tenzro_types::agent_audit::{
     ActionKind, ActionOutcome, AuditEntry, Digest32, Mmr, SignedAuditEntry, ToolCallFacts,
 };
@@ -78,7 +78,7 @@ impl RecordLog {
     }
 
     /// The hardware identity the session keys sign for.
-    pub fn identity(&self) -> &CompositePublicKey {
+    pub fn identity(&self) -> &AccountPublicKey {
         self.signer.identity()
     }
 
@@ -121,10 +121,8 @@ impl RecordLog {
     pub fn with_export_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Result<Self, String> {
         let dir = dir.into();
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let mut identity =
+        let identity =
             serde_json::to_value(self.signer.identity()).map_err(|e| e.to_string())?;
-        identity["hybrid_records_from_ms"] =
-            tenzro_crypto::session::hybrid_records_from_ms().into();
         let path = dir.join("identity.json");
         std::fs::write(&path, identity.to_string())
             .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -211,7 +209,7 @@ impl RecordLog {
 /// certified, numbered from 0 without gaps, and chained to the one before.
 /// Returns the decoded entries.
 pub fn verify_session(
-    identity: &CompositePublicKey,
+    identity: &AccountPublicKey,
     entries: &[SignedAuditEntry],
 ) -> Result<Vec<AuditEntry>, String> {
     let mut prev = [0u8; 32];
@@ -221,7 +219,7 @@ pub fn verify_session(
         let signature: RecordSignature =
             serde_json::from_slice(&signed.signature).map_err(|e| e.to_string())?;
         signature
-            .verify_record_at(identity, &signed.body, entry.at_ms)
+            .verify(identity, &signed.body, entry.at_ms)
             .map_err(|e| format!("entry {i}: {e}"))?;
         if entry.seq != i as u64 {
             return Err(format!("entry {i} is numbered {}", entry.seq));
@@ -243,10 +241,10 @@ pub fn allowed(outcome: &ActionOutcome) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
 
     fn log() -> RecordLog {
-        let identity = Arc::new(TestHybridSigner::p256_only(7));
+        let identity = Arc::new(TestAccountSigner::new(7));
         let signer = tenzro_crypto::batch::ImmediateRecordSigner::new(identity);
         RecordLog::new(Arc::new(signer), Some("tee:tpm:ab".into()))
     }
@@ -317,7 +315,7 @@ mod tests {
             &std::fs::read_to_string(dir.path().join("identity.json")).unwrap(),
         )
         .unwrap();
-        let identity: CompositePublicKey = serde_json::from_value(identity).unwrap();
+        let identity: AccountPublicKey = serde_json::from_value(identity).unwrap();
         assert_eq!(verify_session(&identity, &entries).unwrap().len(), 2);
     }
 
@@ -325,8 +323,8 @@ mod tests {
     fn another_identity_does_not_verify() {
         let log = log();
         decide(&log, "a");
-        let other = TestHybridSigner::p256_only(8);
-        use tenzro_crypto::composite::HybridSigner;
+        let other = TestAccountSigner::new(8);
+        use tenzro_crypto::account_signature::AccountSigner;
         assert!(verify_session(other.public_key(), &log.entries("sb")).is_err());
     }
 

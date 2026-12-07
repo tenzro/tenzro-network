@@ -959,8 +959,8 @@ pub(crate) fn sign_with_machine_key(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tenzro_crypto::composite::HybridSigner as _;
-    use tenzro_crypto::testing::TestHybridSigner;
+    use tenzro_crypto::account_signature::AccountSigner as _;
+    use tenzro_crypto::testing::TestAccountSigner;
 
     const PUBLISHED: &str = "https://agents.example.org/a2a";
 
@@ -1143,8 +1143,8 @@ mod tests {
     }
 
     /// The `kid` of `key`'s machine: its DID's hardware key.
-    fn kid_of(key: &TestHybridSigner) -> String {
-        let sec1 = [&[0x04][..], &key.public_key().p256].concat();
+    fn kid_of(key: &TestAccountSigner) -> String {
+        let sec1 = [&[0x04][..], key.external_public_key()].concat();
         format!(
             "{}#hardware-key",
             tenzro_types::did_derivation::machine_did(&sec1)
@@ -1152,16 +1152,16 @@ mod tests {
     }
 
     /// Sign an ES256 card with a software key under its own machine's `kid`.
-    fn sign_card(card: &AgentCard, key: &TestHybridSigner) -> Value {
+    fn sign_card(card: &AgentCard, key: &TestAccountSigner) -> Value {
         sign_card_as(card, key, &kid_of(key))
     }
 
     /// Sign an ES256 card with a software key, naming `kid` as the signer.
-    fn sign_card_as(card: &AgentCard, key: &TestHybridSigner, kid: &str) -> Value {
+    fn sign_card_as(card: &AgentCard, key: &TestAccountSigner, kid: &str) -> Value {
         let mut unsigned = card.clone();
         unsigned.signatures.clear();
         let value = serde_json::to_value(&unsigned).unwrap();
-        let protected = es256_protected_header(kid, &key.public_key().p256);
+        let protected = es256_protected_header(kid, key.external_public_key());
         let input = signing_input(&protected, &value).unwrap();
         let sig = key.sign_external(input.as_bytes()).unwrap();
         unsigned.signatures.push(AgentCardSignature {
@@ -1171,8 +1171,8 @@ mod tests {
         serde_json::to_value(&unsigned).unwrap()
     }
 
-    fn key(seed: u8) -> TestHybridSigner {
-        TestHybridSigner::p256_only(seed)
+    fn key(seed: u8) -> TestAccountSigner {
+        TestAccountSigner::new(seed)
     }
 
     #[test]
@@ -1225,7 +1225,7 @@ mod tests {
         assert_eq!(verified[0].kid, kid_of(&k));
         assert_eq!(
             verified[0].public_key_hex,
-            hex::encode(&k.public_key().p256)
+            hex::encode(k.external_public_key())
         );
     }
 

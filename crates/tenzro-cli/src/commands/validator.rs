@@ -120,10 +120,14 @@ pub struct ValidatorRegisterCmd {
     #[arg(long)]
     ml_dsa_public_key: String,
 
-    /// 65-byte uncompressed P-256 key, the classical half of the same
-    /// composite key (hex)
+    /// 48-byte SLH-DSA-SHAKE-192s verifying key of the validator (hex). It
+    /// signs the registration and a change of the consensus key, never a vote.
     #[arg(long)]
-    p256_public_key: String,
+    slh_dsa_public_key: String,
+
+    /// The SLH-DSA key's 16224-byte signature over the registration (hex)
+    #[arg(long)]
+    slh_dsa_proof: String,
 
     /// 32-byte Ed25519 node key of the node that runs the validator (hex),
     /// as printed by `tenzro validator keys`
@@ -180,9 +184,10 @@ impl ValidatorRegisterCmd {
         // Validate + decode keys client-side so the user gets a clear error
         // rather than a server-side serde failure.
         let ml_dsa: [u8; 1952] = hex_to_fixed(&self.ml_dsa_public_key, "ml_dsa_public_key")?;
-        let p256: [u8; 65] = hex_to_fixed(&self.p256_public_key, "p256_public_key")?;
-        let key = tenzro_consensus::ValidatorPublicKey::new(ml_dsa.to_vec(), p256.to_vec())
+        let key = tenzro_consensus::ValidatorPublicKey::new(ml_dsa.to_vec())
             .map_err(|e| anyhow!("consensus key: {e}"))?;
+        let slh_dsa: [u8; 48] = hex_to_fixed(&self.slh_dsa_public_key, "slh_dsa_public_key")?;
+        let slh_dsa_proof: [u8; 16224] = hex_to_fixed(&self.slh_dsa_proof, "slh_dsa_proof")?;
         let node_key: [u8; 32] = hex_to_fixed(&self.node_key, "node_key")?;
         let proof = hex_to_vec(&self.proof_of_possession, "proof_of_possession")?;
         let node_key_proof: [u8; 64] = hex_to_fixed(&self.node_key_proof, "node_key_proof")?;
@@ -224,9 +229,10 @@ impl ValidatorRegisterCmd {
         let tx_type = serde_json::json!({
             "RegisterValidator": {
                 "ml_dsa_pubkey": key.ml_dsa,
-                "p256_pubkey": key.p256,
+                "slh_dsa_pubkey": slh_dsa.to_vec(),
                 "node_key": node_key,
                 "proof_of_possession": proof,
+                "slh_dsa_proof": slh_dsa_proof.to_vec(),
                 "node_key_proof": node_key_proof.to_vec(),
                 "vrf_key": vrf_key,
                 "vrf_key_proof": vrf_key_proof.to_vec(),
@@ -578,7 +584,11 @@ impl ValidatorKeysCmd {
         println!("[[validators]]");
         println!("address = \"{}\"", field("address")?);
         println!("ml_dsa_public_key = \"{}\"", field("ml_dsa_public_key")?);
-        println!("p256_public_key = \"{}\"", field("p256_public_key")?);
+        println!(
+            "slh_dsa_public_key = \"{}\"",
+            field("slh_dsa_public_key")?
+        );
+        println!("slh_dsa_proof = \"{}\"", field("slh_dsa_proof")?);
         println!("node_key = \"{}\"", field("node_key")?);
         println!(
             "proof_of_possession = \"{}\"",
@@ -895,7 +905,9 @@ mod account_tests {
             "register",
             "--ml-dsa-public-key",
             "00",
-            "--p256-public-key",
+            "--slh-dsa-public-key",
+            "00",
+            "--slh-dsa-proof",
             "00",
             "--node-key",
             "00",

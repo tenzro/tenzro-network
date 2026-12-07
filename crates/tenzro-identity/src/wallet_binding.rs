@@ -5,6 +5,7 @@
 
 use crate::error::{IdentityError, Result};
 use std::sync::Arc;
+use tenzro_crypto::account_signature::AccountPublicKey;
 use tenzro_types::primitives::Address;
 use tenzro_wallet::{TenzroWalletService, WalletService};
 use tracing::info;
@@ -15,12 +16,9 @@ pub struct WalletBinding {
     pub wallet_id: String,
     /// The wallet address
     pub address: Address,
-    /// The wallet's P-256 public key, `x || y` (64 bytes): the passkey or
-    /// TPM / Secure Enclave key the identity authenticates with.
-    pub public_key: Vec<u8>,
-    /// The wallet's hardware ML-DSA-65 verifying key (1952 bytes), or empty
-    /// when the hardware has none enrolled.
-    pub pq_verifying_key: Vec<u8>,
+    /// The wallet's key: the holder's ML-DSA-65 key and, when it has one,
+    /// its SLH-DSA key.
+    pub public_key: AccountPublicKey,
 }
 
 /// Binds identity-bound wallets to TDIP identities
@@ -62,9 +60,8 @@ impl WalletBinder {
 
     /// Provisions a wallet for an identity.
     ///
-    /// `identity` carries the public key the wallet's signatures verify
-    /// against — a passkey for a human, a TPM or Secure Enclave key for a
-    /// machine. It is required: a wallet with no identity behind it cannot be
+    /// `identity` carries the ML-DSA-65 key the wallet's signatures verify
+    /// against. It is required: a wallet with no identity behind it cannot be
     /// authorised by anyone, so the wallet service has no overload that omits
     /// it. See `tenzro_wallet::WalletIdentity`.
     pub async fn provision_wallet(
@@ -92,8 +89,7 @@ impl WalletBinder {
         Ok(WalletBinding {
             wallet_id: wallet.wallet_id.to_string(),
             address: Address::new(addr_bytes),
-            public_key: wallet.public_key.p256.clone(),
-            pq_verifying_key: wallet.public_key.pq.clone().unwrap_or_default(),
+            public_key: wallet.public_key.clone(),
         })
     }
 }

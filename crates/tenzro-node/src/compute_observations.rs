@@ -55,11 +55,13 @@ use dashmap::DashMap;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tenzro_crypto::keys::{KeyType, PublicKey};
-use tenzro_crypto::signatures::{Signature, Signer, verify};
+use tenzro_consensus::{ValidatorPublicKey, ValidatorSignature, ValidatorSigner};
 pub use tenzro_model::routing::{ObservationDraft, ObservationSink};
 use tenzro_types::hardware::HardwareClass;
 use tenzro_types::primitives::Address;
+
+/// Domain of a validator's signature over an observation.
+pub const OBSERVATION_DOMAIN: &[u8] = b"tenzro/compute/observation/v2";
 
 /// How long an observation stays in the window.
 pub const OBSERVATION_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
@@ -123,9 +125,10 @@ pub struct SignedObservation {
     pub output_tokens: u32,
     /// When the call completed (unix ms).
     pub observed_at_ms: i64,
-    /// Observer's Ed25519 public key.
+    /// The observer's validator key: ML-DSA-65, 1952 bytes.
     pub observer_pubkey: Vec<u8>,
-    /// Ed25519 signature over [`Self::preimage`].
+    /// The validator key's ML-DSA signature over [`Self::preimage`], under
+    /// [`OBSERVATION_DOMAIN`].
     pub signature: Vec<u8>,
 }
 
@@ -156,11 +159,11 @@ impl SignedObservation {
     }
 
     /// Sign a draft as observed at `observed_at_ms` with the observer's
-    /// Ed25519 node key.
-    pub fn sign<S: Signer + ?Sized>(
+    /// validator key.
+    pub fn sign(
         draft: ObservationDraft,
         observed_at_ms: i64,
-        signer: &S,
+        signer: &dyn ValidatorSigner,
     ) -> Result<Self, ObservationError> {
         let mut obs = SignedObservation {
             model_id: draft.model_id,
@@ -173,21 +176,28 @@ impl SignedObservation {
             input_tokens: draft.input_tokens,
             output_tokens: draft.output_tokens,
             observed_at_ms,
-            observer_pubkey: signer.public_key().as_bytes().to_vec(),
+            observer_pubkey: signer.public_key().ml_dsa.clone(),
             signature: Vec::new(),
         };
         let sig = signer
-            .sign(&obs.preimage())
+            .sign(OBSERVATION_DOMAIN, &obs.preimage())
             .map_err(|e| ObservationError::Signing(e.to_string()))?;
-        obs.signature = sig.as_bytes().to_vec();
+        obs.signature = sig.ml_dsa;
         Ok(obs)
     }
 
     /// Verify the signature against the embedded observer key.
     pub fn verify(&self) -> Result<(), ObservationError> {
-        let pk = PublicKey::new(KeyType::Ed25519, self.observer_pubkey.clone());
-        let sig = Signature::new(KeyType::Ed25519, self.signature.clone());
-        verify(&pk, &self.preimage(), &sig).map_err(|_| ObservationError::BadSignature)
+        let key = ValidatorPublicKey::new(self.observer_pubkey.clone())
+            .map_err(|_| ObservationError::BadSignature)?;
+        let sig = ValidatorSignature {
+            ml_dsa: self.signature.clone(),
+        };
+        if key.verify(OBSERVATION_DOMAIN, &self.preimage(), &sig) {
+            Ok(())
+        } else {
+            Err(ObservationError::BadSignature)
+        }
     }
 
     /// Content address used for de-duplication.
@@ -214,16 +224,12 @@ impl SignedObservation {
     }
 }
 
-/// The 32-byte ledger address of an Ed25519 key: its 20-byte key address,
-/// zero-padded, which is how the ledger widens a key-derived address.
+/// The ledger account of a validator key.
 fn observer_ledger_address(pubkey: &[u8]) -> Address {
-    let key_addr = PublicKey::new(KeyType::Ed25519, pubkey.to_vec()).to_address();
-    let mut bytes = [0u8; 32];
-    bytes[..20].copy_from_slice(key_addr.as_bytes());
-    Address::new(bytes)
+    Address::new(tenzro_crypto::account_signature::account_slot(pubkey))
 }
 
-/// Filter on the observer's Ed25519 public key.
+/// Filter on the observer's validator key (ML-DSA).
 pub type ObserverFilter = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
 
 /// Selects feed entries. Unset fields match everything.
@@ -524,7 +530,12 @@ impl ObservationWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tenzro_crypto::signatures::Ed25519SignerImpl;
+    use tenzro_consensus::validator_key::test_signer::SoftwareTestSigner;
+
+    /// An observer: a validator's ML-DSA-65 key, from `seed`.
+    fn observer(seed: u64) -> SoftwareTestSigner {
+        SoftwareTestSigner::from_seed(seed)
+    }
 
     fn draft(provider: Address, price: u128, latency: u64) -> ObservationDraft {
         ObservationDraft {
@@ -550,7 +561,7 @@ mod tests {
 
     #[test]
     fn sign_verify_round_trip_and_tamper_detection() {
-        let s = Ed25519SignerImpl::generate().unwrap();
+        let s = observer(1);
         let obs =
             SignedObservation::sign(draft(Address::new([1; 32]), 1000, 500), NOW, &s).unwrap();
         obs.verify().unwrap();
@@ -562,7 +573,7 @@ mod tests {
     #[test]
     fn nothing_is_admitted_without_a_filter() {
         let m = ObservationWindow::new();
-        let s = Ed25519SignerImpl::generate().unwrap();
+        let s = observer(1);
         let obs =
             SignedObservation::sign(draft(Address::new([1; 32]), 1000, 500), NOW, &s).unwrap();
         assert_eq!(m.ingest(obs, NOW), Err(ObservationError::NotValidator));
@@ -572,7 +583,7 @@ mod tests {
     fn non_validators_are_refused() {
         let m = ObservationWindow::new();
         m.set_observer_filter(Arc::new(|_| false));
-        let s = Ed25519SignerImpl::generate().unwrap();
+        let s = observer(1);
         let obs =
             SignedObservation::sign(draft(Address::new([1; 32]), 1000, 500), NOW, &s).unwrap();
         assert_eq!(m.ingest(obs, NOW), Err(ObservationError::NotValidator));
@@ -581,8 +592,8 @@ mod tests {
     #[test]
     fn self_observation_duplicates_and_stale_are_refused() {
         let m = window_admitting_all();
-        let s = Ed25519SignerImpl::generate().unwrap();
-        let own = observer_ledger_address(s.public_key().as_bytes());
+        let s = observer(1);
+        let own = observer_ledger_address(&s.public_key().ml_dsa);
         let obs = SignedObservation::sign(draft(own, 1000, 500), NOW, &s).unwrap();
         assert_eq!(m.ingest(obs, NOW), Err(ObservationError::SelfObservation));
 
@@ -606,7 +617,7 @@ mod tests {
     #[test]
     fn one_observer_does_not_attest_and_does_not_move_the_index() {
         let m = window_admitting_all();
-        let s = Ed25519SignerImpl::generate().unwrap();
+        let s = observer(1);
         for i in 0..5 {
             let obs = SignedObservation::sign(draft(Address::new([1; 32]), 1000, 500), NOW - i, &s)
                 .unwrap();
@@ -623,8 +634,8 @@ mod tests {
     #[test]
     fn index_is_a_median_of_attested_entry_medians() {
         let m = window_admitting_all();
-        let a = Ed25519SignerImpl::generate().unwrap();
-        let b = Ed25519SignerImpl::generate().unwrap();
+        let a = observer(2);
+        let b = observer(3);
         // Three providers at 2000, 4000, 100_000 wei per compute-second.
         for (p, price) in [(1u8, 1000u128), (2, 2000), (3, 50_000)] {
             for (i, s) in [&a, &b].into_iter().enumerate() {
@@ -648,7 +659,7 @@ mod tests {
     #[test]
     fn failures_count_against_success_rate_but_not_price() {
         let m = window_admitting_all();
-        let s = Ed25519SignerImpl::generate().unwrap();
+        let s = observer(1);
         let mut d = draft(Address::new([1; 32]), 0, 30_000);
         d.success = false;
         m.ingest(SignedObservation::sign(d, NOW, &s).unwrap(), NOW)
@@ -667,7 +678,7 @@ mod tests {
     #[test]
     fn prune_drops_expired_observations() {
         let m = window_admitting_all();
-        let s = Ed25519SignerImpl::generate().unwrap();
+        let s = observer(1);
         m.ingest(
             SignedObservation::sign(draft(Address::new([1; 32]), 1000, 500), NOW, &s).unwrap(),
             NOW,

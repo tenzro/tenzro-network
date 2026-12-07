@@ -20,6 +20,7 @@
 
 use ml_kem::kem::{Decapsulate, KeyExport};
 use ml_kem::{B32, Ciphertext, EncapsulationKey, MlKem768, Seed};
+use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{CryptoError, Result};
@@ -131,6 +132,28 @@ fn disagreement(op: &str, i: &Implementations) -> CryptoError {
     ))
 }
 
+/// Whether two shared secrets are equal, in time that does not depend on
+/// where they differ. `==` stops at the first byte that differs, and how long
+/// it ran says how much of a secret matched.
+pub(crate) fn secrets_agree(a: &[u8], b: &[u8]) -> bool {
+    bool::from(a.ct_eq(b))
+}
+
+/// Whether two encapsulations are the same ciphertext and secret, or both a
+/// refusal of the key. Constant time in the ciphertext and the secret.
+pub(crate) fn encapsulations_agree(
+    a: &Option<(CiphertextBytes, Secret)>,
+    b: &Option<(CiphertextBytes, Secret)>,
+) -> bool {
+    match (a, b) {
+        (Some((ct_a, ss_a)), Some((ct_b, ss_b))) => {
+            bool::from(ct_a[..].ct_eq(&ct_b[..]) & ss_a[..].ct_eq(&ss_b[..]))
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// An ephemeral ML-KEM-768 decapsulation key for one exchange.
 pub struct EphemeralKem {
     seed: Zeroizing<[u8; SEED_LEN]>,
@@ -194,7 +217,7 @@ impl EphemeralKem {
         }
         let secret = Zeroizing::new((i.primary.decapsulate)(&self.seed, ct));
         let check = Zeroizing::new((i.second.decapsulate)(&self.seed, ct));
-        if *secret != *check {
+        if !secrets_agree(&secret[..], &check[..]) {
             return Err(disagreement("decapsulation", i));
         }
         Ok(*secret)
@@ -223,7 +246,7 @@ fn encapsulate_with(
         ))
     })?;
     let out = (i.primary.encapsulate)(ek, m);
-    if out != (i.second.encapsulate)(ek, m) {
+    if !encapsulations_agree(&out, &(i.second.encapsulate)(ek, m)) {
         return Err(disagreement("encapsulation", i));
     }
     let (ct, ss) = out.ok_or_else(|| {
@@ -238,6 +261,33 @@ fn encapsulate_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_secrets_agree_only_when_every_byte_does() {
+        let a = [9u8; ML_KEM_SS_LEN];
+        assert!(secrets_agree(&a, &a));
+        for at in [0, 15, 31] {
+            let mut b = a;
+            b[at] ^= 0x80;
+            assert!(!secrets_agree(&a, &b), "byte {at}");
+        }
+        assert!(!secrets_agree(&a, &a[..31]));
+    }
+
+    #[test]
+    fn encapsulations_agree_only_when_ciphertext_and_secret_both_do() {
+        let a = Some(([1u8; ML_KEM_768_CT_LEN], [2u8; ML_KEM_SS_LEN]));
+        assert!(encapsulations_agree(&a, &a));
+        assert!(encapsulations_agree(&None, &None));
+        assert!(!encapsulations_agree(&a, &None));
+        assert!(!encapsulations_agree(&None, &a));
+        let mut other_ciphertext = a;
+        other_ciphertext.as_mut().unwrap().0[ML_KEM_768_CT_LEN - 1] ^= 1;
+        assert!(!encapsulations_agree(&a, &other_ciphertext));
+        let mut other_secret = a;
+        other_secret.as_mut().unwrap().1[0] ^= 1;
+        assert!(!encapsulations_agree(&a, &other_secret));
+    }
 
     #[test]
     fn both_sides_agree_on_the_secret_and_nobody_else_does() {

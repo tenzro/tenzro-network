@@ -7,18 +7,33 @@ listing them, a libraries document listing the files the archives keep beside
 the binaries (lib/, the other files in bin/ that Windows loads, and the web
 console in share/console/ with its scripts in share/console/src/), and a
 timestamp document vouching for the targets document. The libraries document
-is signed by the targets key and holds for exactly the release and manifest
+is signed by the release keys and holds for exactly the release and manifest
 number of the targets document; it is written only when an archive has such
 files.
-Each document travels in an envelope signed over its domain and payload; the
-key never reaches this script. A step writes the exact bytes to sign
-(<doc>.tosign), the key holder signs them with the release signing step
-(`cosign sign-blob`, ECDSA P-256 over SHA-256 of the file), and `seal` checks
-that signature against the public key and assembles the envelope.
+Each document travels in an envelope: its payload and the signatures over its
+domain and payload. This script writes every document unsigned and holds no
+key. The key holders sign with the tenzro CLI of the release:
 
   update-channel.py targets --dist DIR --channel DIR --release X.Y.Z --version N --class C0 --description TEXT
-  update-channel.py seal --channel DIR --doc targets|libraries|timestamp --public-key PEM --signature FILE
+  tenzro release ml-dsa sign  --key ML-DSA-KEY  --doc targets DIR/targets.json
+  tenzro release slh-dsa sign --key SLH-DSA-KEY --doc targets DIR/targets.json
+  (the same two for DIR/libraries.json with --doc libraries, when it was written)
   update-channel.py timestamp --channel DIR --version N [--lifetime-hours H]
+  tenzro release ml-dsa sign  --key TIMESTAMP-ML-DSA-KEY --doc timestamp DIR/timestamp.json
+
+A targets, libraries or root document takes ML-DSA-65 and SLH-DSA-SHAKE-192s
+signatures, both always; a timestamp takes ML-DSA-65 alone. When the trusted
+keys ask for more than one signature of a role (a threshold above 1), each
+further key holder runs the same sign command on the same file. The timestamp
+pins the bytes of targets.json, so it is made after the last signature on it.
+
+A change of the trusted keys (keys, thresholds) is the next trusted keys file
+as a root document, <n>.root.json, n being its "version". It is signed by the
+release keys machines trust now, to their thresholds, and by the release keys
+it lists, to its own:
+
+  update-channel.py root --channel DIR --keys NEXT-TRUSTED-KEYS.json
+  tenzro release ml-dsa sign|slh-dsa sign --key KEY --doc root DIR/<n>.root.json
 
 Platforms: "<arch>-<os>" for a CPU archive and for macOS, which has one build
 per architecture; "<arch>-<os>-<kind>" for every other kind, the kind being the
@@ -30,19 +45,12 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
 import tarfile
-import tempfile
 import time
 import zipfile
 
-SPEC = "tenzro-update/1"
-DOMAINS = {
-    "targets": b"tenzro-update/1\ntargets\n",
-    "libraries": b"tenzro-update/1\nlibraries\n",
-    "timestamp": b"tenzro-update/1\ntimestamp\n",
-}
+SPEC = "tenzro-update/3"
 NAMES = ("tenzro", "tenzro-node")
 ARCHIVE = re.compile(r"^tenzro-node-(linux|macos|windows)-(x86_64|aarch64)-([a-z0-9][a-z0-9-]*)\.(tar\.gz|zip)$")
 MAX_FILES = 64
@@ -179,14 +187,14 @@ def publish_archive(a, archive, os_name, platform):
     return binaries, files, links
 
 
-def write_tosign(channel, doc, payload):
-    """Writes <doc>.payload and <doc>.tosign; returns the payload bytes."""
+def write_unsigned(channel, name, payload):
+    """Writes <name>.json, the document in its envelope with no signature yet; returns the payload bytes."""
     body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()
-    with open(os.path.join(channel, f"{doc}.payload"), "wb") as f:
-        f.write(body)
-    with open(os.path.join(channel, f"{doc}.tosign"), "wb") as f:
-        f.write(DOMAINS[doc] + body)
-    print(f"to sign: {os.path.join(channel, doc + '.tosign')}")
+    out = os.path.join(channel, f"{name}.json")
+    envelope = {"payload": base64.b64encode(body).decode(), "signatures": []}
+    with open(out, "w") as f:
+        json.dump(envelope, f, separators=(",", ":"))
+    print(f"unsigned: {out}")
     return body
 
 
@@ -218,7 +226,7 @@ def cmd_targets(a):
         refuse(f"{len(files)} files; a targets document holds at most {MAX_FILES}")
     if len(library_files) + len(links) > MAX_LIBRARY_ENTRIES:
         refuse(f"{len(library_files) + len(links)} libraries; a libraries document holds at most {MAX_LIBRARY_ENTRIES}")
-    targets_body = write_tosign(a.channel, "targets", {
+    targets_body = write_unsigned(a.channel, "targets", {
         "_type": "targets",
         "spec": SPEC,
         "version": a.version,
@@ -228,7 +236,7 @@ def cmd_targets(a):
         "files": files,
     })
     if library_files:
-        write_tosign(a.channel, "libraries", {
+        write_unsigned(a.channel, "libraries", {
             "_type": "libraries",
             "spec": SPEC,
             "version": a.version,
@@ -243,52 +251,19 @@ def cmd_targets(a):
         print(f"{l['platform']:32} {l['name']} -> {l['target']}")
 
 
-def public_key_sec1(pem_path):
-    """The uncompressed SEC1 point of a P-256 public key in PEM (its SPKI ends with it)."""
-    with open(pem_path) as f:
-        lines = [l.strip() for l in f if l.strip() and not l.startswith("-----")]
-    der = base64.b64decode("".join(lines))
-    point = der[-65:]
-    # SubjectPublicKeyInfo of id-ecPublicKey on prime256v1: 26 bytes of header, then the point.
-    if len(der) != 91 or point[0] != 0x04 or b"\x2a\x86\x48\xce\x3d\x03\x01\x07" not in der[:26]:
-        refuse(f"{pem_path} is not a P-256 public key")
-    return point
-
-
-def cmd_seal(a):
-    tosign = os.path.join(a.channel, f"{a.doc}.tosign")
-    payload_path = os.path.join(a.channel, f"{a.doc}.payload")
-    with open(payload_path, "rb") as f:
-        payload = f.read()
-    with open(tosign, "rb") as f:
-        if f.read() != DOMAINS[a.doc] + payload:
-            refuse(f"{tosign} is not the domain and the payload")
-    with open(a.signature, "rb") as f:
-        raw = f.read().strip()
-    try:
-        sig = bytes.fromhex(raw.decode())
-    except ValueError:
-        sig = base64.b64decode(raw, validate=True)
-    # The signature is checked before anything is published.
-    with tempfile.TemporaryDirectory() as tmp:
-        sig_path = os.path.join(tmp, "sig.der")
-        with open(sig_path, "wb") as f:
-            f.write(sig)
-        check = subprocess.run(
-            ["openssl", "dgst", "-sha256", "-verify", a.public_key, "-signature", sig_path, tosign],
-            capture_output=True)
-    if check.returncode != 0:
-        refuse(f"the signature in {a.signature} does not verify {tosign} with {a.public_key}")
-    envelope = {
-        "payload": base64.b64encode(payload).decode(),
-        "signatures": [{"keyid": hashlib.sha256(public_key_sec1(a.public_key)).hexdigest(), "sig": sig.hex()}],
-    }
-    out = os.path.join(a.channel, f"{a.doc}.json")
-    with open(out, "w") as f:
-        json.dump(envelope, f, separators=(",", ":"))
-    os.remove(tosign)
-    os.remove(payload_path)
-    print(f"sealed: {out}")
+def cmd_root(a):
+    """Prepares a change of the trusted keys: the next trusted keys file, to be signed as <n>.root.json."""
+    with open(a.keys) as f:
+        keys = json.load(f)
+    version = keys.get("version") if isinstance(keys, dict) else None
+    if not isinstance(version, int) or isinstance(version, bool) or version < 2:
+        refuse(f'{a.keys} must carry "version": the number after the one machines hold now (2 or more)')
+    for role in ("targets_ml_dsa", "targets_slh_dsa", "timestamp_ml_dsa"):
+        if not isinstance(keys.get(role), list) or not keys[role]:
+            refuse(f"{a.keys} lists no {role} keys: such a key set takes no release")
+    write_unsigned(a.channel, f"{version}.root", keys)
+    print(f"sign it with the release keys trusted now, to their thresholds, and with the keys of {a.keys}: "
+          f"tenzro release ml-dsa sign and tenzro release slh-dsa sign, each with --doc root, for every key")
 
 
 def cmd_timestamp(a):
@@ -297,12 +272,16 @@ def cmd_timestamp(a):
         served = f.read()
     envelope = json.loads(served)
     body = json.loads(base64.b64decode(envelope["payload"]))
+    # The timestamp pins these bytes: a signature added afterwards would change them.
+    if len(envelope["signatures"]) < 2:
+        refuse(f"{targets} carries {len(envelope['signatures'])} signature(s): sign it with "
+               "`tenzro release ml-dsa sign` and `tenzro release slh-dsa sign` first")
     if not 0 < a.lifetime_hours <= MAX_LIFETIME_HOURS:
         refuse(f"--lifetime-hours must be 1 to {MAX_LIFETIME_HOURS}")
     if a.version < 1:
         refuse("--version must be 1 or more")
     issued = int(time.time() * 1000)
-    write_tosign(a.channel, "timestamp", {
+    write_unsigned(a.channel, "timestamp", {
         "_type": "timestamp",
         "spec": SPEC,
         "version": a.version,
@@ -324,17 +303,15 @@ def main():
     t.add_argument("--version", type=int, required=True)
     t.add_argument("--class", dest="cls", choices=["C0", "C1", "C2"], required=True)
     t.add_argument("--description", required=True)
-    s = sub.add_parser("seal")
-    s.add_argument("--channel", required=True)
-    s.add_argument("--doc", choices=sorted(DOMAINS), required=True)
-    s.add_argument("--public-key", required=True)
-    s.add_argument("--signature", required=True)
+    r = sub.add_parser("root")
+    r.add_argument("--channel", required=True)
+    r.add_argument("--keys", required=True)
     m = sub.add_parser("timestamp")
     m.add_argument("--channel", required=True)
     m.add_argument("--version", type=int, required=True)
     m.add_argument("--lifetime-hours", type=int, default=MAX_LIFETIME_HOURS)
     a = p.parse_args()
-    {"targets": cmd_targets, "seal": cmd_seal, "timestamp": cmd_timestamp}[a.cmd](a)
+    {"targets": cmd_targets, "timestamp": cmd_timestamp, "root": cmd_root}[a.cmd](a)
 
 
 if __name__ == "__main__":

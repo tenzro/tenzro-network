@@ -6,13 +6,16 @@
 //! memory; signing and key agreement happen inside the enclave.
 //!
 //! Three capabilities:
-//! 1. **Signing** ([`DeviceKey::sign_prehash`]) — sign a 32-byte digest.
+//! 1. **Signing** ([`DeviceKey::sign_prehash`]) — sign a 32-byte digest with
+//!    the hardware P-256 key. That signature is attestation evidence or an
+//!    external protocol's ES256 format; it is never Tenzro authority.
 //! 2. **Secret wrapping** ([`DeviceKey::wrap_secret`] / [`DeviceKey::unwrap_secret`])
 //!    — encrypt an arbitrary secret to this device, recoverable only by the same
 //!    hardware.
 //! 3. **Derivation** ([`derive`]) — Ed25519, X25519 and ML-DSA-65
 //!    keys, which the hardware cannot hold, derived on demand from a hardware
-//!    key for one operation and wiped.
+//!    key for one operation and wiped. The ML-DSA-65 key is the one that
+//!    signs as Tenzro authority ([`signer::HardwareAccountSigner`]).
 //!
 //! ## Where the key is persisted
 //!
@@ -103,7 +106,9 @@ pub enum DeviceKeyError {
 
 pub type Result<T> = std::result::Result<T, DeviceKeyError>;
 
-/// Hardware attestation evidence. Format is backend-specific.
+/// Hardware attestation evidence. Format is backend-specific (the vendor's
+/// classical format): evidence about the machine, not a Tenzro authority
+/// signature.
 #[derive(Debug, Clone)]
 pub struct Attestation {
     pub backend: &'static str,
@@ -112,7 +117,9 @@ pub struct Attestation {
 }
 
 /// One hardware-resident P-256 keypair. The label is the user-facing key tag;
-/// the private key bytes are never returned by any method.
+/// the private key bytes are never returned by any method. It attests,
+/// unwraps secrets and signs external ES256 formats; it is never Tenzro
+/// authority.
 pub trait DeviceKey: Send + Sync {
     /// Stable identifier the backend uses to look up the key.
     fn label(&self) -> &str;
@@ -226,7 +233,9 @@ pub mod credential;
 pub mod delegation;
 pub mod derive;
 pub mod dir_backup;
-pub use derive::{DerivationRoot, DeriveBackend, Ed25519Key, MlDsa65Key, P256Key, X25519Key};
+pub use derive::{
+    DerivationRoot, DeriveBackend, Ed25519Key, MlDsa65Key, P256Key, SlhDsaKey, X25519Key,
+};
 /// The TPM derivation root behind [`derive::DerivationRoot`] on Linux and Windows.
 #[cfg(any(target_os = "linux", windows, test))]
 pub mod derive_tpm;
@@ -279,7 +288,8 @@ pub fn tpm_health() -> Option<serde_json::Value> {
     None
 }
 pub use signer::{
-    HardwareBackend, HardwareHybridSigner, HardwareMlDsaSigner, HardwareP384Signer, HardwareSigner,
+    DerivedSlhDsaSigner, HardwareAccountSigner, HardwareBackend, HardwareMlDsaSigner,
+    HardwareP384Signer, HardwareSigner,
 };
 
 /// The directory this machine keeps its wrapped key blobs in:

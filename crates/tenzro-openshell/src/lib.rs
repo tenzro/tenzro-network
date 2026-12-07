@@ -63,8 +63,8 @@ pub fn digest(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 pub(crate) mod testing {
     use std::sync::Arc;
     use tenzro_crypto::batch::{BatchParams, BatchService, RecordSignature, RecordSigner};
-    use tenzro_crypto::composite::CompositePublicKey;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::account_signature::AccountPublicKey;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
 
     pub struct Immediate(pub Arc<BatchService>);
 
@@ -72,7 +72,7 @@ pub(crate) mod testing {
         pub fn new(seed: u8) -> Self {
             Self(Arc::new(
                 BatchService::new(
-                    Arc::new(TestHybridSigner::hybrid(seed)),
+                    Arc::new(TestAccountSigner::new(seed)),
                     BatchParams {
                         max_batch: 8,
                         flush_interval_ms: 1_000,
@@ -85,7 +85,7 @@ pub(crate) mod testing {
     }
 
     impl RecordSigner for Immediate {
-        fn identity(&self) -> &CompositePublicKey {
+        fn identity(&self) -> &AccountPublicKey {
             self.0.identity()
         }
         fn sign_record(&self, m: &[u8]) -> tenzro_crypto::Result<RecordSignature> {

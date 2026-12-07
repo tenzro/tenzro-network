@@ -110,7 +110,7 @@ pub struct LaunchValidator {
     pub stake: u128,
     /// It answered a challenge signed by its hardware identity.
     pub live: bool,
-    /// Its consensus key is held by hardware (TPM, secure element, passkey).
+    /// Its consensus key is held by hardware (TPM, secure element).
     pub hardware_identity: bool,
 }
 

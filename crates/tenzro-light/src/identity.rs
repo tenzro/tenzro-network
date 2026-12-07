@@ -66,8 +66,8 @@ pub struct ProvenIdentity {
     pub controller_key: Vec<u8>,
     /// Key type of `controller_key`.
     pub key_type: String,
-    /// The ML-DSA-65 verifying key; empty when the identity enrolled none.
-    pub ml_dsa_key: Vec<u8>,
+    /// The SLH-DSA-SHAKE-192s verifying key of the identity root (the required second leg); the controller key is the ML-DSA-65 key.
+    pub slh_dsa_key: Vec<u8>,
     /// Whether the identity is revoked.
     pub revoked: bool,
     /// Index of the checkpoint the answer is proven under.
@@ -87,7 +87,7 @@ impl ProvenIdentity {
             self.did.as_bytes(),
             self.key_type.as_bytes(),
             &self.controller_key,
-            &self.ml_dsa_key,
+            &self.slh_dsa_key,
         ] {
             h.update((part.len() as u32).to_be_bytes());
             h.update(part);
@@ -145,7 +145,7 @@ pub fn proven(
         identity_type: record.identity_type,
         controller_key: record.controller_pubkey,
         key_type: record.key_type,
-        ml_dsa_key: record.pq_verifying_key,
+        slh_dsa_key: record.slh_dsa_verifying_key,
         revoked: revocation.is_some_and(|marker| !marker.is_empty()),
         checkpoint_index: checkpoint.index,
         checkpoint_time_ms: checkpoint.timestamp_ms,
@@ -272,11 +272,11 @@ mod tests {
             did: did.to_string(),
             identity_type: "human".into(),
             display_name: "A".into(),
-            controller_pubkey: vec![key; 65],
-            key_type: "P256".into(),
+            controller_pubkey: vec![key; 1952],
+            key_type: "ML-DSA-65".into(),
             wallet_id: "w".into(),
             wallet_address: Address::new([9; 32]),
-            pq_verifying_key: vec![key; 1952],
+            slh_dsa_verifying_key: vec![key; 48],
             metadata: Default::default(),
             proof: RegistrationProof::Hardware {
                 signature: Default::default(),
@@ -329,9 +329,9 @@ mod tests {
         let id = resolve(&mut Serving(&state), &cp, &Net::clock_after(&cp), DID)
             .unwrap()
             .unwrap();
-        assert_eq!(id.controller_key, vec![1; 65]);
-        assert_eq!(id.ml_dsa_key, vec![1; 1952]);
-        assert_eq!(id.key_type, "P256");
+        assert_eq!(id.controller_key, vec![1; 1952]);
+        assert_eq!(id.slh_dsa_key, vec![1; 48]);
+        assert_eq!(id.key_type, "ML-DSA-65");
         assert!(!id.revoked);
         assert_eq!(id.checkpoint_index, cp.index);
     }
@@ -433,7 +433,7 @@ mod tests {
         later.checkpoint_time_ms += 9_000;
         assert_eq!(later.key_digest(), id.key_digest());
         let mut rotated = id.clone();
-        rotated.ml_dsa_key = vec![2; 1952];
+        rotated.slh_dsa_key = vec![2; 48];
         assert_ne!(rotated.key_digest(), id.key_digest());
         let mut revoked = id.clone();
         revoked.revoked = true;
@@ -443,7 +443,6 @@ mod tests {
     fn key(version: u64, from: u64, compromised: Option<u64>) -> IdentityKeyEpoch {
         IdentityKeyEpoch {
             version,
-            ed25519: [version as u8; 32],
             ml_dsa: vec![version as u8; 1952],
             effective_from_ms: from,
             compromised_from_ms: compromised,

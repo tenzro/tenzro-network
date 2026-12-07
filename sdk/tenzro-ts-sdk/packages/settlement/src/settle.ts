@@ -1,6 +1,6 @@
 import { RpcClient } from "@tenzro/core";
 import { TypedTxClient, type SignedTransactionJson } from "@tenzro/core";
-import type { HybridSigner } from "@tenzro/core";
+import type { AccountSigner } from "@tenzro/core";
 
 /**
  * Settlement plans: several value legs, one Commit-or-Abort decision, the
@@ -312,7 +312,7 @@ export class SettleClient {
    * here, the facilitator opens the plan when it settles the payment.
    */
   async signPlanPayment(
-    signer: HybridSigner,
+    signer: AccountSigner,
     plan: Record<string, unknown>,
     accepted: X402PaymentRequirement,
     resource?: { url: string; description?: string; mimeType?: string },

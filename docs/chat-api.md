@@ -120,7 +120,7 @@ For one-shot generation. The handler internally constructs a single-turn `[{role
 | `jurisdiction_receipt` | string | no | — | Set to `"required"` to fail the request unless the response carries a verifiable signed `tenzro_jurisdiction` receipt. Off by default — pinned routing works without receipt strictness. |
 | `payment` | object | no | — | A `PayerSettle` the payer signed for this call: `{payer, payment_id, authorization}`, the signature covering the payment, its payee and a ceiling. The node settles the metered cost, plus any fee leg it declares, up to that ceiling; each `payment_id` settles once. Without `payment` or `channel_voucher` the call is not billed. |
 | `caller_address` | string | no | — | Account refunded when an `optimistic` answer is found faulty on re-execution. It does not bill. |
-| `channel_voucher` | object | no | — | Pay through a payment channel instead of a direct transfer. A channel is an escrow the payer funded on the ledger naming this node's payee; the voucher is the payer's next cumulative voucher on it: `{escrow_id, cumulative_amount, public_key, signature}` (hex fields; `signature` is Ed25519 over the escrow-voucher preimage of chain id, escrow id and cumulative amount). The voucher must advance the channel by at least the call's cost. |
+| `channel_voucher` | object | no | — | Pay through a payment channel instead of a direct transfer. A channel is an escrow the payer funded on the ledger naming this node's payee; the voucher is the payer's next cumulative voucher on it: `{escrow_id, cumulative_amount, public_key, signature}` (`signature` is the payer's account signature, ML-DSA-65 under the escrow-voucher context, over the escrow-voucher preimage of chain id, escrow id and cumulative amount; the wire encoding of `public_key` and `signature` is unverified). The voucher must advance the channel by at least the call's cost. |
 | `provider` | string | no | — | Pins the call to one provider's wallet address. A pin naming another operator outranks any locally-resolved service. If the pinned offer is no longer announced the call fails with `-32004` rather than serving a different provider at a price the consumer never priced against. |
 
 ### Response
@@ -163,7 +163,7 @@ For one-shot generation. The handler internally constructs a single-turn `[{role
       "assertion": "ai-generated",
       "signer_public_key": [/* raw bytes */],
       "signature": [/* raw bytes */],
-      "algorithm": "ed25519"
+      "algorithm": "ml-dsa-65"
     }
   }
 }
@@ -265,7 +265,7 @@ Data-residency rules (GDPR transfers, sectoral regulation, sovereign-deployment 
   "signed_at": 1780000000123,
   "signer_public_key": [/* raw bytes */],
   "signature": [/* raw bytes */],
-  "algorithm": "ed25519"
+  "algorithm": "ml-dsa-65"
 }
 ```
 
@@ -964,6 +964,7 @@ A model that returns no time ranges cannot produce a subtitle body, so `srt` and
 | `horizon` | uint | — | Required, at least 1. How many steps to forecast. |
 | `quantiles` | array | the runtime's default levels | Quantile levels to return. |
 | `frequency_seconds` | uint | — | Sampling interval of the history, for models that read one. |
+| `covariates` | array | — | Other series read beside the target, 16 at most: each `{ history, future? }`, where `history` is its past aligned with the target's at the newest sample and `future` what is already known of it over the forecast steps (at most `horizon` values). A model that does not read covariates refuses the call. The answer then carries `covariates_read: { count, known_ahead }`. |
 
 ```json
 {

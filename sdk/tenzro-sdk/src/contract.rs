@@ -6,7 +6,7 @@
 use crate::error::SdkResult;
 use crate::rpc::RpcClient;
 use crate::typed_tx::{TxKind, TypedTransaction, TypedTxClient};
-use crate::wallet::HybridSigner;
+use crate::wallet::AccountSigner;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -32,7 +32,7 @@ impl ContractClient {
     /// `gas_limit` defaults to 3,000,000.
     pub async fn deploy(
         &self,
-        signer: &dyn HybridSigner,
+        signer: &dyn AccountSigner,
         code: &[u8],
         constructor_args: &[u8],
         gas_limit: Option<u64>,

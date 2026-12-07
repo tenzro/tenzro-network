@@ -53,7 +53,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use tenzro_crypto::batch::{RecordSignature, RecordSigner};
-use tenzro_crypto::composite::CompositePublicKey;
+use tenzro_crypto::account_signature::AccountPublicKey;
 use tenzro_storage::da::{DaBackend, DaBackendId, DaBackendStatus, DaPointer, compute_commitment};
 use tenzro_storage::kv::{CF_DA_COMMITTEE, KvStore, WriteOp};
 use tenzro_storage::redstuff::{self, CommitteeShape, EncodedBlob, SliverPair};
@@ -152,12 +152,12 @@ pub struct CommitteeMember {
     /// certifies the session keys its attestations are signed with. `None`
     /// when the member's machine identity has no registered key: such a
     /// member cannot attest.
-    pub public_key: Option<CompositePublicKey>,
+    pub public_key: Option<AccountPublicKey>,
 }
 
 impl CommitteeMember {
     /// Whether `identity` is this member's registered machine key.
-    pub fn is_key(&self, identity: &CompositePublicKey) -> bool {
+    pub fn is_key(&self, identity: &AccountPublicKey) -> bool {
         self.public_key.as_ref() == Some(identity)
     }
 }
@@ -398,7 +398,7 @@ impl AvailabilityCertificate {
             let Some(key) = member.public_key.as_ref() else {
                 continue;
             };
-            if att.signature.verify_record_at(key, &msg, at_ms).is_ok() {
+            if att.signature.verify(key, &msg, at_ms).is_ok() {
                 valid += 1;
             }
         }
@@ -411,7 +411,7 @@ impl AvailabilityCertificate {
 /// is not derived from that key, so the member is found by key, not address.
 pub fn local_member(
     members: &[CommitteeMember],
-    identity: &CompositePublicKey,
+    identity: &AccountPublicKey,
 ) -> Option<CommitteeMember> {
     members.iter().find(|m| m.is_key(identity)).cloned()
 }
@@ -875,7 +875,7 @@ impl DaCommitteeBackend {
         member
             .public_key
             .as_ref()
-            .is_some_and(|key| att.signature.verify_record_now(key, &msg).is_ok())
+            .is_some_and(|key| att.signature.verify_now(key, &msg).is_ok())
     }
 
     /// This node's custody store (RPC read surface: held slivers, certificates,
@@ -1514,16 +1514,16 @@ impl DaCommitteeBackend {
 pub(crate) mod tests {
     use super::*;
     use tenzro_crypto::batch::ImmediateRecordSigner;
-    use tenzro_crypto::composite::HybridSigner;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::account_signature::AccountSigner;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
 
     /// A member's identity key is a test hybrid signer named by its seed.
     fn clone_kp(seed: &u8) -> u8 {
         *seed
     }
 
-    fn identity_of(seed: u8) -> TestHybridSigner {
-        TestHybridSigner::p256_only(seed)
+    fn identity_of(seed: u8) -> TestAccountSigner {
+        TestAccountSigner::new(seed)
     }
 
     /// A validator's ledger account. It is not derived from the member's

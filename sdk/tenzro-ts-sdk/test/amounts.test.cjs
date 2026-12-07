@@ -127,8 +127,8 @@ test("an amount already rounded through a double is refused, never paid", () => 
 });
 
 const signer = {
-  p256PublicKey: () => new Uint8Array(64).fill(3),
-  signComposite: async () => [new Uint8Array(64).fill(1), undefined],
+  mlDsaPublicKey: () => new Uint8Array(1952).fill(3),
+  signAccount: async () => ({ mlDsa: new Uint8Array(3309).fill(1) }),
 };
 
 function record(amount, valueUnits) {

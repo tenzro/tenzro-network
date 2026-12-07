@@ -76,9 +76,9 @@ deletes it.
 ## Recipients addressed by tag
 
 A recipient that doesn't want the operator to link its mail to its DID can be addressed by tag. The
-tag is `tag:` followed by the SHA-256 of a composite key that the recipient makes for one epoch
+tag is `tag:` followed by the SHA-256 of an ML-DSA-65 key that the recipient makes for one epoch
 (`recipient_tag`). The recipient tells its contacts the current tag inside their sealed conversation.
-Every request for a tag is signed by that tag's key, with both the P-256 and the ML-DSA-65 halves;
+Every request for a tag is signed by that tag's ML-DSA-65 key;
 no DID document is consulted. A new key each epoch gives a new tag, and the operator cannot link
 one epoch's tag to the next. Policies, capabilities and key packages work for a tag as they do for a
 DID.
@@ -97,7 +97,7 @@ sees its packages gone uploads more.
 With the `mls` feature, `tenzro-mailbox` keeps MLS (RFC 9420) groups: `GroupMember` creates a group,
 adds and removes members, updates its own keys, and seals and opens messages. The cipher suite is
 hybrid X25519 with ML-KEM-768 (`GROUP_CIPHERSUITE`), so a recording of a group's traffic stays
-sealed against a quantum computer. Signatures inside the group use Ed25519.
+sealed against a quantum computer. Signatures inside the group use Ed25519, the signature scheme of the MLS cipher suite (an external format; it authenticates group members to each other, not accounts).
 
 A member publishes key packages in its mailbox with `upload_prekeys`, each one a `MemberPackage`
 signed by a key of its DID. A member who adds it fetches a package with `fetch_prekey` and checks it
@@ -138,9 +138,8 @@ file larger than the largest size class does not fit in a mailbox.
 
 ## Signatures
 
-A recipient or a sender whose identity has an ML-DSA-65 key must sign with it. An identity without
-one is accepted on P-256 alone, and what it signs is then only as safe as P-256 is against a quantum
-computer. A voucher is always a composite signature. Every signature is under
+A recipient, a sender and the operator sign with ML-DSA-65, and also with SLH-DSA-SHAKE-192s when the signer's
+account has enrolled that key. A voucher is checked the same way as the ledger checks every voucher it pays. Every signature is under
 the `tenzro/mailbox` context, so none of them is valid in any other protocol.
 
 ## Limits

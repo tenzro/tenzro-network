@@ -21,7 +21,7 @@ Richer scoring (settled history, disputes, quarantines, weighting of faults) is 
 
 Every HTTP request an agent sends through its serving node carries an RFC 9421 HTTP Message Signature, so a server that is not on Tenzro can tell which agent is calling, who stands behind it and under which mandate, per request.
 
-The node signs with the agent's key on that machine: a P-256 key held in the machine's TPM, which the agent's controller approved, by passkey, in the agent's on-chain terms (`serving_nodes[].dpop_public_key`). The key never leaves the TPM and no software copy exists. A machine that serves the agent but cannot sign refuses the request rather than send it unsigned.
+The node signs with the agent's key on that machine: a P-256 key held in the machine's TPM, which the agent's controller approved in the agent's on-chain terms (an RFC 9421 external-format signature; the authority behind it is the controller's ML-DSA-65 approval) (`serving_nodes[].dpop_public_key`). The key never leaves the TPM and no software copy exists. A machine that serves the agent but cannot sign refuses the request rather than send it unsigned.
 
 | Header | Content |
 |---|---|
@@ -116,11 +116,11 @@ Every tool call an agent makes through a node's `/mcp`, `/mcp/compact` or A2A en
 
 The entry's `outcome` is `allowed`, or `refused` with the reason the node gave (the agent's Terms, its pinned tools, the access policy). The arguments and results are never stored, only their digests.
 
-The node signs each entry with its record signer: a session key its hardware identity certified, hybrid Ed25519 / ML-DSA-65 once governance puts hybrid records in force. The entries of one agent form a session per node process, chained by hash, and the node's epoch commitment fixes each session's root on chain. Entries are written to `audit/tool-calls/` in the data directory before the response is returned. `tenzro_getToolCallRecords { agent_did }` returns them; `tenzro_exportEvidencePack` with `tool_calls: true` adds this node's committed entries to the pack, with the registration of every node that signed one (a `node_identity` record in `mandate`).
+The node signs each entry with its record signer: an ML-DSA-65 session key its hardware-held identity certified. The entries of one agent form a session per node process, chained by hash, and the node's epoch commitment fixes each session's root on chain. Entries are written to `audit/tool-calls/` in the data directory before the response is returned. `tenzro_getToolCallRecords { agent_did }` returns them; `tenzro_exportEvidencePack` with `tool_calls: true` adds this node's committed entries to the pack, with the registration of every node that signed one (a `node_identity` record in `mandate`).
 
 A node that cannot sign records (no hardware identity) refuses every tool call by an authenticated agent before it runs, with JSON-RPC error `-32041` naming the reason; it never serves one unrecorded. A call whose record cannot be written is answered with the same error instead of its result. `tenzro_getToolCallRecords` reports `recording: false` and the count of calls refused. Calls without a valid access token are not attributed to anyone and are not recorded. On `/mcp` both a DPoP-bound access token and the server's OAuth bearer token name the caller.
 
-Cost per call, measured on the record path (signature, append to disk, tree update; 512-byte arguments; unoptimised test build on an ARM build host): about 0.26 ms and 2.9 KB stored per call with an Ed25519 session key, about 5.7 ms and 40 KB with a hybrid one, most of it the ML-DSA-65 signature and the session certificate each entry carries. `the_cost_of_a_record_is_measured` in `tool_call_record` prints both.
+Cost per call, measured on the record path (signature, append to disk, tree update; 512-byte arguments; unoptimised test build on an ARM build host): about 5.7 ms and 40 KB stored per call with an ML-DSA-65 session key, most of it the signature and the session certificate each entry carries (unverified for the current build).
 
 What a tool-call record proves, once the pack verifies:
 

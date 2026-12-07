@@ -9,7 +9,7 @@ from typing import Any
 
 from ..rpc import RpcClient
 from ..typed_tx import TypedTransaction, TypedTxClient
-from ..wallet import HybridSigner
+from ..wallet import AccountSigner
 
 _REF = re.compile(r"^[0-9a-f]{64}$")
 
@@ -33,11 +33,11 @@ def set_split_op(rule: dict[str, Any] | None) -> dict[str, Any]:
     return {"set_split": {"rule": rule}}
 
 
-def refund_payment(rpc: RpcClient, signer: HybridSigner, pay_ref: str, amount: int) -> Any:
+def refund_payment(rpc: RpcClient, signer: AccountSigner, pay_ref: str, amount: int) -> Any:
     """Refund ``amount`` of the payment record ``pay_ref``, as its payee."""
     return TypedTxClient(rpc).send(signer, TypedTransaction(kind="Payment", fields={"op": refund_op(pay_ref, amount)}))
 
 
-def set_payee_split(rpc: RpcClient, signer: HybridSigner, rule: dict[str, Any] | None) -> Any:
+def set_payee_split(rpc: RpcClient, signer: AccountSigner, rule: dict[str, Any] | None) -> Any:
     """Set (or clear) the split rule every payment to the signer's account is divided by."""
     return TypedTxClient(rpc).send(signer, TypedTransaction(kind="Payment", fields={"op": set_split_op(rule)}))

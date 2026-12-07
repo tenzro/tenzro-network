@@ -27,7 +27,7 @@ one package per capability, each installable on its own:
 
 | Package | What it holds |
 | --- | --- |
-| `@tenzro/core` | `RpcClient` with discovery and by-name calls, configuration, `ApiError`, types, access and sign-in (DPoP, HTTP signatures, OAuth), the `HybridSigner` interface with the hardware and passkey signers, wallets, `TypedTxClient` and every transaction builder, `SseDecoder` |
+| `@tenzro/core` | `RpcClient` with discovery and by-name calls, configuration, `ApiError`, types, access and sign-in (DPoP, HTTP signatures, OAuth), the `AccountSigner` interface with the hardware signer and the passkey login device, wallets, `TypedTxClient` and every transaction builder, `SseDecoder` |
 | `@tenzro/payments` | x402 payers and the publisher gate (`web`), MPP, Permit2, funding, ledger payments in any accepted asset (`ledger-pay`) |
 | `@tenzro/settlement` | escrow, the split engine, settlement plans |
 | `@tenzro/agents` | delegated agents: Terms, agent wallets and bonds, payments, governance, lifecycle |
@@ -110,7 +110,7 @@ picks operators.
 
 ## Signing
 
-Every signature comes from hardware. On a server or desktop, `openHardwareSigner({ label })` opens a P-256 key held in the TPM 2.0 (Linux, Windows) or the Secure Enclave (macOS) through `@tenzro/device-key`; in a browser, signing is a passkey assertion (`WebAuthnSigner`). The ML-DSA-65 leg the hardware derives is added and the node checks both as one composite signature; both are required. An account signs nothing until it has enrolled an ML-DSA-65 key: `AccountKeysClient.sendEnrolling(signer, tx)` sends a transaction and, when the node answers that no key is enrolled, enrols the hardware's key and sends it again. With no hardware the SDK refuses to sign; there is no software key.
+Every account signature comes from hardware and is ML-DSA-65: the 1952-byte key names the account (address `SHA-256("tenzro/account" || 0x03 || key)[..20]`) and signs a 3309-byte signature, sent as `{"ml_dsa": hex}`. On a server or desktop, `openHardwareSigner({ label })` opens the account key held by or derived from the TPM 2.0 (Linux, Windows) or the Secure Enclave (macOS) through `@tenzro/device-key`; in a browser the key lives in the user's wallet, which a passkey only unlocks. A signer that holds an SLH-DSA-SHAKE-192s key adds the second leg (`{"ml_dsa": hex, "slh_dsa": hex}`), which root objects require; `AccountKeysClient.enrollSlhDsaKey(signer)` enrolls it. The hardware P-256 key (`externalPublicKey`, `signExternal`, `attest`) is attestation evidence and ES256 for external protocols (DPoP, HTTP message signatures), never Tenzro authority. With no hardware the SDK refuses to sign; there is no software key.
 
 `client.transactions` builds and signs every consensus transaction type (`TX_KINDS`): `send(signer, { kind, fields })`. The node only encodes the signing payload (`tenzro_getSigningPayload`), and the SDK checks that the encoding is the transaction it built before the signer signs. `client.wallet.sendSelfCustody({ signer, to, value })` is the shorthand for a TNZO transfer. `client.transactions.prepare(from, tx)` is a dry run: the node encodes the signing payload, the SDK checks it, and nothing is signed or submitted.
 

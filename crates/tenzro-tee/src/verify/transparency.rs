@@ -202,6 +202,7 @@ mod tests {
             user_data: vec![],
             tcb_status: String::new(),
             platform_id: vec![chip; 64],
+            custody: crate::verify::HardwareCustody::OperatorOwned,
             measurements: vec![],
             details: BTreeMap::new(),
         }

@@ -1,19 +1,24 @@
 # tenzro-device-key
 
-Hardware-backed device keys for Tenzro: P-256 keys created and used inside a
+Hardware-backed device keys for Tenzro: a hardware P-256 key (attestation
+evidence and external formats, never Tenzro authority) created and used inside a
 TPM 2.0 (Linux `/dev/tpmrm0`, Windows TBS), the Apple Secure Enclave
 (CryptoKit) or the Android Keystore (StrongBox, else the trusted environment),
-and keys the hardware cannot hold derived on demand from one it does.
+and the keys the hardware cannot hold (ML-DSA-65, SLH-DSA-SHAKE-192s, ML-KEM-768, X25519, Ed25519) derived on demand from one it does. ML-DSA-65 is the key that signs as Tenzro authority.
 
 ## Capabilities
 
-1. **Signing** (`signer::open_or_create(label)`, `DeviceKey::sign_prehash`):
-   ECDSA P-256 inside the hardware. The private key never enters process
-   memory.
+1. **Signing**: `signer::HardwareAccountSigner` signs as Tenzro authority with
+   the derived ML-DSA-65 key (and the SLH-DSA-SHAKE-192s key where a second
+   leg is required). `signer::open_or_create(label)` and
+   `DeviceKey::sign_prehash` give ECDSA P-256 inside the hardware, for
+   attestation evidence and external formats such as ES256; it authorises
+   nothing on Tenzro. The hardware private key never enters process memory.
 2. **Secret wrapping** (`DeviceKey::wrap_secret` / `unwrap_secret`): ECIES to
    the device's agreement key, recoverable only by the same hardware.
-3. **Derivation** (`derive::DerivationRoot`): Ed25519, X25519 and ML-DSA-65
-   keys derived on demand. The root is a non-exportable hardware
+3. **Derivation** (`derive::DerivationRoot`): ML-DSA-65, SLH-DSA-SHAKE-192s,
+   ML-KEM-768, X25519 and Ed25519 keys derived on demand (Ed25519 only for
+   transport identifiers and the VRF). The root is a non-exportable hardware
    key:
    - TPM: an HMAC-SHA256 key the TPM generated (`TPM2_Create`), usable only
      through `TPM2_PolicySigned` by the machine's attestation key: every use
@@ -38,7 +43,7 @@ and keys the hardware cannot hold derived on demand from one it does.
 
    ```rust,ignore
    let root = tenzro_device_key::DerivationRoot::open_or_create()?;
-   let sig = root.with_ed25519("tenzro/validator/ed25519", |k| k.sign(b"message"))?;
+   let vk = root.ml_dsa65_public("tenzro/account/owner")?;
    ```
 
    A machine with no TPM, no Secure Enclave and no hardware-backed Android
@@ -113,8 +118,8 @@ attestation depend on them.
 The enclave key is a SEP-wrapped blob stored under
 `~/Library/Application Support/Tenzro/device-keys/<sha256(label)>/`
 (override with `TENZRO_DEVICE_KEY_DIR`); it is useless on any other machine.
-There is no Secure Enclave in virtual machines, and the enclave offers no
-Ed25519, which is why keys on other curves are derived.
+There is no Secure Enclave in virtual machines, and the enclave holds only
+P-256, which is why every other key type is derived.
 
 ## Cargo features
 

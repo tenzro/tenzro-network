@@ -12,11 +12,11 @@ use tenzro_sdk::config::SdkConfig;
 use tenzro_sdk::device::{BindDeviceRequest, DeviceAssertion, TransferAuthority};
 use tenzro_sdk::error::SdkResult;
 use tenzro_sdk::passkey_client::{
-    CreatePasskeySessionParams, CustodyAuthorization, CustodyOperation, EnrollPasskeyParams,
+    CreatePasskeySessionParams, CustodyAuthorization, CustodyOperation, EnrollAccountKeyParams,
     RevokeJwtParams,
 };
 use tenzro_sdk::rpc::RpcClient;
-use tenzro_sdk::wallet::HybridSigner;
+use tenzro_sdk::wallet::AccountSigner;
 use tenzro_sdk::{
     Address, AuditFilter, PageRequest, RegisterHumanParams, SettlementRequest, TenzroClient,
     TxKind, TypedTransaction,
@@ -62,7 +62,6 @@ fn answer(method: &str, params: &Value) -> Value {
         "tenzro_createCustodyChallenge" => json!({
             "challenge_id": "c1",
             "challenge_hex": format!("0x{}", "33".repeat(32)),
-            "webauthn_challenge": "w",
             "account_address": format!("0x{}", "11".repeat(32)),
             "target_hex": "0x",
             "nonce_hex": format!("0x{}", "22".repeat(16)),
@@ -154,20 +153,23 @@ impl Node {
 struct Signer;
 
 #[async_trait::async_trait]
-impl HybridSigner for Signer {
-    fn p256_public_key(&self) -> [u8; 64] {
-        [7; 64]
+impl AccountSigner for Signer {
+    fn ml_dsa_public_key(&self) -> Vec<u8> {
+        vec![7; 1952]
     }
-    fn ml_dsa_public_key(&self) -> Option<Vec<u8>> {
+    fn slh_dsa_public_key(&self) -> Option<Vec<u8>> {
         None
     }
-    async fn sign_composite(&self, _m: &[u8]) -> SdkResult<([u8; 64], Option<Vec<u8>>)> {
-        Ok(([9; 64], None))
+    async fn sign_ml_dsa(&self, _m_prime: &[u8]) -> SdkResult<Vec<u8>> {
+        Ok(vec![9; 3309])
     }
-    async fn sign_ml_dsa_leg(&self, _m_prime: &[u8]) -> SdkResult<Vec<u8>> {
-        unreachable!("this signer holds no ML-DSA-65 key")
+    async fn sign_slh_dsa(&self, _m_prime: &[u8]) -> SdkResult<Vec<u8>> {
+        unreachable!("this signer holds no SLH-DSA key")
     }
-    async fn sign_p256(&self, _m: &[u8]) -> SdkResult<[u8; 64]> {
+    fn external_public_key(&self) -> [u8; 64] {
+        [7; 64]
+    }
+    async fn sign_external(&self, _data: &[u8]) -> SdkResult<[u8; 64]> {
         Ok([9; 64])
     }
 }
@@ -183,18 +185,28 @@ impl tenzro_sdk::DpopProver for Prover {
     }
 }
 
-struct PqKey;
+/// A signer with an SLH-DSA key, as an identity root has.
+struct RootSigner(u8);
 
 #[async_trait::async_trait]
-impl tenzro_sdk::PqRotationKey for PqKey {
-    fn verifying_key(&self) -> Vec<u8> {
-        vec![1; 4]
+impl AccountSigner for RootSigner {
+    fn ml_dsa_public_key(&self) -> Vec<u8> {
+        vec![self.0; 1952]
     }
-    fn backend(&self) -> &'static str {
-        "tpm"
+    fn slh_dsa_public_key(&self) -> Option<Vec<u8>> {
+        Some(vec![self.0 + 1; 48])
     }
-    async fn sign_ml_dsa(&self, _c: &[u8], _m: &[u8]) -> SdkResult<Vec<u8>> {
-        Ok(vec![2; 4])
+    async fn sign_ml_dsa(&self, _m_prime: &[u8]) -> SdkResult<Vec<u8>> {
+        Ok(vec![self.0 + 2; 3309])
+    }
+    async fn sign_slh_dsa(&self, _m_prime: &[u8]) -> SdkResult<Vec<u8>> {
+        Ok(vec![self.0 + 3; 16224])
+    }
+    fn external_public_key(&self) -> [u8; 64] {
+        [self.0; 64]
+    }
+    async fn sign_external(&self, _data: &[u8]) -> SdkResult<[u8; 64]> {
+        Ok([self.0; 64])
     }
 }
 
@@ -211,8 +223,7 @@ fn custody_authorization() -> CustodyAuthorization {
     CustodyAuthorization {
         challenge_id: "c1".into(),
         credential_id_hex: "cd".into(),
-        assertion: json!({ "a": 1 }),
-        ml_dsa_signature_hex: None,
+        signature: json!({ "ml_dsa": "aa" }),
         anchor: None,
     }
 }
@@ -225,7 +236,7 @@ async fn every_binding_sends_the_params_the_node_reads() {
     let c =
         TenzroClient::with_rpc(SdkConfig::builder().endpoint(&url).build().unwrap(), rpc).unwrap();
     let s = Signer;
-    let signer: Arc<dyn HybridSigner> = Arc::new(Signer);
+    let signer: Arc<dyn AccountSigner> = Arc::new(Signer);
     let h = h32();
     let mut covered: BTreeSet<String> = BTreeSet::new();
     macro_rules! expect {
@@ -281,10 +292,11 @@ async fn every_binding_sends_the_params_the_node_reads() {
     expect!("tenzro_verifyAdminAudit", json!({}));
 
     // Auth, onboarding and agents
-    let key = "07".repeat(64);
+    let key = "07".repeat(1952);
+    let slh_key = "08".repeat(48);
     let _ = c
         .auth()
-        .onboard_human("Alice", "cd", &key, None, |_| async {
+        .onboard_human("Alice", "cd", &key, &slh_key, None, |_| async {
             Ok(custody_authorization())
         })
         .await;
@@ -294,6 +306,7 @@ async fn every_binding_sends_the_params_the_node_reads() {
             "display_name": "Alice",
             "credential_id": "cd",
             "public_key": key,
+            "slh_dsa_public_key": slh_key,
             "authorization": serde_json::to_value(custody_authorization()).unwrap(),
         }),
     );
@@ -351,12 +364,12 @@ async fn every_binding_sends_the_params_the_node_reads() {
         .revoke_identity(&s, "0x11", AGENT, None, None, |_| async {
             Ok(tenzro_sdk::auth::RootApproval {
                 root_public_key: vec![7],
-                signature: json!({ "classical": {} }),
+                signature: json!({ "ml_dsa": "aa" }),
             })
         })
         .await;
     let revocation = node.last("tenzro_revokeIdentity");
-    assert_eq!(revocation["public_key"], "07".repeat(64));
+    assert_eq!(revocation["public_key"], "07".repeat(1952));
     assert_eq!(revocation["tx_type"]["RevokeIdentity"]["op"]["did"], AGENT);
     covered.insert("tenzro_revokeIdentity".into());
     let _ = c.auth().refresh_token("r1", &Prover).await;
@@ -401,19 +414,19 @@ async fn every_binding_sends_the_params_the_node_reads() {
     expect!("tenzro_getPayeeSplit", json!({ "payee": ADDR }));
 
     // Passkeys and custody
-    let enroll: EnrollPasskeyParams = serde_json::from_value(json!({
-        "passkey_public_key_hex": "aa",
+    let enroll: EnrollAccountKeyParams = serde_json::from_value(json!({
+        "account_public_key_hex": "aa",
+        "slh_dsa_public_key_hex": "bb",
         "credential_id_hex": "cd",
-        "ml_dsa_public_key_hex": "ef",
     }))
     .unwrap();
     let _ = c.passkey_rpc().enroll(enroll).await;
     expect!(
-        "tenzro_enrollPasskey",
+        "tenzro_enrollAccountKey",
         json!({
-            "passkey_public_key_hex": "aa",
+            "account_public_key_hex": "aa",
+            "slh_dsa_public_key_hex": "bb",
             "credential_id_hex": "cd",
-            "ml_dsa_public_key_hex": "ef",
             "salt": 0,
         }),
     );
@@ -457,8 +470,9 @@ async fn every_binding_sends_the_params_the_node_reads() {
         .register_human(&RegisterHumanParams {
             display_name: "Alice".into(),
             public_key: "aa".into(),
+            slh_dsa_public_key: "bb".into(),
             credential_id: "cd".into(),
-            proof: json!({ "classical": {} }),
+            proof: json!({ "ml_dsa": "aa", "slh_dsa": "bb" }),
         })
         .await;
     expect!(
@@ -467,8 +481,9 @@ async fn every_binding_sends_the_params_the_node_reads() {
             "identity_type": "human",
             "display_name": "Alice",
             "public_key": "aa",
+            "slh_dsa_public_key": "bb",
             "credential_id": "cd",
-            "proof": { "classical": {} },
+            "proof": { "ml_dsa": "aa", "slh_dsa": "bb" },
         }),
     );
     let machine: tenzro_sdk::identity::RegisterMachineParams = serde_json::from_value(json!({
@@ -521,14 +536,28 @@ async fn every_binding_sends_the_params_the_node_reads() {
         "tenzro_updateIdentity",
         json!({ "did": DID, "update": { "kind": "resource" } }),
     );
-    let _ = c.identity().rotate_identity_to_pq(&s, &PqKey, DID, 1).await;
-    let r = node.last("tenzro_rotateIdentityToPq");
+    let _ = c
+        .identity()
+        .rotate_identity_key(&RootSigner(1), &RootSigner(10), "tpm", DID, 1)
+        .await;
+    let r = node.last("tenzro_rotateIdentityKey");
     assert_eq!(r["did"], DID);
-    assert_eq!(r["new_pq_key"], "01010101");
+    assert_eq!(r["new_key"]["ml_dsa"], hex::encode(vec![10u8; 1952]));
+    assert_eq!(r["new_key"]["slh_dsa"], hex::encode(vec![11u8; 48]));
     assert_eq!(r["backend"], "tpm");
     assert_eq!(r["sequence"], 1);
-    assert_eq!(r["new_key_signature"], "02020202");
-    covered.insert("tenzro_rotateIdentityToPq".into());
+    assert_eq!(r["replaced_key_signature"]["ml_dsa"], hex::encode(vec![3u8; 3309]));
+    assert_eq!(r["replaced_key_signature"]["slh_dsa"], hex::encode(vec![4u8; 16224]));
+    assert_eq!(r["new_key_signature"]["ml_dsa"], hex::encode(vec![12u8; 3309]));
+    assert_eq!(r["new_key_signature"]["slh_dsa"], hex::encode(vec![13u8; 16224]));
+    // An identity root's rotation is signed with both legs by both keys.
+    assert!(
+        c.identity()
+            .rotate_identity_key(&s, &RootSigner(10), "tpm", DID, 2)
+            .await
+            .is_err()
+    );
+    covered.insert("tenzro_rotateIdentityKey".into());
 
     // Devices
     let bind = BindDeviceRequest {
@@ -569,7 +598,7 @@ async fn every_binding_sends_the_params_the_node_reads() {
             "c1",
             &TransferAuthority::Controller {
                 controller_did: DID.into(),
-                authorization: assertion(),
+                controller_signature_hex: "ab".into(),
             },
         )
         .await;
@@ -581,7 +610,7 @@ async fn every_binding_sends_the_params_the_node_reads() {
             "challenge_id": "c1",
             "authority": "controller",
             "controller_did": DID,
-            "authorization": serde_json::to_value(assertion()).unwrap(),
+            "controller_signature_hex": "ab",
         }),
     );
     let _ = c.device().route_payment("100", Some("usdc"), Some(5)).await;
@@ -636,7 +665,7 @@ async fn every_binding_sends_the_params_the_node_reads() {
     assert_eq!(p["tx_type"], json!({ "Transfer": { "amount": 1 } }));
     covered.insert("tenzro_getSigningPayload".into());
     let sent = node.last("tenzro_sendRawTransaction");
-    assert_eq!(sent["public_key"], "07".repeat(64));
+    assert_eq!(sent["public_key"], "07".repeat(1952));
     assert_eq!(sent["chain_id"], 13380);
     assert_eq!(sent["nonce"], 5);
     covered.insert("tenzro_sendRawTransaction".into());
@@ -932,8 +961,9 @@ async fn every_binding_sends_the_params_the_node_reads() {
     let pref = node.last("tenzro_setSettlementPreference");
     assert_eq!(pref["payee_did"], DID);
     assert_eq!(pref["asset"], "tnzo");
-    assert_eq!(pref["public_key"], "07".repeat(64));
-    assert_eq!(pref["signature"]["classical"]["form"], "raw");
+    assert_eq!(pref["public_key"], "07".repeat(1952));
+    assert_eq!(pref["signature"]["ml_dsa"], hex::encode(vec![9u8; 3309]));
+    assert!(pref["signature"].get("slh_dsa").is_none());
     assert!(pref["timestamp_ms"].is_i64());
     covered.insert("tenzro_setSettlementPreference".into());
     let permit = tenzro_sdk::permit2::Permit2VerifyAndConsumeRequest {
@@ -988,8 +1018,8 @@ async fn every_binding_sends_the_params_the_node_reads() {
     let _ = c.settlement().close_payment_channel(&s, &h).await;
     let close = node.last("tenzro_closePaymentChannel");
     assert_eq!(close["channel_id"], h);
-    assert_eq!(close["public_key"], "07".repeat(64));
-    assert_eq!(close["signature"]["classical"]["form"], "raw");
+    assert_eq!(close["public_key"], "07".repeat(1952));
+    assert_eq!(close["signature"]["ml_dsa"], hex::encode(vec![9u8; 3309]));
     assert!(close["timestamp_ms"].is_i64());
     covered.insert("tenzro_closePaymentChannel".into());
     let _ = c.settlement().get_meter_bond(&h).await;

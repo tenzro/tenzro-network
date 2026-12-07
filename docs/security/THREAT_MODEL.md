@@ -10,9 +10,9 @@ except where they widen an attack surface.
 
 | Asset | Where it lives | Compromise impact |
 |---|---|---|
-| Validator consensus keys (composite ML-DSA-65 + P-256) | nowhere at rest: the P-256 leg is a TPM or Secure Enclave key; the ML-DSA-65 leg is derived per use from the validator's TPM (a TPM-generated HMAC key usable only with a fresh signature by the machine's endorsement-certified attestation key) or Secure Enclave, and wiped after use | Checkpoint equivocation (slashable), forged checkpoint votes |
-| Bridge signing keys (secp256k1) | a hardware wallet (Ledger, Trezor, GridPlus) behind `EvmTransactionSigner::from_hardware`; no raw-key backend exists | Unauthorized outbound transfers on connected chains |
-| User/agent wallet keys | the holder's passkey, TPM or Secure Enclave; the node keeps watch-only bindings and mints no keys | Theft of TNZO and bridged assets |
+| Validator consensus keys (ML-DSA-65 and SLH-DSA-SHAKE-192s) | nowhere at rest: both keys are derived per use from the validator's hardware root (a TPM-generated HMAC key usable only with a fresh signature by the machine's endorsement-certified attestation key, or the Secure Enclave) and wiped after use | Checkpoint equivocation (slashable), forged checkpoint votes |
+| Bridge signing keys (ML-DSA-65 and SLH-DSA-SHAKE-192s for attestations; the destination chain's key for outbound transactions) | for the destination chain's key, a hardware wallet (Ledger, Trezor, GridPlus) behind `EvmTransactionSigner::from_hardware`; no raw-key backend exists | Unauthorized outbound transfers on connected chains |
+| User/agent wallet keys | ML-DSA-65 keys derived from the holder's passkey (WebAuthn PRF), TPM or Secure Enclave; the node keeps watch-only bindings and mints no keys | Theft of TNZO and bridged assets |
 | Ledger state (balances, staking, escrow, channels) | RocksDB column families (`CF_ACCOUNTS`, `CF_SETTLEMENTS`, `CF_CHANNELS`, ...) | Balance corruption, double-spends |
 | TDIP identities + delegation scopes | `CF_IDENTITIES` | Agent impersonation, spend-ceiling bypass |
 | Node access policy and the access-token signing key | `access.toml`; key derived from the node's hardware root | Every admin-class RPC (cross-chain mint/burn, compliance freeze) |
@@ -55,7 +55,7 @@ except where they widen an attack surface.
    endpoint after both ends prove their hardware keys
    (`channel.rs`); every frame is MAC'd and bounded-decoded
    (`wire.rs Frame::decode`). A checkpoint vote counts only if its
-   composite ML-DSA-65 + P-256 signature verifies under a committee
+   ML-DSA-65 signature verifies under a committee
    key (`checkpoint.rs VoteCollector::add`), and a certificate needs a
    quorum of seats (`Certificate::verify`). Two signatures on different
    checkpoints with one index are evidence, recorded on chain by
@@ -95,7 +95,7 @@ except where they widen an attack surface.
   Fuzzed by `fuzz/bridge_route_delivery`.
 - Replay: each delivery nonce is recorded in consensus state
   (`bridge_nonce:<route>:<nonce>`) and refused for good once used.
-- Key theft: the relayer key is a secp256k1 key in a hardware wallet
+- Key theft: the relayer key is the destination chain's key (for example secp256k1, an external format) in a hardware wallet
   (`evm_signer.rs EvmTransactionSigner::from_hardware`); no constructor
   takes key bytes. It pays fees only: every transaction it signs carries
   zero native value.
@@ -127,7 +127,7 @@ except where they widen an attack surface.
 - Authority bypass: every payment path asks the agent's consensus Terms
   (`check_agent_payment`) and the VM checks every `AgentAct`; no node keeps a
   second authority store (`agent_authority.rs` gate test).
-- Credential forgery: Ed25519 verification with recursive trust-chain
+- Credential forgery: ML-DSA-65 verification with recursive trust-chain
   traversal, cycle detection, and trust-root anchoring.
 
 ### Generative media
@@ -147,8 +147,8 @@ except where they widen an attack surface.
 1. **Bridge routes trust their committees.** Until light clients are
    installed for a chain family, a route's safety rests on its committee
    quorum (bounded by the caps, the breaker and the supply invariant).
-2. **A relayer key is a hardware wallet outside the TPM.** A secp256k1
-   key cannot live in a TPM or a Secure Enclave, so the relayer's custody
+2. **A relayer key is a hardware wallet outside the TPM.** The destination chain's
+   key (for example secp256k1) cannot live in a TPM or a Secure Enclave, so the relayer's custody
    is the hardware wallet's and its operator's handling of it.
 3. **A media receipt binds bytes, not fidelity.** The commitment
    proves which bytes the provider produced, not that they are the

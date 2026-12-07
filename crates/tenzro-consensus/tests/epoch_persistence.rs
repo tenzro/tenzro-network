@@ -29,7 +29,6 @@ use tenzro_consensus::epoch_manager::{EpochManager, EpochStateStore};
 use tenzro_consensus::error::{ConsensusError, Result};
 use tenzro_consensus::validator::ValidatorInfo;
 use tenzro_consensus::validator_key::ValidatorPublicKey;
-use tenzro_crypto::P256KeyPair;
 use tenzro_crypto::pq::MlDsaSigningKey;
 use tenzro_types::primitives::{Address, BlockHeight};
 
@@ -73,12 +72,7 @@ impl EpochStateStore for FailingEpochStore {
 
 fn test_validator(stake: u128) -> ValidatorInfo {
     let pq = MlDsaSigningKey::generate();
-    let ec = P256KeyPair::generate();
-    let key = ValidatorPublicKey::new(
-        pq.verifying_key_bytes().to_vec(),
-        ec.public_key_sec1().to_vec(),
-    )
-    .unwrap();
+    let key = ValidatorPublicKey::new(pq.verifying_key_bytes().to_vec()).unwrap();
     let mut addr_bytes = [0u8; 32];
     addr_bytes.copy_from_slice(&key.fingerprint());
     ValidatorInfo::new(Address::new(addr_bytes), key, addr_bytes, stake)

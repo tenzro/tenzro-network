@@ -712,7 +712,7 @@ impl TenzroClient {
     }
 
     /// Creates a typed transaction client: every consensus transaction type,
-    /// signed with the caller's own hybrid key.
+    /// signed with the caller's own ML-DSA-65 account key.
     pub fn transactions(&self) -> crate::typed_tx::TypedTxClient {
         crate::typed_tx::TypedTxClient::new(self.rpc.clone())
     }

@@ -59,7 +59,7 @@ pub struct IssuerRecord {
     /// The key version: the identity's rotation sequence. It rises with each
     /// on-chain identity key update.
     pub version: u64,
-    pub ed25519: [u8; 32],
+    /// The identity's ML-DSA-65 verifying key.
     pub ml_dsa: Vec<u8>,
 }
 
@@ -144,9 +144,9 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// The public keys of the identity key derived under `label`.
-pub fn issuer_publics(root: &dyn RemoteDerive, label: &str) -> crate::Result<([u8; 32], Vec<u8>)> {
-    Ok((root.ed25519_public(label)?, root.ml_dsa65_public(label)?))
+/// The ML-DSA-65 verifying key of the identity key derived under `label`.
+pub fn issuer_public(root: &dyn RemoteDerive, label: &str) -> crate::Result<Vec<u8>> {
+    root.ml_dsa65_public(label)
 }
 
 /// Milliseconds since the Unix epoch.
@@ -168,7 +168,6 @@ impl Clock for SystemClock {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use ed25519_dalek::{Signer as _, SigningKey};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use tenzro_crypto::pq::{MlDsaSigningKey, context};
@@ -182,7 +181,7 @@ pub(crate) mod tests {
 
     /// An identity as a chain records it: one key per version.
     pub(crate) struct Chain {
-        pub(crate) keys: Mutex<Vec<(MlDsaSigningKey, SigningKey)>>,
+        pub(crate) keys: Mutex<Vec<MlDsaSigningKey>>,
         pub(crate) revoked: Mutex<Vec<[u8; 32]>>,
     }
 
@@ -197,10 +196,7 @@ pub(crate) mod tests {
         }
         /// The identity's key update: a new key at the next version.
         pub(crate) fn rotate(&self) {
-            self.keys.lock().unwrap().push((
-                MlDsaSigningKey::generate(),
-                SigningKey::from_bytes(&rand::random()),
-            ));
+            self.keys.lock().unwrap().push(MlDsaSigningKey::generate());
         }
         pub(crate) fn version(&self) -> u64 {
             self.keys.lock().unwrap().len() as u64
@@ -213,10 +209,9 @@ pub(crate) mod tests {
     impl IssuerResolver for Chain {
         fn resolve(&self, _identity: &str) -> DelegationResult<IssuerRecord> {
             let keys = self.keys.lock().unwrap();
-            let (ml, ed) = keys.last().unwrap();
+            let ml = keys.last().unwrap();
             Ok(IssuerRecord {
                 version: keys.len() as u64,
-                ed25519: ed.verifying_key().to_bytes(),
                 ml_dsa: ml.verifying_key_bytes().to_vec(),
             })
         }
@@ -242,13 +237,11 @@ pub(crate) mod tests {
         }
     }
     impl RemoteDerive for ChainRoot {
-        fn ed25519_public(&self, label: &str) -> crate::Result<[u8; 32]> {
-            let (i,) = self.at(label);
-            Ok(self.0.keys.lock().unwrap()[i].1.verifying_key().to_bytes())
+        fn ed25519_public(&self, _: &str) -> crate::Result<[u8; 32]> {
+            unimplemented!()
         }
-        fn ed25519_sign(&self, label: &str, m: &[u8]) -> crate::Result<[u8; 64]> {
-            let (i,) = self.at(label);
-            Ok(self.0.keys.lock().unwrap()[i].1.sign(m).to_bytes())
+        fn ed25519_sign(&self, _: &str, _: &[u8]) -> crate::Result<[u8; 64]> {
+            unimplemented!()
         }
         fn vrf_prove(&self, _: &str, _: &[u8]) -> crate::Result<tenzro_crypto::vrf::VrfProof> {
             unimplemented!()
@@ -263,17 +256,20 @@ pub(crate) mod tests {
         ) -> crate::Result<zeroize::Zeroizing<[u8; 32]>> {
             unimplemented!()
         }
+        fn slh_dsa_public(&self, _: &str) -> crate::Result<Vec<u8>> {
+            unimplemented!()
+        }
+        fn slh_dsa_sign(&self, _: &str, _: &[u8], _: &[u8]) -> crate::Result<Vec<u8>> {
+            unimplemented!()
+        }
         fn ml_dsa65_public(&self, label: &str) -> crate::Result<Vec<u8>> {
             let (i,) = self.at(label);
-            Ok(self.0.keys.lock().unwrap()[i]
-                .0
-                .verifying_key_bytes()
-                .to_vec())
+            Ok(self.0.keys.lock().unwrap()[i].verifying_key_bytes().to_vec())
         }
         fn ml_dsa65_sign(&self, label: &str, ctx: &[u8], m: &[u8]) -> crate::Result<Vec<u8>> {
             assert!(ctx == context::SESSION_DELEGATION || ctx == context::BATCH_ROOT);
             let (i,) = self.at(label);
-            Ok(self.0.keys.lock().unwrap()[i].0.sign(
+            Ok(self.0.keys.lock().unwrap()[i].sign(
                 if ctx == context::BATCH_ROOT {
                     context::BATCH_ROOT
                 } else {

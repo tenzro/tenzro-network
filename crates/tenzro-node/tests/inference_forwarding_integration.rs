@@ -930,7 +930,7 @@ async fn receipting_provider() -> MockProvider {
             .unwrap();
     let handler = Arc::new(ReceiptingProvider {
         signer: tenzro_crypto::batch::ImmediateRecordSigner::new(Arc::new(
-            tenzro_crypto::composite::testing::TestHybridSigner::hybrid(0x51),
+            tenzro_crypto::account_signature::testing::TestAccountSigner::new(0x51),
         )),
         seen: seen.clone(),
     });

@@ -1,6 +1,6 @@
 {
   "name": "tenzro-tui",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "private": true,
   "description": "Interactive terminal console for a Tenzro node and wallet, built on tenzro-sdk",
   "license": "Apache-2.0",

@@ -377,17 +377,13 @@ impl Ledger {
                 identity_type: "human".into(),
                 display_name: String::new(),
                 controller_pubkey: Vec::new(),
-                key_type: "p256".into(),
+                key_type: "ML-DSA-65".into(),
                 wallet_id: String::new(),
                 wallet_address: tenzro_types::primitives::Address::new(addr),
-                pq_verifying_key: Vec::new(),
+                slh_dsa_verifying_key: Vec::new(),
                 metadata: Default::default(),
                 proof: tenzro_types::identity::RegistrationProof::Hardware {
-                    signature: tenzro_types::account_signature::CompositeSignature::classical(
-                        tenzro_types::account_signature::ClassicalProof::Raw {
-                            signature: Vec::new(),
-                        },
-                    ),
+                    signature: tenzro_types::account_signature::AccountSignature::new(Vec::new()),
                 },
             };
             state.set_storage(

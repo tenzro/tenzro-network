@@ -666,7 +666,7 @@ mod tests {
             proof: bincode::serialize(&proof).unwrap(),
         }];
         let signer = tenzro_crypto::batch::ImmediateRecordSigner::new(std::sync::Arc::new(
-            tenzro_crypto::testing::TestHybridSigner::random(),
+            tenzro_crypto::testing::TestAccountSigner::random(),
         ));
         let response = tenzro_model::SlaManager::build_response(
             &probe,
@@ -837,7 +837,7 @@ mod tests {
         tenzro_crypto::batch::ImmediateRecordSigner,
         tenzro_types::primitives::Address,
     ) {
-        use tenzro_crypto::testing::TestHybridSigner;
+        use tenzro_crypto::testing::TestAccountSigner;
         use tenzro_crypto::vrf::VrfSecretKey;
 
         let mgr = tenzro_model::SlaManager::new(
@@ -848,7 +848,7 @@ mod tests {
             .issue_probe(None, "unit-0", 0, 0, 10_000, Some(burst_work()))
             .unwrap();
         let signer = tenzro_crypto::batch::ImmediateRecordSigner::new(std::sync::Arc::new(
-            TestHybridSigner::random(),
+            TestAccountSigner::random(),
         ));
         let provider_address = tenzro_types::primitives::Address::new([2u8; 32]);
         (mgr, probe, signer, provider_address)
@@ -947,7 +947,7 @@ mod tests {
     /// units come back available and the over-claimed ones do not.
     #[test]
     fn a_burst_separates_real_units_from_over_claimed_ones() {
-        use tenzro_crypto::testing::TestHybridSigner;
+        use tenzro_crypto::testing::TestAccountSigner;
         use tenzro_crypto::vrf::VrfSecretKey;
 
         let mgr = tenzro_model::SlaManager::new(
@@ -967,7 +967,7 @@ mod tests {
                 .issue_probe(None, &did, epoch, 0, deadline, Some(burst_work()))
                 .unwrap();
             let signer = tenzro_crypto::batch::ImmediateRecordSigner::new(std::sync::Arc::new(
-                TestHybridSigner::random(),
+                TestAccountSigner::random(),
             ));
             let addr = tenzro_types::primitives::Address::new([i as u8; 32]);
             let result = if i < real_units {

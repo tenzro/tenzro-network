@@ -18,9 +18,9 @@ pub mod params {
     pub const C_TILDE_BYTES: usize = 48;
     /// Domain of the digest of a committee's keys a proof is bound to.
     pub const KEYS_DOMAIN: &[u8] = b"tenzro/compact-certificate/keys";
-    /// The composite label session signatures of this parameter set carry
-    /// as their ML-DSA context.
-    pub const LABEL: &[u8] = b"COMPSIG-MLDSA65-ECDSA-P256-SHA512";
+    /// The label validator signatures of this parameter set carry as their
+    /// ML-DSA context.
+    pub const LABEL: &[u8] = b"TENZRO-MLDSA65-SHA512";
     /// The parameter set, as the `ml-dsa` crate names it.
     #[cfg(test)]
     pub type MlDsa = ml_dsa::MlDsa65;

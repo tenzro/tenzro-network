@@ -268,6 +268,11 @@ impl WebServer {
                 "/auth/passkey/session/:session_id/complete",
                 post(crate::web::passkey_auth::session_complete),
             )
+            .route(
+                "/auth/passkey/session/:session_id/challenge",
+                post(crate::web::passkey_auth::session_challenge),
+            )
+            .route("/auth/passkey/pq.js", get(crate::web::passkey_auth::pq_script))
             // Prometheus metrics endpoint (kept at root for standard scrapers)
             .route("/metrics", get(handlers::prometheus_metrics));
 
@@ -455,7 +460,7 @@ mod tests {
             &self,
             _challenge: &PaymentChallenge,
             _payer_did: &str,
-            _signer: &dyn tenzro_crypto::composite::HybridSigner,
+            _signer: &dyn tenzro_crypto::account_signature::AccountSigner,
         ) -> tenzro_payments::Result<PaymentCredential> {
             Err(tenzro_payments::PaymentError::CredentialError(
                 "challenge-only protocol".to_string(),

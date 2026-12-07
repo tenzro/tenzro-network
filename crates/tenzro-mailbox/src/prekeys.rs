@@ -95,7 +95,7 @@ impl Mailbox {
             return Err(MailboxError::Recipient { max: MAX_DID_LEN });
         }
         let voucher = &fetch.voucher;
-        let binding = fetch_binding(&self.signer.public_key().p256, recipient, &fetch.nonce);
+        let binding = fetch_binding(&self.signer.public_key().ml_dsa, recipient, &fetch.nonce);
         let escrow = self.check_voucher(voucher, &binding, now_ms).await?;
         let id = fetch_id(&voucher.escrow_id, &binding);
         let recipient_key: [u8; 32] = Sha256::digest(recipient.as_bytes()).into();

@@ -1,12 +1,8 @@
 package com.tenzro.sdk
 
 import java.io.File
-import java.math.BigInteger
-import java.security.KeyFactory
-import java.security.interfaces.ECPublicKey
-import java.security.spec.ECPoint
-import java.security.spec.ECPrivateKeySpec
-import java.security.spec.ECPublicKeySpec
+import java.security.MessageDigest
+import java.util.Base64
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -15,122 +11,72 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-/** The composite format and the JCA signer, held to the shared hardware-signing vectors. */
+/** The signature format and the software signer, held to the shared signing vectors. */
 class SignerTest {
-    private val vectors = File("../fixtures/hwsign/vectors.json").readText()
+    /** The vector file's lines, split on `|`, by their first field. */
+    private val lines: Map<String, List<List<String>>> =
+        File("../fixtures/signing/composite.txt").readLines()
+            .filter { !it.startsWith("#") && it.isNotEmpty() }
+            .map { it.split("|") }
+            .groupBy({ it[0] }, { it.drop(1) })
 
-    private fun field(json: String, name: String): String =
-        Regex("\"$name\"\\s*:\\s*\"([^\"]*)\"").find(json)!!.groupValues[1]
-
-    private val cases: List<String> = Regex("\\{[^{}]*\"context\"[^{}]*\\}").findAll(vectors).map { it.value }.toList()
-
-    private fun hex(s: String) = s.removePrefix("0x").chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-
-    private val keyXy = hex(field(vectors, "p256_public_key_xy_hex"))
+    private fun hex(s: String) = s.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
     @Test
-    fun theRepresentativeMatchesEveryVector() {
-        assertEquals(3, cases.size)
-        for (c in cases) {
-            assertContentEquals(
-                hex(field(c, "m_prime_hex")),
-                Composite.messageRepresentative(field(c, "context"), hex(field(c, "message_hex"))),
-            )
+    fun `the representative matches every vector`() {
+        val cases = lines.getValue("representative")
+        assertTrue(cases.isNotEmpty())
+        for (f in cases) {
+            assertContentEquals(hex(f[2]), AccountSigning.messageRepresentative(f[0], hex(f[1])))
         }
     }
 
     @Test
-    fun theAccountAddressMatchesTheVector() =
-        assertEquals("0x" + field(vectors, "account_address_hex"), Composite.accountAddress(keyXy))
-
-    @Test
-    fun aVectorSignatureVerifiesOnlyUnderItsOwnContext() {
-        for (c in cases) {
-            val m = hex(field(c, "message_hex"))
-            val sig = hex(field(c, "raw_signature_hex"))
-            assertTrue(Composite.verifyClassical(keyXy, field(c, "context"), m, sig))
-            assertFalse(Composite.verifyClassical(keyXy, field(c, "context") + "/other", m, sig))
+    fun `the account address matches every vector`() {
+        val cases = lines.getValue("account")
+        assertTrue(cases.isNotEmpty())
+        for (f in cases) {
+            assertEquals("0x" + f[1].take(40), AccountSigning.accountAddress(hex(f[0])))
         }
     }
 
-    /** A high-S signature is returned in its low-S form, which still verifies. */
     @Test
-    fun aHighSSignatureIsNormalisedToLowS() {
-        val n = BigInteger("FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551", 16)
-        for (c in cases) {
-            val raw = hex(field(c, "raw_signature_hex"))
-            val s = BigInteger(1, raw.copyOfRange(32, 64))
-            val high = n - s
-            val highBytes = high.toByteArray().dropWhile { it == 0.toByte() }.toByteArray()
-            val highRaw = raw.copyOfRange(0, 32) + ByteArray(32 - highBytes.size) + highBytes
-            val lowS = if (s > n.shiftRight(1)) high else s
-            val back = Composite.lowS(Composite.derToRaw(Composite.rawToDer(highRaw)))
-            assertEquals(lowS, BigInteger(1, back.copyOfRange(32, 64)))
-            assertTrue(lowS <= n.shiftRight(1))
-            assertTrue(Composite.verifyClassical(keyXy, field(c, "context"), hex(field(c, "message_hex")), back))
+    fun `a key that is not an ML-DSA-65 key names no account`() {
+        assertFailsWith<IllegalArgumentException> { AccountSigning.accountAddress(ByteArray(64)) }
+    }
+
+    /** One of an update vector's signatures is the ML-DSA-65 release key's, made by another implementation. */
+    @Test
+    fun `an ML-DSA-65 signature made elsewhere verifies under its own context only`() {
+        val vectors = lines.getValue("update").filter { it[5] == "ok" }
+        assertTrue(vectors.isNotEmpty())
+        for (f in vectors) {
+            val key = hex(f[0])
+            val payload = Base64.getDecoder().decode(Regex("\"payload\":\"([^\"]*)\"").find(f[4])!!.groupValues[1])
+            val message = "tenzro-update/3\ntargets\n".toByteArray() + payload
+            val sigs = Regex("\"sig\":\"([0-9a-f]*)\"").findAll(f[4]).map { hex(it.groupValues[1]) }
+                .filter { it.size == AccountSigning.SIGNATURE_SIZE }.toList()
+            assertTrue(sigs.any { AccountSigning.verifyRaw(key, "tenzro/update/ml-dsa".toByteArray(), message, it) })
+            assertFalse(sigs.any { AccountSigning.verifyRaw(key, AccountSigning.LABEL.toByteArray(), message, it) })
         }
     }
 
-    /** A signature that is not 64 bytes is refused rather than passed through. */
     @Test
-    fun aSignatureThatIsNot64BytesIsRefused() {
-        assertFailsWith<IllegalArgumentException> { Composite.lowS(ByteArray(63)) }
-        assertFailsWith<IllegalArgumentException> { Composite.lowS(ByteArray(72)) }
-    }
-
-    @Test
-    fun theSignerMakesTheP256LegOfItsAccount() {
-        val params = Composite.p256Params()
-        val kf = KeyFactory.getInstance("EC")
-        val private = kf.generatePrivate(ECPrivateKeySpec(BigInteger(1, ByteArray(32) { 7 }), params))
-        val point = ECPoint(BigInteger(1, keyXy.copyOfRange(0, 32)), BigInteger(1, keyXy.copyOfRange(32, 64)))
-        val public = kf.generatePublic(ECPublicKeySpec(point, params)) as ECPublicKey
-        val signer = JcaSigner(private, public)
-        assertContentEquals(keyXy, signer.publicKeyXy)
-        assertEquals("0x" + field(vectors, "account_address_hex"), signer.address)
+    fun `the software signer makes the ML-DSA-65 signature of its account`() {
+        val signer = SoftwareMlDsaSigner(ByteArray(32) { 7 })
+        assertEquals(AccountSigning.PUBLIC_KEY_SIZE, signer.publicKey.size)
+        assertEquals(AccountSigning.accountAddress(signer.publicKey), signer.address)
         val m = byteArrayOf(1, 2, 3)
         val sig = signer.sign("tenzro/signed-message", m)
-        assertNull(sig.mlDsa)
-        assertTrue(Composite.verifyClassical(keyXy, "tenzro/signed-message", m, sig.classical))
-        assertFalse(Composite.verifyClassical(keyXy, "tenzro/tx", m, sig.classical))
-    }
-
-    private fun vectorSigner(): JcaSigner {
-        val params = Composite.p256Params()
-        val kf = KeyFactory.getInstance("EC")
-        val private = kf.generatePrivate(ECPrivateKeySpec(BigInteger(1, ByteArray(32) { 7 }), params))
-        val point = ECPoint(BigInteger(1, keyXy.copyOfRange(0, 32)), BigInteger(1, keyXy.copyOfRange(32, 64)))
-        return JcaSigner(private, kf.generatePublic(ECPublicKeySpec(point, params)) as ECPublicKey)
-    }
-
-    /** An ML-DSA-65 key that records what it is asked to sign. */
-    private class RecordingMlDsa(private val size: Int = HybridSigner.ML_DSA_SIGNATURE_SIZE) : MlDsaSigner {
-        override val publicKey = ByteArray(1952)
-        var askedContext: String? = null
-        var askedMessage: ByteArray? = null
-        override fun sign(context: String, message: ByteArray): ByteArray {
-            askedContext = context
-            askedMessage = message
-            return ByteArray(size) { 5 }
-        }
+        assertNull(sig.slhDsa)
+        assertEquals(AccountSigning.SIGNATURE_SIZE, sig.mlDsa.size)
+        assertTrue(AccountSigning.verify(signer.publicKey, "tenzro/signed-message", m, sig.mlDsa))
+        assertFalse(AccountSigning.verify(signer.publicKey, "tenzro/tx", m, sig.mlDsa))
     }
 
     @Test
-    fun theHybridSignerAsksTheMlDsaKeyToSignTheSameRepresentativeUnderTheLabel() {
-        val mlDsa = RecordingMlDsa()
-        val signer = HybridSigner(vectorSigner(), mlDsa)
-        assertContentEquals(keyXy, signer.publicKeyXy)
-        val m = byteArrayOf(1, 2, 3)
-        val sig = signer.sign("tenzro/tx", m)
-        assertTrue(Composite.verifyClassical(keyXy, "tenzro/tx", m, sig.classical))
-        assertEquals(HybridSigner.ML_DSA_SIGNATURE_SIZE, sig.mlDsa!!.size)
-        assertEquals("COMPSIG-MLDSA65-ECDSA-P256-SHA512", mlDsa.askedContext)
-        assertContentEquals(Composite.messageRepresentative("tenzro/tx", m), mlDsa.askedMessage)
-    }
-
-    @Test
-    fun anMlDsaSignatureOfTheWrongSizeIsRefused() {
-        val signer = HybridSigner(vectorSigner(), RecordingMlDsa(64))
-        assertFailsWith<IllegalArgumentException> { signer.sign("tenzro/tx", byteArrayOf(1)) }
+    fun `the signature json carries the ML-DSA leg and optionally the SLH-DSA leg`() {
+        assertEquals("{\"ml_dsa\":\"01ab\"}", AccountSignature(byteArrayOf(1, 0xab.toByte())).json())
+        assertEquals("{\"ml_dsa\":\"01\",\"slh_dsa\":\"02\"}", AccountSignature(byteArrayOf(1), byteArrayOf(2)).json())
     }
 }

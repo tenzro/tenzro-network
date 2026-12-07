@@ -306,15 +306,20 @@ impl CatalogSync {
 /// never charged for: a node may serve it, but not sell it. The registry row
 /// answers for a registered model, the catalog entry for any other.
 pub fn non_commercial(node: &crate::node::TenzroNode, model_id: &str) -> bool {
-    let registered = node
-        .model_registry()
+    non_commercial_in(node.model_registry(), &node.catalog(), model_id)
+}
+
+/// [`non_commercial`] over the registry and catalog directly, for a holder
+/// that has no node (the announcement loop).
+pub fn non_commercial_in(
+    registry: Option<&Arc<tenzro_model::ModelRegistry>>,
+    catalog: &tenzro_model::Catalog,
+    model_id: &str,
+) -> bool {
+    let registered = registry
         .and_then(|r| r.get_model(model_id).ok())
         .map(|info| info.license_tier);
-    let tier = registered.or_else(|| {
-        node.catalog()
-            .entry(model_id)
-            .map(|e| e.licence.effective_tier())
-    });
+    let tier = registered.or_else(|| catalog.entry(model_id).map(|e| e.licence.effective_tier()));
     tier.is_some_and(|t| !t.permits_paid_use())
 }
 
@@ -328,9 +333,10 @@ mod tests {
     use tenzro_catalog::{
         CatalogEntry, Component, HfModelEntry, Licence, LicenseTier, ModelSpec, Source,
     };
-    use tenzro_crypto::p256::{P256KeyPair, P256Signer};
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
+    use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
     use tenzro_trust::proof::{
-        ProofRequest, attach_hardware, machine_did, options, signing_digest,
+        ProofRequest, attach_signature, machine_did, options, signing_digest,
     };
 
     fn record(digest: &str) -> CatalogRecord {
@@ -376,21 +382,20 @@ mod tests {
         );
     }
 
-    fn publisher() -> P256Signer {
-        P256Signer::from_keypair(&P256KeyPair::from_secret_bytes(&[42; 32]).unwrap())
+    fn publisher() -> TestAccountSigner {
+        TestAccountSigner::new(42)
     }
 
-    fn sign(key: &P256Signer, doc: Value) -> Value {
+    fn sign(key: &TestAccountSigner, doc: Value) -> Value {
         let opts = options(&ProofRequest {
-            signer_did: machine_did(&key.public_key_sec1()),
-            public_key_sec1: key.public_key_sec1(),
+            signer_did: machine_did(&key.public_key().ml_dsa),
+            public_key: key.public_key().ml_dsa.clone(),
             purpose: "assertionMethod".into(),
             created: "2026-11-16T00:00:00Z".into(),
-            rp_id: None,
         });
         let digest = signing_digest(&doc, &opts);
-        let sig: [u8; 64] = key.sign_prehash(&digest).as_bytes().try_into().unwrap();
-        attach_hardware(doc, opts, &sig)
+        let sig = key.sign(SignatureContext::Credential, &digest).unwrap().ml_dsa;
+        attach_signature(doc, opts, &sig)
     }
 
     /// A distinct GGUF entry, its own repository and file.
@@ -445,7 +450,7 @@ mod tests {
     fn a_second_rebuild_of_a_large_catalog_verifies_no_signature() {
         let n = 1_000;
         let key = publisher();
-        let did = machine_did(&key.public_key_sec1());
+        let did = machine_did(&key.public_key().ml_dsa);
         let ledger = TrustLedger::new();
         for i in 0..n {
             let e = entry(i);

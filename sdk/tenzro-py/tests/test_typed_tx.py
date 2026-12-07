@@ -5,7 +5,15 @@ import struct
 
 import pytest
 
-from tenzro.account_keys import PQ_KEY_ENROLLMENT_SIGNATURE_CONTEXT, enroll_pq_key_op, pq_enrollment_message
+from conftest import FakeAccountSigner
+from tenzro.account_keys import (
+    SLH_DSA_KEY_ENROLLMENT_SIGNATURE_CONTEXT,
+    AccountKeysClient,
+    enroll_slh_dsa_key_op,
+    require_slh_dsa_leg_op,
+    slh_dsa_enrollment_message,
+)
+from tenzro.wallet import account_address, message_representative
 from tenzro.typed_tx import (
     TX_KINDS,
     ChainReadError,
@@ -87,15 +95,16 @@ def test_send_asks_for_the_payload_of_the_signers_account(rpc, signer):
     assert params["from"].endswith("0" * 24)
 
 
-def test_pq_enrollment_builders():
-    assert PQ_KEY_ENROLLMENT_SIGNATURE_CONTEXT == b"tenzro/account/pq-key-enrollment"
-    assert pq_enrollment_message(bytes(32), b"\x01\x02") == bytes(32) + b"\x01\x02"
+def test_slh_dsa_enrollment_builders():
+    assert SLH_DSA_KEY_ENROLLMENT_SIGNATURE_CONTEXT == b"tenzro/account/slh-dsa-key-enrollment"
+    assert slh_dsa_enrollment_message(bytes(32), b"") == bytes(32) + b""
     with pytest.raises(ValueError):
-        pq_enrollment_message(bytes(31), b"\x01")
-    op = enroll_pq_key_op(bytes(1952), b"\x09")
-    assert op["enroll_pq_key"]["possession"] == "09"
+        slh_dsa_enrollment_message(bytes(31), b"")
+    op = enroll_slh_dsa_key_op(bytes(48), b"	")
+    assert op == {"enroll_slh_dsa_key": {"slh_dsa_public_key": "00" * 48, "possession": "09"}}
     with pytest.raises(ValueError):
-        enroll_pq_key_op(bytes(10), b"\x09")
+        enroll_slh_dsa_key_op(bytes(10), b"	")
+    assert require_slh_dsa_leg_op() == {"require_slh_dsa_leg": {}}
 
 
 class _Node:
@@ -115,19 +124,10 @@ class _Node:
         return a
 
 
-class _CountingSigner:
-    def __init__(self):
-        self.signed = 0
-
-    def p256_public_key(self):
-        return bytes([7]) * 64
-
-    def ml_dsa_public_key(self):
-        return None
-
-    def sign_composite(self, m_prime):
-        self.signed += 1
-        return bytes(64), None
+class _CountingSigner(FakeAccountSigner):
+    @property
+    def signed_count(self):
+        return len(self.signed)
 
 
 @pytest.mark.parametrize(
@@ -145,7 +145,7 @@ def test_a_failed_or_malformed_read_is_an_error_not_a_signed_transaction(answers
     signer = _CountingSigner()
     with pytest.raises(ChainReadError, match=f"^could not read the {what} from http://node.test: "):
         TypedTxClient(node).send(signer, TypedTransaction(kind="Transfer", fields={"amount": 1}))
-    assert signer.signed == 0
+    assert signer.signed_count == 0
     assert "tenzro_getSigningPayload" not in [m for m, _ in node.sent]
 
 
@@ -180,65 +180,24 @@ def test_a_keystore_change_does_not_name_a_chain_the_node_did_not_report():
 
 
 
-class _EnrollingSigner(_CountingSigner):
-    def ml_dsa_public_key(self):
-        return bytes(1952)
-
-    def sign_composite(self, m_prime):
-        return bytes(64), bytes(3309)
-
-
-def _stub_send(monkeypatch, answers):
+def test_the_slh_dsa_key_is_enrolled_with_its_own_proof_of_possession(monkeypatch):
     sent = []
 
     def send(self, signer, tx):
-        sent.append(tx.kind)
-        a = answers.pop(0)
-        if isinstance(a, Exception):
-            raise a
-        return a
+        sent.append(tx)
+        return "0xenrol"
 
     monkeypatch.setattr(TypedTxClient, "send", send)
-    return sent
+    signer = FakeAccountSigner(bytes([4]) * 1952, slh_dsa_key=bytes([8]) * 48)
+    assert AccountKeysClient(_Node({})).enroll_slh_dsa_key(signer) == "0xenrol"
+    slot = account_address(bytes([4]) * 1952)
+    assert signer.signed == [
+        message_representative(SLH_DSA_KEY_ENROLLMENT_SIGNATURE_CONTEXT, slh_dsa_enrollment_message(slot, bytes([8]) * 48))
+    ]
+    assert sent[0].kind == "AccountKeys"
+    assert sent[0].fields == {"op": enroll_slh_dsa_key_op(bytes([8]) * 48, bytes([2]) * 16224)}
 
 
-NOT_ENROLLED_ANSWER = "invalid signature: ML-DSA-65 leg present for a key with no ML-DSA-65 key enrolled"
-
-
-def test_send_enrolling_sends_once_when_the_node_accepts(monkeypatch):
-    from tenzro.account_keys import AccountKeysClient
-
-    sent = _stub_send(monkeypatch, ["0xabc"])
-    tx = TypedTransaction(kind="Transfer", fields={"amount": 1})
-    assert AccountKeysClient(_Node({})).send_enrolling(_EnrollingSigner(), tx) == "0xabc"
-    assert sent == ["Transfer"]
-
-
-def test_send_enrolling_enrolls_then_sends_again(monkeypatch):
-    from tenzro.account_keys import AccountKeysClient
-
-    sent = _stub_send(monkeypatch, [RuntimeError(NOT_ENROLLED_ANSWER), "0xenrol", "0xabc"])
-    tx = TypedTransaction(kind="Transfer", fields={"amount": 1})
-    assert AccountKeysClient(_Node({})).send_enrolling(_EnrollingSigner(), tx) == "0xabc"
-    assert sent == ["Transfer", "AccountKeys", "Transfer"]
-
-
-def test_send_enrolling_raises_any_other_refusal_without_enrolling(monkeypatch):
-    from tenzro.account_keys import AccountKeysClient
-
-    sent = _stub_send(monkeypatch, [RuntimeError("insufficient balance")])
-    tx = TypedTransaction(kind="Transfer", fields={"amount": 1})
-    with pytest.raises(RuntimeError, match="insufficient balance"):
-        AccountKeysClient(_Node({})).send_enrolling(_EnrollingSigner(), tx)
-    assert sent == ["Transfer"]
-
-
-def test_an_enrolment_refused_for_no_key_is_not_retried(monkeypatch):
-    from tenzro.account_keys import AccountKeysClient
-
-    sent = _stub_send(monkeypatch, [RuntimeError(NOT_ENROLLED_ANSWER)])
-    with pytest.raises(RuntimeError):
-        AccountKeysClient(_Node({})).send_enrolling(
-            _EnrollingSigner(), TypedTransaction(kind="AccountKeys", fields={"op": {}})
-        )
-    assert sent == ["AccountKeys"]
+def test_a_signer_without_an_slh_dsa_key_cannot_enroll_one():
+    with pytest.raises(ValueError, match="no SLH-DSA key"):
+        AccountKeysClient(_Node({})).enroll_slh_dsa_key(FakeAccountSigner())

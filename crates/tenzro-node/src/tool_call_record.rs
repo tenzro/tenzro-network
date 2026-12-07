@@ -136,10 +136,7 @@ pub fn session_id(node: &str, agent: &str, started_ms: u64) -> Digest32 {
 
 /// The machine DID of the identity a record signer is certified by.
 pub fn signer_did(signer: &dyn RecordSigner) -> String {
-    let mut sec1 = Vec::with_capacity(65);
-    sec1.push(0x04);
-    sec1.extend_from_slice(&signer.identity().p256);
-    tenzro_types::did_derivation::machine_did(&sec1)
+    tenzro_types::did_derivation::machine_did(&signer.identity().ml_dsa)
 }
 
 impl ToolCallLog {
@@ -495,11 +492,11 @@ pub(crate) async fn handle_get(
 mod tests {
     use super::*;
     use tenzro_crypto::batch::{ImmediateRecordSigner, RecordSignature};
-    use tenzro_crypto::testing::TestHybridSigner;
+    use tenzro_crypto::testing::TestAccountSigner;
 
     fn signer() -> ImmediateRecordSigner {
-        let id: Arc<dyn tenzro_crypto::composite::HybridSigner> =
-            Arc::new(TestHybridSigner::p256_only(9));
+        let id: Arc<dyn tenzro_crypto::account_signature::AccountSigner> =
+            Arc::new(TestAccountSigner::new(9));
         ImmediateRecordSigner::new(id)
     }
 
@@ -555,13 +552,13 @@ mod tests {
         assert!(e2.call.as_ref().unwrap().result.is_none());
 
         let sig: RecordSignature = serde_json::from_slice(&first.signature).unwrap();
-        sig.verify_record_at(s.identity(), &first.body, e1.at_ms)
+        sig.verify(s.identity(), &first.body, e1.at_ms)
             .unwrap();
         let mut forged = first.body.clone();
         let at = forged.iter().position(|b| *b == b'1').unwrap();
         forged[at] = b'2';
         assert!(
-            sig.verify_record_at(s.identity(), &forged, e1.at_ms)
+            sig.verify(s.identity(), &forged, e1.at_ms)
                 .is_err()
         );
 
@@ -739,8 +736,8 @@ mod tests {
         use tenzro_crypto::batch::{BatchParams, BatchRecordSigner, BatchService};
         let dir = tempfile::tempdir().unwrap();
         let log = ToolCallLog::new(dir.path());
-        let id: Arc<dyn tenzro_crypto::composite::HybridSigner> =
-            Arc::new(TestHybridSigner::hybrid(12));
+        let id: Arc<dyn tenzro_crypto::account_signature::AccountSigner> =
+            Arc::new(TestAccountSigner::new(12));
         let service = Arc::new(
             BatchService::new(
                 id,
@@ -759,13 +756,13 @@ mod tests {
             .unwrap();
         let e = entry.entry().unwrap();
         let sig: RecordSignature = serde_json::from_slice(&entry.signature).unwrap();
-        sig.verify_record_at(signer.identity(), &entry.body, e.at_ms)
+        sig.verify(signer.identity(), &entry.body, e.at_ms)
             .unwrap();
         let mut forged = entry.body.clone();
         let at = forged.iter().position(|b| *b == b'1').unwrap();
         forged[at] = b'2';
         assert!(
-            sig.verify_record_at(signer.identity(), &forged, e.at_ms)
+            sig.verify(signer.identity(), &forged, e.at_ms)
                 .is_err()
         );
     }

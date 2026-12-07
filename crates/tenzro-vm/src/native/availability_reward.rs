@@ -847,17 +847,13 @@ pub(super) mod tests {
             identity_type: "machine".into(),
             display_name: String::new(),
             controller_pubkey: controller,
-            key_type: "p256".into(),
+            key_type: "ML-DSA-65".into(),
             wallet_id: String::new(),
             wallet_address: Address::new([seed; 32]),
-            pq_verifying_key: Vec::new(),
+            slh_dsa_verifying_key: Vec::new(),
             metadata,
             proof: tenzro_types::identity::RegistrationProof::Hardware {
-                signature: tenzro_types::account_signature::CompositeSignature::classical(
-                    tenzro_types::account_signature::ClassicalProof::Raw {
-                        signature: Vec::new(),
-                    },
-                ),
+                signature: tenzro_crypto::AccountSignature::new(Vec::new()),
             },
         };
         state.set_storage(

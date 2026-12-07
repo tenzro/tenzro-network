@@ -1,7 +1,7 @@
 //! Records signed with the node's identity key, and their check against the
 //! chain's identity key histories.
 //!
-//! A machine's identity key (Ed25519 + ML-DSA-65) is derived per version
+//! A machine's identity key (ML-DSA-65) is derived per version
 //! from its hardware root, and the chain records which version is in force
 //! with an identity key change. Once `feature.root_signatures` is live and
 //! the chain records the key this machine derives at its latest version, the
@@ -57,7 +57,6 @@ fn history_in(state: &dyn VmState, identity: &str) -> IdentityHistory {
             .into_iter()
             .map(|e| KeyEpoch {
                 version: e.version,
-                ed25519: e.ed25519,
                 ml_dsa: e.ml_dsa,
                 effective_from_ms: e.effective_from_ms,
                 compromised_from_ms: e.compromised_from_ms,
@@ -116,7 +115,6 @@ struct IdentityRootSigner {
     keys: NodeKeys,
     identity: String,
     version: u64,
-    ed25519: [u8; 32],
     ml_dsa: Vec<u8>,
 }
 
@@ -130,20 +128,16 @@ impl RootSigner for IdentityRootSigner {
         let mut sig = RootSignature {
             identity: self.identity.clone(),
             issuer_version: self.version,
-            issuer_ed25519: self.ed25519,
             issuer_ml_dsa: self.ml_dsa.clone(),
             signed_at_ms: now_ms,
             count,
             root: *root,
-            ed_signature: [0; 64],
             ml_dsa_signature: Vec::new(),
         };
-        let (ed, ml) = self
+        sig.ml_dsa_signature = self
             .keys
             .sign_with_identity_key(self.version, &sig.statement())
             .map_err(|e| DelegationError::Provider(e.to_string()))?;
-        sig.ed_signature = ed;
-        sig.ml_dsa_signature = ml;
         Ok(sig)
     }
 }
@@ -170,21 +164,21 @@ pub fn identity_key_jurisdiction_signer(
 /// matches, and it was not declared compromised.
 fn identity_root_signer(
     state: &dyn VmState,
-    hardware: &tenzro_crypto::composite::CompositePublicKey,
+    hardware: &tenzro_crypto::account_signature::AccountPublicKey,
     keys: NodeKeys,
 ) -> Option<IdentityRootSigner> {
     if !tenzro_vm::feature_gate::is_live_now(state, ROOT_SIGNATURES_GATE) {
         return None;
     }
-    let identity = tenzro_types::did_derivation::machine_did(&hardware.p256);
+    let identity = tenzro_types::did_derivation::machine_did(&hardware.ml_dsa);
     let latest = tenzro_vm::native::read_identity_keys(state, &identity)
         .epochs
         .pop()?;
     if latest.compromised_from_ms.is_some() {
         return None;
     }
-    let (ed25519, ml_dsa) = keys.identity_key(latest.version).ok()?;
-    if ed25519 != latest.ed25519 || ml_dsa != latest.ml_dsa {
+    let ml_dsa = keys.identity_key(latest.version).ok()?;
+    if ml_dsa != latest.ml_dsa {
         tracing::warn!(
             version = latest.version,
             "the chain records another identity key for this machine; jurisdiction receipts \
@@ -196,7 +190,6 @@ fn identity_root_signer(
         keys,
         identity,
         version: latest.version,
-        ed25519,
         ml_dsa,
     })
 }
@@ -207,16 +200,13 @@ pub fn identity_key_update(
     keys: &NodeKeys,
     version: u64,
 ) -> tenzro_keygen::Result<tenzro_native_ops::identity_keys::IdentityKeyChange> {
-    let (ed25519, ml_dsa) = keys.identity_key(version)?;
-    let (next_ed, next_ml) = keys.identity_key(version + 1)?;
+    let ml_dsa = keys.identity_key(version)?;
+    let next_ml = keys.identity_key(version + 1)?;
     Ok(
         tenzro_native_ops::identity_keys::IdentityKeyChange::Update {
             version,
-            ed25519,
             ml_dsa,
-            next_commitment: Some(tenzro_crypto::identity_key::next_key_commitment(
-                &next_ed, &next_ml,
-            )),
+            next_commitment: Some(tenzro_crypto::identity_key::next_key_commitment(&next_ml)),
         },
     )
 }
@@ -248,7 +238,7 @@ pub(crate) fn handle_verify_jurisdiction_receipt(
         &node.identity_registry_slot(),
         &machine_did,
     )
-    .is_some_and(|k| k.p256 == receipt.signer_public_key && k.pq == receipt.signer_pq_key);
+    .is_some_and(|k| k.ml_dsa == receipt.signer_public_key);
     let chain = chain_keys(node.storage());
     let verdict = tenzro_model::verify_receipt(
         &receipt,
@@ -290,8 +280,8 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
     use tenzro_crypto::batch::ImmediateRecordSigner;
-    use tenzro_crypto::composite::HybridSigner as _;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::account_signature::AccountSigner as _;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
     use tenzro_model::JurisdictionSigner as _;
     use tenzro_native_ops::identity_keys::{
         IdentityKeyEpoch, IdentityKeyHistory, delegation_revoked_slot, identity_keys_slot,
@@ -328,22 +318,22 @@ mod tests {
     /// machine.
     fn record_key(
         state: &mut tenzro_vm::StateAdapter,
-        hardware: &tenzro_crypto::composite::CompositePublicKey,
+        hardware: &tenzro_crypto::account_signature::AccountPublicKey,
         keys: &NodeKeys,
         compromised: bool,
     ) {
-        let (ed25519, ml_dsa) = keys.identity_key(1).unwrap();
+        let ml_dsa = keys.identity_key(1).unwrap();
         let history = IdentityKeyHistory {
             epochs: vec![IdentityKeyEpoch {
                 version: 1,
-                ed25519,
+                // The slot the native record keeps for a key no identity has.
                 ml_dsa,
                 effective_from_ms: AT_MS - 60_000,
                 compromised_from_ms: compromised.then_some(AT_MS - 1_000),
                 next_commitment: None,
             }],
         };
-        let did = tenzro_types::did_derivation::machine_did(&hardware.p256);
+        let did = tenzro_types::did_derivation::machine_did(&hardware.ml_dsa);
         state.set_storage(
             &SYSTEM_ADDRESS,
             identity_keys_slot(&did).as_bytes(),
@@ -361,7 +351,7 @@ mod tests {
     #[test]
     fn the_identity_key_signs_only_once_live_and_recorded_as_this_machines() {
         let dir = tempfile::tempdir().unwrap();
-        let hardware = TestHybridSigner::hybrid(51).public_key().clone();
+        let hardware = TestAccountSigner::new(51).public_key().clone();
         let mut state = tenzro_vm::StateAdapter::new();
         record_key(&mut state, &hardware, &keys(dir.path()), false);
         assert!(identity_root_signer(&state, &hardware, keys(dir.path())).is_none());
@@ -383,7 +373,7 @@ mod tests {
     #[test]
     fn a_receipt_signed_with_the_identity_key_verifies_against_chain_state() {
         let dir = tempfile::tempdir().unwrap();
-        let records = ImmediateRecordSigner::new(Arc::new(TestHybridSigner::hybrid(52)));
+        let records = ImmediateRecordSigner::new(Arc::new(TestAccountSigner::new(52)));
         let hardware = records.identity().clone();
         let mut state = tenzro_vm::StateAdapter::new();
         record_key(&mut state, &hardware, &keys(dir.path()), false);
@@ -398,7 +388,7 @@ mod tests {
         let receipt = tenzro_model::IdentityKeyJurisdictionSigner::new(Arc::new(root), hardware)
             .sign(b"in", b"out", "m", Address::default(), &claim)
             .unwrap();
-        let old = tenzro_model::Ed25519JurisdictionSigner::new(Arc::new(records))
+        let old = tenzro_model::RecordJurisdictionSigner::new(Arc::new(records))
             .sign(b"in", b"out", "m", Address::default(), &claim)
             .unwrap();
 
@@ -446,19 +436,18 @@ mod tests {
         let k = keys(dir.path());
         let tenzro_native_ops::identity_keys::IdentityKeyChange::Update {
             version,
-            ed25519,
+            ml_dsa,
             next_commitment,
-            ..
         } = identity_key_update(&k, 2).unwrap()
         else {
             panic!("an update");
         };
         assert_eq!(version, 2);
-        assert_eq!(ed25519, k.identity_key(2).unwrap().0);
-        let (ed3, ml3) = k.identity_key(3).unwrap();
+        assert_eq!(ml_dsa, k.identity_key(2).unwrap());
+        let ml3 = k.identity_key(3).unwrap();
         assert_eq!(
             next_commitment,
-            Some(tenzro_crypto::identity_key::next_key_commitment(&ed3, &ml3))
+            Some(tenzro_crypto::identity_key::next_key_commitment(&ml3))
         );
     }
 }

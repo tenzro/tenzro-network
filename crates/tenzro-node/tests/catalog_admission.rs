@@ -8,43 +8,44 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use p256::ecdsa::SigningKey;
-use p256::ecdsa::signature::hazmat::PrehashSigner as _;
 use serde_json::{Value, json};
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
+use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
 use tenzro_node::catalog_sync::CatalogSync;
 use tenzro_trust::TrustLedger;
 use tenzro_trust::catalog::CatalogRecord;
-use tenzro_trust::proof::{ProofRequest, attach_hardware, machine_did, options, signing_digest};
+use tenzro_trust::proof::{ProofRequest, attach_signature, machine_did, options, signing_digest};
 
 /// A publisher's key, standing in for its TPM.
-struct Publisher(SigningKey);
+struct Publisher(TestAccountSigner);
 
 impl Publisher {
     fn new(seed: u8) -> Self {
-        Self(SigningKey::from_slice(&[seed; 32]).unwrap())
+        Self(TestAccountSigner::new(seed))
     }
-    fn sec1(&self) -> [u8; 65] {
-        let mut out = [0u8; 65];
-        out.copy_from_slice(self.0.verifying_key().to_sec1_point(false).as_bytes());
-        out
+    fn public(&self) -> Vec<u8> {
+        self.0.public_key().ml_dsa.clone()
     }
     fn did(&self) -> String {
-        machine_did(&self.sec1())
+        machine_did(&self.public())
     }
     fn account(&self) -> [u8; 32] {
-        tenzro_crypto::composite::account_slot(&self.sec1()[1..])
+        tenzro_crypto::account_signature::account_slot(&self.public())
     }
     fn sign(&self, doc: Value) -> Value {
         let opts = options(&ProofRequest {
             signer_did: self.did(),
-            public_key_sec1: self.sec1(),
+            public_key: self.public(),
             purpose: "assertionMethod".into(),
             created: "2026-11-01T00:00:00Z".into(),
-            rp_id: None,
         });
         let digest = signing_digest(&doc, &opts);
-        let sig: p256::ecdsa::Signature = self.0.sign_prehash(&digest).unwrap();
-        attach_hardware(doc, opts, &sig.to_bytes().into())
+        let sig = self
+            .0
+            .sign(SignatureContext::Credential, &digest)
+            .unwrap()
+            .ml_dsa;
+        attach_signature(doc, opts, &sig)
     }
     /// This publisher's signed entry for `model`.
     fn entry(&self, model: &str) -> Value {

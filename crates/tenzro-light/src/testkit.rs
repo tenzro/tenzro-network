@@ -1,15 +1,13 @@
 //! A committee with software keys and a small committed state, for tests.
 
 use ml_dsa::{ExpandedSigningKey, MlDsa65};
-use p256::ecdsa::signature::hazmat::PrehashSigner;
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 use tenzro_finality::checkpoint::{
     CHECKPOINT_VOTE_DOMAIN, Certificate, Checkpoint, checkpoint_state_height,
 };
 use tenzro_finality::committee::{Committee, Member};
 use tenzro_finality::key::{
-    CompositeSignature, ValidatorPublicKey, message_representative, ml_dsa_context,
+    ValidatorPublicKey, ValidatorSignature, message_representative, ml_dsa_context,
 };
 use tenzro_finality::session::{
     SESSION_CERTIFICATE_DOMAIN, SessionCertificate, certificate_message,
@@ -29,7 +27,6 @@ const SCHEME: HashScheme = HashScheme::Sha256;
 
 struct Key {
     ml_dsa: Box<ExpandedSigningKey<MlDsa65>>,
-    p256: p256::ecdsa::SigningKey,
     public: ValidatorPublicKey,
 }
 
@@ -39,26 +36,12 @@ impl Key {
         xi[..8].copy_from_slice(&seed.to_le_bytes());
         xi[8] = 0xA5;
         let ml_dsa = Box::new(ExpandedSigningKey::<MlDsa65>::from_seed(&xi.into()));
-        let mut scalar = [0u8; 32];
-        scalar[..8].copy_from_slice(&seed.to_le_bytes());
-        scalar[31] = 1;
-        let p256 = p256::ecdsa::SigningKey::from_slice(&scalar).expect("valid P-256 scalar");
-        let public = ValidatorPublicKey::new(
-            ml_dsa.verifying_key().encode().to_vec(),
-            p256.verifying_key()
-                .to_sec1_point(false)
-                .as_bytes()
-                .to_vec(),
-        )
-        .expect("well-formed test key");
-        Self {
-            ml_dsa,
-            p256,
-            public,
-        }
+        let public = ValidatorPublicKey::new(ml_dsa.verifying_key().encode().to_vec())
+            .expect("well-formed test key");
+        Self { ml_dsa, public }
     }
 
-    fn sign(&self, domain: &[u8], message: &[u8]) -> CompositeSignature {
+    fn sign(&self, domain: &[u8], message: &[u8]) -> ValidatorSignature {
         let rep = message_representative(domain, message).expect("short domain");
         let ml_dsa = self
             .ml_dsa
@@ -66,12 +49,7 @@ impl Key {
             .expect("ML-DSA signs")
             .encode()
             .to_vec();
-        let digest: [u8; 32] = Sha256::digest(&rep).into();
-        let ec: p256::ecdsa::Signature = self.p256.sign_prehash(&digest).expect("P-256 signs");
-        CompositeSignature {
-            ml_dsa,
-            p256: ec.to_bytes().to_vec(),
-        }
+        ValidatorSignature { ml_dsa }
     }
 }
 
@@ -201,7 +179,7 @@ impl Net {
         &self,
         validator: usize,
         cert: &SessionCertificate,
-    ) -> CompositeSignature {
+    ) -> ValidatorSignature {
         self.hardware[validator].sign(SESSION_CERTIFICATE_DOMAIN, &certificate_message(cert))
     }
 
@@ -212,10 +190,7 @@ impl Net {
             epoch: self.epoch,
             validator: self.hardware[validator].public.fingerprint(),
             session_key: self.session[validator].public.clone(),
-            signature: CompositeSignature {
-                ml_dsa: Vec::new(),
-                p256: Vec::new(),
-            },
+            signature: ValidatorSignature { ml_dsa: Vec::new() },
         };
         cert.signature = self.hardware_signature(validator, &cert);
         cert

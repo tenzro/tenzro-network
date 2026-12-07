@@ -386,8 +386,8 @@ mod tests {
     /// the hardware identity signed the batch holding the receipt digest.
     #[test]
     fn a_round_receipt_is_signed_as_the_training_proof_module_checks_it() {
-        let id: Arc<dyn tenzro_crypto::composite::HybridSigner> =
-            Arc::new(tenzro_crypto::testing::TestHybridSigner::p256_only(50));
+        let id: Arc<dyn tenzro_crypto::account_signature::AccountSigner> =
+            Arc::new(tenzro_crypto::testing::TestAccountSigner::new(50));
         let signer = tenzro_crypto::batch::ImmediateRecordSigner::new(id);
         let receipt = tenzro_types::training_verification::TrainingReceipt {
             escrow_id: hex::encode([1; 32]),
@@ -410,7 +410,7 @@ mod tests {
         let sig: tenzro_crypto::batch::BatchedSignature =
             serde_json::from_slice(&hex::decode(&signed.batched).unwrap()).unwrap();
         let check = |r: &tenzro_types::training_verification::TrainingReceipt| {
-            tenzro_crypto::batch::RecordSignature::batched(sig.clone()).verify_record_at(
+            tenzro_crypto::batch::RecordSignature::batched(sig.clone()).verify(
                 signer.identity(),
                 &r.digest(),
                 r.signed_at_ms,
@@ -426,14 +426,14 @@ mod tests {
 
     /// A ledger account that signs its transactions with a test key.
     struct Account {
-        key: tenzro_crypto::composite::testing::TestHybridSigner,
+        key: tenzro_crypto::account_signature::testing::TestAccountSigner,
         nonce: u64,
     }
 
     impl Account {
         fn new(seed: u8) -> Self {
             Self {
-                key: tenzro_crypto::composite::testing::TestHybridSigner::hybrid(seed),
+                key: tenzro_crypto::account_signature::testing::TestAccountSigner::new(seed),
                 nonce: 0,
             }
         }
@@ -445,7 +445,7 @@ mod tests {
             tx_type: tenzro_types::TransactionType,
             at_ms: i64,
         ) -> tenzro_vm::VmTransaction {
-            use tenzro_crypto::composite::{HybridSigner as _, SignatureContext};
+            use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
             let mut tx = tenzro_types::transaction::Transaction::new(
                 tenzro_types::primitives::ChainId::from(1),
                 self.key.address(),
@@ -463,7 +463,7 @@ mod tests {
                 .unwrap();
             let signed = tenzro_types::transaction::SignedTransaction::new(
                 tx,
-                self.key.public_key().p256.clone(),
+                self.key.public_key().ml_dsa.clone(),
                 sig,
             );
             let mut vm = crate::event_loop::convert_transaction(&signed);
@@ -534,8 +534,8 @@ mod tests {
             Arc::new(tenzro_storage::RocksDbStore::open_default(dir.path()).unwrap());
 
         // The trainer machine's hardware identity, registered on chain.
-        let identity: Arc<dyn tenzro_crypto::composite::HybridSigner> =
-            Arc::new(tenzro_crypto::testing::TestHybridSigner::p256_only(60));
+        let identity: Arc<dyn tenzro_crypto::account_signature::AccountSigner> =
+            Arc::new(tenzro_crypto::testing::TestAccountSigner::new(60));
         let machine = tenzro_crypto::batch::ImmediateRecordSigner::new(identity);
         let did = crate::tool_call_record::signer_did(&machine);
         let mut trainer = Account::new(61);
@@ -570,27 +570,17 @@ mod tests {
             did: did.clone(),
             identity_type: "machine".into(),
             display_name: String::new(),
-            controller_pubkey: machine.identity().p256.clone(),
-            key_type: "p256".into(),
+            controller_pubkey: machine.identity().ml_dsa.clone(),
+            key_type: "ML-DSA-65".into(),
             wallet_id: String::new(),
             wallet_address: trainer_account,
-            pq_verifying_key: Vec::new(),
+            slh_dsa_verifying_key: Vec::new(),
             metadata: Default::default(),
             proof: tenzro_types::identity::RegistrationProof::Hardware {
-                signature: tenzro_types::account_signature::CompositeSignature::classical(
-                    tenzro_types::account_signature::ClassicalProof::Raw {
-                        signature: Vec::new(),
-                    },
-                ),
+                signature: tenzro_crypto::account_signature::AccountSignature::new(Vec::new()),
             },
         };
-        let enrolments = {
-            use tenzro_crypto::composite::HybridSigner as _;
-            [
-                trainer.key.public_key().clone(),
-                payer.key.public_key().clone(),
-            ]
-        };
+
         let (out, _) = block(
             &store,
             1,
@@ -602,14 +592,7 @@ mod tests {
                 );
                 s.set_balance(trainer_account.as_bytes(), 1_000 * TNZO);
                 s.set_balance(payer_account.as_bytes(), 1_000 * TNZO);
-                for key in &enrolments {
-                    tenzro_vm::account_keys::set_enrolled_pq_key(
-                        s,
-                        &key.p256,
-                        key.pq.clone().expect("a hybrid signer"),
-                        &mut Vec::new(),
-                    );
-                }
+
             },
             vec![bond_tx, escrow_tx],
         )

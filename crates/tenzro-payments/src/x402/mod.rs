@@ -48,7 +48,7 @@ pub use receipt::{PlanSettlement, X402SettlementResponse};
 pub use scheme::{
     BATCH_SETTLEMENT_SCHEME, BatchSettlementBackend, CdpFacilitatorVerifier, DEFAULT_SCHEME,
     DelegationVerifier, Eip3009Backend, Erc7710Backend, FacilitatorVerifier, Permit2Backend,
-    SchemeBackend, SchemeRegistry, TenzroHybridBackend, UPTO_SCHEME, UptoBackend,
+    SchemeBackend, SchemeRegistry, TenzroAccountBackend, UPTO_SCHEME, UptoBackend,
 };
 pub use server::X402PaymentServer;
 pub use wire::{

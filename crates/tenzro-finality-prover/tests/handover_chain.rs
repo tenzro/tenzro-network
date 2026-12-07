@@ -16,8 +16,6 @@
 //! root and the program), for the node's own check of a real receipt.
 
 use ml_dsa::{ExpandedSigningKey, MlDsa65};
-use p256::ecdsa::signature::hazmat::PrehashSigner;
-use sha2::Digest as _;
 use tenzro_finality::chain::{
     ChainAnchor, ChainedCheckpointProof, HandoverChainJournal, HandoverLink,
 };
@@ -26,7 +24,7 @@ use tenzro_finality::checkpoint::{
 };
 use tenzro_finality::committee::{Committee, Member};
 use tenzro_finality::key::{
-    CompositeSignature, ValidatorPublicKey, message_representative, ml_dsa_context,
+    ValidatorPublicKey, ValidatorSignature, message_representative, ml_dsa_context,
 };
 use tenzro_finality::session::{
     SESSION_CERTIFICATE_DOMAIN, SessionCertificate, certificate_message,
@@ -40,26 +38,20 @@ use tenzro_types::primitives::Address as TenzroAddress;
 const CHAIN_ID: u64 = 1337;
 const GENESIS: [u8; 32] = [0x6e; 32];
 
-/// A composite ML-DSA-65 + P-256 key held in memory, for the test only.
+/// An ML-DSA-65 key held in memory, for the test only.
 struct Key {
     ml: ExpandedSigningKey<MlDsa65>,
-    ec: p256::ecdsa::SigningKey,
     public: ValidatorPublicKey,
 }
 
 impl Key {
     fn new(seed: u8) -> Self {
         let ml = ExpandedSigningKey::<MlDsa65>::from_seed(&[seed; 32].into());
-        let ec = p256::ecdsa::SigningKey::from_slice(&[seed.wrapping_add(1); 32]).unwrap();
-        let public = ValidatorPublicKey::new(
-            ml.verifying_key().encode().to_vec(),
-            ec.verifying_key().to_sec1_point(false).as_bytes().to_vec(),
-        )
-        .unwrap();
-        Self { ml, ec, public }
+        let public = ValidatorPublicKey::new(ml.verifying_key().encode().to_vec()).unwrap();
+        Self { ml, public }
     }
 
-    fn sign(&self, domain: &[u8], message: &[u8]) -> CompositeSignature {
+    fn sign(&self, domain: &[u8], message: &[u8]) -> ValidatorSignature {
         let rep = message_representative(domain, message).unwrap();
         let ml = self
             .ml
@@ -67,12 +59,7 @@ impl Key {
             .unwrap()
             .encode()
             .to_vec();
-        let digest: [u8; 32] = sha2::Sha256::digest(&rep).into();
-        let ec: p256::ecdsa::Signature = self.ec.sign_prehash(&digest).unwrap();
-        CompositeSignature {
-            ml_dsa: ml,
-            p256: ec.to_bytes().to_vec(),
-        }
+        ValidatorSignature { ml_dsa: ml }
     }
 }
 
@@ -113,10 +100,7 @@ impl Chain {
             epoch,
             validator: self.hardware.public.fingerprint(),
             session_key: self.session.public.clone(),
-            signature: CompositeSignature {
-                ml_dsa: Vec::new(),
-                p256: Vec::new(),
-            },
+            signature: ValidatorSignature { ml_dsa: Vec::new() },
         };
         session.signature = self
             .hardware

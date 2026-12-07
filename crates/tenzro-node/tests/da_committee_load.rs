@@ -34,12 +34,12 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use tenzro_crypto::batch::ImmediateRecordSigner;
 use tenzro_crypto::batch::RecordSigner;
-use tenzro_crypto::composite::HybridSigner;
-use tenzro_crypto::composite::testing::TestHybridSigner;
+use tenzro_crypto::account_signature::AccountSigner;
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
 
 /// A member's hardware identity stand-in, named by its seed.
 fn session_of(seed: u8) -> ImmediateRecordSigner {
-    tenzro_crypto::batch::ImmediateRecordSigner::new(Arc::new(TestHybridSigner::p256_only(seed)))
+    tenzro_crypto::batch::ImmediateRecordSigner::new(Arc::new(TestAccountSigner::new(seed)))
 }
 use tenzro_node::da_committee::{
     CommitteeMember, CommitteeView, DaCommitteeBackend, DaCommitteeError, DaCommitteeStore,
@@ -81,7 +81,7 @@ impl StaticCommittee {
         let mut keypairs = Vec::with_capacity(n);
         for index in 0..n {
             let kp = u8::try_from(index + 1).expect("at most 255 test members");
-            let key = TestHybridSigner::p256_only(kp).public_key().clone();
+            let key = TestAccountSigner::new(kp).public_key().clone();
             members.push(CommitteeMember {
                 index,
                 address: validator_account(kp),

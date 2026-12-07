@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tenzro_crypto::{CompositeSignature, HybridSigner};
+use tenzro_crypto::{AccountSignature, AccountSigner};
 use tenzro_types::AssetId;
 use tenzro_types::primitives::{Address, Hash, Nonce};
 use tenzro_types::transaction::Transaction;
@@ -105,14 +105,13 @@ pub struct TenzroWalletService {
     contacts: Arc<AddressBook>,
     /// State sync manager
     state_sync: Arc<WalletStateSync>,
-    /// Per-wallet external hybrid-signing backends (custody seam).
+    /// Per-wallet signing backends (custody seam).
     ///
-    /// When a wallet id is present here, `sign_transaction` / `sign_data`
-    /// delegate both legs to the registered [`HybridSigner`] — the secret
-    /// never enters node memory. Autonomous-machine wallets bind their
-    /// TEE-sealed agent key here; absent an entry, signing falls back to
-    /// the former server-custodial path.
-    hybrid_signers: Arc<DashMap<WalletId, Arc<dyn HybridSigner>>>,
+    /// `sign_transaction` / `sign_data` delegate to the [`AccountSigner`]
+    /// bound here — the secret never enters node memory. Autonomous-machine
+    /// wallets bind their TEE-sealed agent key here; a wallet with no entry
+    /// cannot sign.
+    signers: Arc<DashMap<WalletId, Arc<dyn AccountSigner>>>,
 }
 
 impl TenzroWalletService {
@@ -150,7 +149,7 @@ impl TenzroWalletService {
             history,
             contacts,
             state_sync,
-            hybrid_signers: Arc::new(DashMap::new()),
+            signers: Arc::new(DashMap::new()),
         })
     }
 
@@ -184,46 +183,44 @@ impl TenzroWalletService {
         self.state_sync.clone()
     }
 
-    /// Bind an external hybrid-signing backend to a wallet.
+    /// Bind a signing backend to a wallet.
     ///
     /// After this call, `sign_transaction` / `sign_data` for `wallet_id`
-    /// delegate both signature legs to `signer` — the wallet's secret
-    /// never enters node memory. This is the custody seam autonomous-machine
-    /// wallets use to route through their TEE-sealed agent key
-    /// (`SealedAgentWalletSigner`) instead of a server-side custodial key
-    /// reconstruction.
-    pub fn set_hybrid_signer(&self, wallet_id: WalletId, signer: Arc<dyn HybridSigner>) {
-        self.hybrid_signers.insert(wallet_id, signer);
+    /// delegate to `signer` — the wallet's secret never enters node memory.
+    /// This is the custody seam autonomous-machine wallets use to route
+    /// through their TEE-sealed agent key (`SealedAgentWalletSigner`).
+    pub fn set_signer(&self, wallet_id: WalletId, signer: Arc<dyn AccountSigner>) {
+        self.signers.insert(wallet_id, signer);
     }
 
-    fn signer_for(&self, wallet_id: &WalletId) -> Result<Arc<dyn HybridSigner>> {
-        self.hybrid_signers
+    fn signer_for(&self, wallet_id: &WalletId) -> Result<Arc<dyn AccountSigner>> {
+        self.signers
             .get(wallet_id)
             .map(|r| r.value().clone())
             .ok_or_else(|| {
                 WalletError::SignatureFailed(format!(
-                    "no hardware signer bound to wallet {wallet_id}; bind one with set_hybrid_signer"
+                    "no signer bound to wallet {wallet_id}; bind one with set_signer"
                 ))
             })
     }
 
-    /// Whether `wallet_id` has an external hybrid-signing backend bound.
-    pub fn has_hybrid_signer(&self, wallet_id: &WalletId) -> bool {
-        self.hybrid_signers.contains_key(wallet_id)
+    /// Whether `wallet_id` has a signing backend bound.
+    pub fn has_signer(&self, wallet_id: &WalletId) -> bool {
+        self.signers.contains_key(wallet_id)
     }
 
     /// Provision a watch-only wallet whose public keys are those of a hardware
-    /// signer, then bind that signer as the wallet's [`HybridSigner`]. The
+    /// signer, then bind that signer as the wallet's [`AccountSigner`]. The
     /// wallet holds no secret; every signature is minted by `signer`.
     pub async fn provision_watch_only_wallet(
         &self,
-        signer: Arc<dyn HybridSigner>,
+        signer: Arc<dyn AccountSigner>,
     ) -> Result<Wallet> {
         let wallet_id = WalletId::new();
         let wallet = Wallet::new(wallet_id.clone(), signer.public_key().clone());
 
         self.wallets.insert(wallet_id.clone(), wallet.clone());
-        self.hybrid_signers.insert(wallet_id.clone(), signer);
+        self.signers.insert(wallet_id.clone(), signer);
 
         for asset_id in &wallet.supported_assets {
             self.balances
@@ -231,7 +228,7 @@ impl TenzroWalletService {
         }
 
         info!(
-            "Provisioned watch-only wallet {} (external hybrid signer bound)",
+            "Provisioned watch-only wallet {} (external signer bound)",
             wallet_id
         );
 
@@ -405,7 +402,7 @@ impl WalletService for TenzroWalletService {
         &self,
         wallet_id: &WalletId,
         tx: &Transaction,
-    ) -> Result<CompositeSignature> {
+    ) -> Result<AccountSignature> {
         debug!("Signing transaction with wallet {}", wallet_id);
         self.validator.validate(tx)?;
         let wallet = self
@@ -446,7 +443,7 @@ impl WalletService for TenzroWalletService {
         wallet_id: &WalletId,
         context: tenzro_crypto::SignatureContext,
         data: &[u8],
-    ) -> Result<CompositeSignature> {
+    ) -> Result<AccountSignature> {
         Ok(self.signer_for(wallet_id)?.sign(context, data)?)
     }
 
@@ -561,19 +558,19 @@ impl WalletService for TenzroWalletService {
 mod tests {
     use crate::identity_binding::WalletIdentity;
 
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
 
     /// Signing goes through the bound hardware signer precisely so the service
     /// never holds the secret; the tests bind an in-memory one for the same
     /// reason a node binds its TPM or Secure Enclave.
     fn bind_test_signer(service: &TenzroWalletService, wallet_id: &WalletId) {
-        service.set_hybrid_signer(wallet_id.clone(), Arc::new(TestHybridSigner::hybrid(9)));
+        service.set_signer(wallet_id.clone(), Arc::new(TestAccountSigner::new(9)));
     }
 
     fn test_identity() -> WalletIdentity {
         WalletIdentity::machine(
             "test-machine",
-            TestHybridSigner::hybrid(9).public_key().clone(),
+            TestAccountSigner::new(9).public_key().clone(),
         )
         .expect("valid machine identity")
     }
@@ -647,8 +644,9 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(signature.has_classical_leg());
-        assert_eq!(signature.pq.as_ref().map(Vec::len), Some(3309));
+        assert!(signature.has_ml_dsa_leg());
+        assert_eq!(signature.ml_dsa.len(), 3309);
+        assert!(signature.slh_dsa.is_none());
 
         // Verify history was recorded
         let history = service.get_history(&wallet.address).await.unwrap();
@@ -798,24 +796,25 @@ mod tests {
         let signature = service
             .sign_data(
                 &wallet.wallet_id,
-                tenzro_crypto::composite::SignatureContext::X402Payment,
+                tenzro_crypto::account_signature::SignatureContext::X402Payment,
                 data,
             )
             .await
             .unwrap();
-        assert!(signature.has_classical_leg());
-        assert_eq!(signature.pq.as_ref().map(Vec::len), Some(3309));
+        assert!(signature.has_ml_dsa_leg());
+        assert_eq!(signature.ml_dsa.len(), 3309);
+        assert!(signature.slh_dsa.is_none());
     }
 
     #[tokio::test]
-    async fn external_signing_refuses_a_composite_message_representative() {
+    async fn external_signing_refuses_a_tenzro_message_representative() {
         let (_dir, config) = test_config();
         let service = TenzroWalletService::with_config(config).unwrap();
         let wallet = service.provision_wallet(test_identity()).await.unwrap();
         bind_test_signer(&service, &wallet.wallet_id);
 
-        let m_prime = tenzro_crypto::composite::message_representative(
-            tenzro_crypto::composite::SignatureContext::Transaction,
+        let m_prime = tenzro_crypto::account_signature::message_representative(
+            tenzro_crypto::account_signature::SignatureContext::Transaction,
             &[7u8; 32],
         );
         assert!(

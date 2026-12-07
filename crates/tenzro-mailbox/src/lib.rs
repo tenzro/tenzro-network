@@ -8,17 +8,16 @@
 //! operator runs the mailbox beside its node, as its own process: a node
 //! links none of this crate and carries no mailbox state.
 //!
-//! - **Who may collect.** The recipient: a request signed by the key its DID
-//!   resolves to, or by a passkey its account's keystore links. Collecting leaves the message
+//! - **Who may collect.** The recipient: a request signed by the ML-DSA-65 key its DID
+//!   resolves to, or by a key its account's keystore links. Collecting leaves the message
 //!   in place; only the recipient's acknowledgement, or the end of the
 //!   lifetime the sender paid for, drops it.
 //! - **Which signatures count.** A recipient's list, collect and
 //!   acknowledge requests, and the operator's receipts, are checked against
-//!   the signer's keys as the ledger records them: a key with an ML-DSA-65
-//!   key enrolled must sign with both its P-256 and its ML-DSA-65 key, and a
-//!   key with none enrolled is accepted on its P-256 signature alone. A
-//!   payer's voucher always carries both signatures, as the ledger requires
-//!   of every voucher it pays.
+//!   the signer's keys as the ledger records them: the ML-DSA-65 signature
+//!   must verify, and the SLH-DSA signature too when the signer carries
+//!   one. A payer's voucher is checked the same way, as the ledger checks
+//!   every voucher it pays.
 //! - **Who may deposit.** Whoever pays, unless the recipient named the DIDs
 //!   it takes mail from ([`DepositPolicy`]); then a deposit also proves it
 //!   comes from one of them ([`SenderProof`]), or carries the recipient's
@@ -78,14 +77,13 @@ pub use http::{HttpLimits, router, serve};
 pub use prekeys::Prekey;
 pub use rpc_ledger::RpcLedger;
 pub use service::{
-    CLAIM_GAS_PER_VOUCHER, EscrowView, Ledger, Mailbox, MailboxConfig, MailboxInfo, SigningKey,
-    claim_gas,
+    CLAIM_GAS_PER_VOUCHER, EscrowView, Ledger, Mailbox, MailboxConfig, MailboxInfo, claim_gas,
 };
 pub use store::EscrowAccount;
 pub use wire::{
     Action, Auth, Capability, Deposit, DepositPolicy, PrekeyFetch, Receipt, SenderProof,
     TAG_PREFIX, auth_preimage, deposit_binding, fetch_binding, prekeys_digest, recipient_tag,
-    sender_preimage, tag_key_bytes,
+    sender_preimage,
 };
 
 #[cfg(test)]

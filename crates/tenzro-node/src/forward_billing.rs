@@ -175,7 +175,7 @@ pub struct ForwardLeg<'a> {
     /// The hardware identity key registered for the provider's machine DID,
     /// when the provider was learned from gossip; its receipts must be
     /// certified by that key.
-    pub pinned_key: Option<&'a tenzro_crypto::composite::CompositePublicKey>,
+    pub pinned_key: Option<&'a tenzro_crypto::account_signature::AccountPublicKey>,
     pub bound: UsageBound,
 }
 
@@ -407,11 +407,11 @@ mod tests {
     };
     use serde_json::json;
     use tenzro_crypto::batch::ImmediateRecordSigner;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
 
     fn session() -> ImmediateRecordSigner {
         tenzro_crypto::batch::ImmediateRecordSigner::new(std::sync::Arc::new(
-            TestHybridSigner::random(),
+            TestAccountSigner::random(),
         ))
     }
 

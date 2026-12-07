@@ -72,7 +72,7 @@ being turned against an honest provider:
 - **Only the registered identity answers.** A compute bond is held for the
   provider's machine DID, and a storage stake for an account whose identity is
   registered on chain. Answers are signed by a session key that identity's
-  hardware key (P-256, plus ML-DSA-65 where the chip holds one) certified, and
+  ML-DSA-65 identity key certified, and
   validators verify them against the key registered on chain for it. They
   ignore any other answer rather than score it: a stranger's answer can neither
   stand in for the provider nor, by arriving first, get it marked as failing. A

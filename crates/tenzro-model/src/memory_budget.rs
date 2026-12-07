@@ -268,6 +268,21 @@ pub struct AdmissionDenied {
     /// The tier's ceiling, so a caller can see whether the request could ever
     /// have fit.
     pub tier_ceiling_bytes: u64,
+    /// What the machine had free above the reserve at the moment of refusal.
+    pub machine_usable_bytes: u64,
+}
+
+impl AdmissionDenied {
+    /// The figure the request was measured against and did not fit: the
+    /// tiers free bytes for a ledger refusal, the machines free bytes above
+    /// the reserve for a machine refusal. An error that names the other one
+    /// reports a number larger than the request it refuses.
+    pub fn binding_available_bytes(&self) -> u64 {
+        match self.denied_by {
+            DeniedBy::Ledger => self.tier_available_bytes,
+            DeniedBy::Machine => self.machine_usable_bytes,
+        }
+    }
 }
 
 impl fmt::Display for AdmissionDenied {
@@ -526,9 +541,11 @@ impl MemoryBudget {
         let available = ceiling.saturating_sub(committed);
 
         if bytes > available {
+            let free = self.machine.available_bytes();
             return Err(AdmissionDenied {
                 denied_by: DeniedBy::Ledger,
-                machine_available_bytes: self.machine.available_bytes(),
+                machine_available_bytes: free,
+                machine_usable_bytes: free.saturating_sub(state.config.reserve_bytes),
                 key: key.to_string(),
                 tier,
                 requested_bytes: bytes,
@@ -556,6 +573,7 @@ impl MemoryBudget {
             return Err(AdmissionDenied {
                 denied_by: DeniedBy::Machine,
                 machine_available_bytes: free,
+                machine_usable_bytes: usable,
                 key: key.to_string(),
                 tier,
                 requested_bytes: bytes,

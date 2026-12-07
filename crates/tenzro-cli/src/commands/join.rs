@@ -287,7 +287,7 @@ impl JoinCmd {
                     "display_name": clean_name,
                     "origin": self.origin,
                     "participant_type": self.r#type,
-                    "public_key": hex::encode(&public.p256),
+                    "public_key": hex::encode(&public.ml_dsa),
                     "machine_id": account,
                 }]),
             )

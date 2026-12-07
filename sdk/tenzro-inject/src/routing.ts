@@ -4,14 +4,14 @@
  * The extension holds no key and no credential. Reads and transactions that
  * are already signed go to the network's RPC operators, which accept them on
  * their own merits. Anything that needs the user's authority is signed in the
- * open wallet (wallet.tenzro.com), on its own origin, with the user's passkey:
+ * open wallet (wallet.tenzro.com), on its own origin, with the user's ML-DSA-65 account key (unlocked by their passkey):
  * the page opens the wallet window for those methods (see `wallet-window.ts`),
  * and the service worker refuses them.
  */
 
 import { RPC_ERROR_CODES, TENZRO_SCOPES } from "./types";
 
-/** Methods the open wallet serves through its window; the user's passkey approves each. */
+/** Methods the open wallet serves through its window; the user approves each with their account key, unlocked by their passkey. */
 export const WALLET_METHODS: ReadonlySet<string> = new Set([
   "tenzro_connect",
   "tenzro_sendTransaction",
@@ -45,7 +45,7 @@ export const KEY_METHODS: ReadonlySet<string> = new Set([
  * ERC-5792 and ERC-7715 methods the open wallet serves through its window.
  * Their params are the standard positional ones and reach the wallet as sent.
  * A call batch is one native contract-call transaction (every call applies
- * or none does), approved once by the user's passkey; a permission is the
+ * or none does), approved once by the user's account key, unlocked by their passkey; a permission is the
  * Terms of one of the user's agents, recorded in consensus and checked by
  * every validator on each of the agent's actions.
  */

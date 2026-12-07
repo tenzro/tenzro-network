@@ -573,12 +573,8 @@ pub fn check_execution(
     delivery: &Delivery,
 ) -> Result<SolanaExecution> {
     let execution = SolanaExecution::decode(&delivery.proof)?;
-    let signers = super::attestation::dual_signers(
-        &route.verifiers,
-        digest,
-        &delivery.committee,
-        &delivery.committee_pq,
-    );
+    let signers =
+        super::attestation::valid_signers(&route.verifiers, digest, &delivery.committee);
     let independent = independent_signers(&route.verifiers, &signers);
     if independent < route.verifiers.threshold as usize {
         return Err(BridgeError::AdapterError(format!(

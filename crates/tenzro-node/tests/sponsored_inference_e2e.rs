@@ -37,8 +37,8 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tenzro_consensus::ConsensusConfig;
-use tenzro_crypto::composite::testing::TestHybridSigner;
-use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
+use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
 use tenzro_model::hf_download::{DownloadProgress, DownloadState, HfDownloader, SourcePolicy};
 use tenzro_node::{NodeConfig, RpcServer, TenzroNode};
 use tenzro_types::primitives::{Address, ChainId, Nonce};
@@ -303,7 +303,9 @@ async fn a_caller_with_no_tnzo_completes_a_paid_inference_through_a_sponsoring_a
         status: tenzro_identity::IdentityStatus::Active,
         wallet_address: operator_payee(),
         wallet_id: String::new(),
-        pq_verifying_key: Vec::new(),
+        ml_dsa_key: Vec::new(),
+        slh_dsa_key: Vec::new(),
+        key_rotation: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
         metadata: Default::default(),
@@ -356,7 +358,7 @@ async fn a_caller_with_no_tnzo_completes_a_paid_inference_through_a_sponsoring_a
         let bond = tenzro_vm::native::economy::required_agent_bond(&state, spend);
         let stored = tenzro_vm::native::StoredAgentTerms {
             terms,
-            root: RootKind::Passkey,
+            root: RootKind::Human,
             version: 1,
             approval_digest: String::new(),
             updated_at_ms: chrono::Utc::now().timestamp_millis(),
@@ -375,7 +377,7 @@ async fn a_caller_with_no_tnzo_completes_a_paid_inference_through_a_sponsoring_a
     }
 
     // The app funds its sponsor wallet from its own account, on chain.
-    let app = TestHybridSigner::random();
+    let app = TestAccountSigner::random();
     fund(&node, &app.address(), 2 * ONE_TNZO);
     let funding = Transaction::new(
         ChainId::from(CHAIN_ID),
@@ -394,7 +396,7 @@ async fn a_caller_with_no_tnzo_completes_a_paid_inference_through_a_sponsoring_a
         .expect("consensus")
         .submit_transaction(SignedTransaction::new(
             funding,
-            app.public_key().p256.clone(),
+            app.public_key().ml_dsa.clone(),
             sig,
         ))
         .expect("admitted");
@@ -405,7 +407,7 @@ async fn a_caller_with_no_tnzo_completes_a_paid_inference_through_a_sponsoring_a
     assert_eq!(balance(&node, &sponsor_wallet()), ONE_TNZO);
 
     // The caller: a fresh account that holds nothing and never signs.
-    let caller = TestHybridSigner::random().address();
+    let caller = TestAccountSigner::random().address();
     let caller_nonce = || state_of(&node).get_nonce(caller.as_bytes());
     assert_eq!(balance(&node, &caller), 0);
 

@@ -1,26 +1,25 @@
-//! Message signing where every private-key operation is in hardware.
+//! Message signing where every private-key operation is by the identity key.
 //!
-//! The identity key (P-256 with ML-DSA-65, held in a TPM or secure element
-//! behind a [`HybridSigner`]) signs one statement per batch: the Merkle root
-//! of the batch's messages. No session key exists in memory. Each message
-//! travels with a [`BatchProof`] (32 bytes per tree level) and the one
-//! [`RootSignature`] the batch shares. A verifier checks the root signature
-//! once ([`CertificateCache`]) and then pays only hashing per message.
+//! The identity key (ML-DSA-65, held in or sealed to a TPM or secure element
+//! behind an [`AccountSigner`]) signs one statement per batch: the Merkle
+//! root of the batch's messages. No session key exists in memory. Each
+//! message travels with a [`BatchProof`] (32 bytes per tree level) and the
+//! one [`RootSignature`] the batch shares. A verifier checks the root
+//! signature once ([`CertificateCache`]) and then pays only hashing per
+//! message.
 //!
-//! Both legs of the identity key must be present and verify, so the batch
-//! holds if either Ed25519-class or ML-DSA assumption breaks, not only when
-//! both do. Batch size and flush interval are parameters ([`BatchParams`]),
-//! never constants. A message waits at most the flush interval plus one
-//! hardware signing time.
+//! Batch size and flush interval are parameters ([`BatchParams`]), never
+//! constants. A message waits at most the flush interval plus one hardware
+//! signing time.
 
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::composite::{
-    CompositePublicKey, CompositeSignature, HybridSigner, PqPolicy, SignatureContext,
-    verify_composite,
+use crate::account_signature::{
+    AccountPublicKey, AccountSignature, AccountSigner, SlhDsaPolicy, SignatureContext,
+    verify_account_signature,
 };
 use crate::error::{CryptoError, Result};
 use crate::session::CertificateCache;
@@ -120,26 +119,26 @@ pub struct RootSignature {
     pub signed_at_ms: u64,
     pub count: u32,
     pub root: [u8; 32],
-    pub signature: CompositeSignature,
+    pub signature: AccountSignature,
 }
 
 impl RootSignature {
     /// The bytes the identity key signs. They name the identity, so a root
     /// signature cannot be moved to another identity.
     pub fn message(
-        identity: &CompositePublicKey,
+        identity: &AccountPublicKey,
         signed_at_ms: u64,
         count: u32,
         root: &[u8; 32],
     ) -> Vec<u8> {
         let mut m = Vec::new();
-        m.extend_from_slice(&(identity.p256.len() as u32).to_le_bytes());
-        m.extend_from_slice(&identity.p256);
-        match &identity.pq {
-            Some(pq) => {
+        m.extend_from_slice(&(identity.ml_dsa.len() as u32).to_le_bytes());
+        m.extend_from_slice(&identity.ml_dsa);
+        match &identity.slh_dsa {
+            Some(slh_dsa) => {
                 m.push(1);
-                m.extend_from_slice(&(pq.len() as u32).to_le_bytes());
-                m.extend_from_slice(pq);
+                m.extend_from_slice(&(slh_dsa.len() as u32).to_le_bytes());
+                m.extend_from_slice(slh_dsa);
             }
             None => m.push(0),
         }
@@ -152,10 +151,10 @@ impl RootSignature {
     /// The identifier of this root signature by `identity`: SHA-256 of a
     /// domain tag and [`RootSignature::message`]. It is what the identity
     /// names to revoke the batch, and with it every record signed in it.
-    pub fn id(&self, identity: &CompositePublicKey) -> [u8; 32] {
+    pub fn id(&self, identity: &AccountPublicKey) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
-        h.update(b"tenzro/batch-root/id/v1");
+        h.update(b"tenzro/batch-root/id/v2");
         h.update(Self::message(
             identity,
             self.signed_at_ms,
@@ -165,35 +164,13 @@ impl RootSignature {
         h.finalize().into()
     }
 
-    /// Verifies under `identity` with the governed requirement the node last
-    /// read from chain state ([`set_pq_leg_required_from_ms`]).
-    pub fn verify(&self, identity: &CompositePublicKey) -> Result<()> {
-        self.verify_under(identity, pq_leg_required_from_ms())
-    }
-
-    /// Both legs verify under `identity` when the root was signed at or after
-    /// `pq_required_from_ms`: an identity without an ML-DSA key, or a root
-    /// without the leg, is then refused, so the hybrid guarantee cannot be
-    /// stripped. Before that moment a root signed with the classical leg alone
-    /// by an identity that has no ML-DSA key verifies; an identity that has
-    /// one still needs both legs (see [`verify_composite`]).
-    pub fn verify_under(
-        &self,
-        identity: &CompositePublicKey,
-        pq_required_from_ms: u64,
-    ) -> Result<()> {
-        let required = self.signed_at_ms >= pq_required_from_ms;
-        if required && (identity.pq.is_none() || self.signature.pq.is_none()) {
-            return Err(bad("a batch root needs an identity with an ML-DSA key"));
-        }
-        let policy = if required {
-            PqPolicy::Required
-        } else {
-            PqPolicy::WhenPresent
-        };
+    /// Verifies under `identity`: the ML-DSA-65 signature and, for an
+    /// identity that has an SLH-DSA key, the SLH-DSA leg.
+    pub fn verify(&self, identity: &AccountPublicKey) -> Result<()> {
+        let policy = SlhDsaPolicy::WhenPresent;
         let message = Self::message(identity, self.signed_at_ms, self.count, &self.root);
         CertificateCache::global().check(&message, &self.signature, || {
-            verify_composite(
+            verify_account_signature(
                 identity,
                 SignatureContext::BatchRoot,
                 &message,
@@ -220,62 +197,35 @@ impl BatchedSignature {
     /// hardware's time.
     pub fn verify_for_record(
         &self,
-        identity: &CompositePublicKey,
+        identity: &AccountPublicKey,
         message: &[u8],
         made_at_ms: u64,
         now_ms: u64,
         skew_ms: u64,
-    ) -> Result<()> {
-        self.verify_for_record_under(
-            identity,
-            message,
-            made_at_ms,
-            now_ms,
-            skew_ms,
-            pq_leg_required_from_ms(),
-        )
-    }
-
-    /// [`verify_for_record`](Self::verify_for_record) with the moment from
-    /// which the ML-DSA leg is required given.
-    pub fn verify_for_record_under(
-        &self,
-        identity: &CompositePublicKey,
-        message: &[u8],
-        made_at_ms: u64,
-        now_ms: u64,
-        skew_ms: u64,
-        pq_required_from_ms: u64,
     ) -> Result<()> {
         if self.root.signed_at_ms.saturating_add(skew_ms) < made_at_ms {
             return Err(bad("the batch was signed before the record was made"));
         }
-        self.verify_under(identity, message, now_ms, skew_ms, pq_required_from_ms)
+        self.verify(identity, message, now_ms, skew_ms)
     }
 
     /// The verification a consensus verifier uses, judged by the time of the
     /// block it runs in (`block_ms`) and not by dates the signer wrote.
     ///
     /// The signing node's clock supplies `root.signed_at_ms` and the record's
-    /// own date, and a hardware key signs whatever date it is given, so neither
-    /// can decide whether the ML-DSA leg is required. Two rules follow.
-    /// First, once `block_ms` has reached `pq_required_from_ms`, the leg is
-    /// required whatever the dates say: a classical-only signer cannot backdate
-    /// to before the moment. Second, both dates must lie within `max_age_ms`
-    /// (plus `skew_ms`) before the block, so a date cannot be pushed back
-    /// without limit; a date after the block is refused by the existing skew
-    /// check. Before the moment a classical-only root still verifies, as
-    /// [`verify_for_record_under`](Self::verify_for_record_under) judges it.
+    /// own date, and a key signs whatever date it is given. Both dates must
+    /// lie within `max_age_ms` (plus `skew_ms`) before the block, so a date
+    /// cannot be pushed back without limit; a date after the block is refused
+    /// by the skew check.
     #[allow(clippy::too_many_arguments)]
     pub fn verify_for_record_at_block(
         &self,
-        identity: &CompositePublicKey,
+        identity: &AccountPublicKey,
         message: &[u8],
         made_at_ms: u64,
         block_ms: u64,
         skew_ms: u64,
         max_age_ms: u64,
-        pq_required_from_ms: u64,
     ) -> Result<()> {
         let oldest = block_ms.saturating_sub(max_age_ms).saturating_sub(skew_ms);
         if self.root.signed_at_ms < oldest {
@@ -284,42 +234,17 @@ impl BatchedSignature {
         if made_at_ms < oldest {
             return Err(bad("the record is dated too long before this block"));
         }
-        let required_from = if block_ms >= pq_required_from_ms {
-            0
-        } else {
-            pq_required_from_ms
-        };
-        self.verify_for_record_under(
-            identity,
-            message,
-            made_at_ms,
-            block_ms,
-            skew_ms,
-            required_from,
-        )
+        self.verify_for_record(identity, message, made_at_ms, block_ms, skew_ms)
     }
 
     /// `message` is in the batch the identity signed, which was signed no
     /// later than `at_ms` plus `skew_ms`.
     pub fn verify(
         &self,
-        identity: &CompositePublicKey,
+        identity: &AccountPublicKey,
         message: &[u8],
         at_ms: u64,
         skew_ms: u64,
-    ) -> Result<()> {
-        self.verify_under(identity, message, at_ms, skew_ms, pq_leg_required_from_ms())
-    }
-
-    /// [`verify`](Self::verify) with the moment from which the ML-DSA leg is
-    /// required given, for a verifier that reads it from chain state.
-    pub fn verify_under(
-        &self,
-        identity: &CompositePublicKey,
-        message: &[u8],
-        at_ms: u64,
-        skew_ms: u64,
-        pq_required_from_ms: u64,
     ) -> Result<()> {
         let root = self
             .proof
@@ -331,7 +256,7 @@ impl BatchedSignature {
         if self.root.signed_at_ms > at_ms.saturating_add(skew_ms) {
             return Err(bad("batch signed in the future"));
         }
-        self.root.verify_under(identity, pq_required_from_ms)
+        self.root.verify(identity)
     }
 }
 
@@ -342,20 +267,16 @@ pub struct BatchParams {
     pub flush_interval_ms: u64,
 }
 
-const PQ_REFUSAL: &str = "this machine identity key has no ML-DSA-65 leg and the network now \
-requires it: records are not signed until a key with the leg is provisioned \
-(`tenzro-node tpm provision`) or governance moves records.pq_leg_required_from_ms";
-
 /// Collects messages and has the hardware identity key sign a batch root.
 pub struct HardwareBatcher {
-    identity: Arc<dyn HybridSigner>,
+    identity: Arc<dyn AccountSigner>,
     params: BatchParams,
     pending: Vec<Vec<u8>>,
     oldest_ms: Option<u64>,
 }
 
 impl HardwareBatcher {
-    pub fn new(identity: Arc<dyn HybridSigner>, params: BatchParams) -> Result<Self> {
+    pub fn new(identity: Arc<dyn AccountSigner>, params: BatchParams) -> Result<Self> {
         if params.max_batch == 0 || params.max_batch > u32::MAX as usize {
             return Err(bad("batch size out of range"));
         }
@@ -369,15 +290,6 @@ impl HardwareBatcher {
 
     pub fn pending(&self) -> usize {
         self.pending.len()
-    }
-
-    /// Why this identity may not sign a batch at `now_ms`, if it may not: from
-    /// the governed moment a root needs the ML-DSA leg, and a key without one
-    /// can only produce roots every verifier refuses. Signing them would cost a
-    /// hardware signature each, to be thrown away.
-    pub fn refusal(&self, now_ms: u64) -> Option<&'static str> {
-        (self.identity.public_key().pq.is_none() && now_ms >= pq_leg_required_from_ms())
-            .then_some(PQ_REFUSAL)
     }
 
     /// The most messages one batch holds.
@@ -420,9 +332,6 @@ impl HardwareBatcher {
     pub fn flush(&mut self, now_ms: u64) -> Result<Vec<BatchedSignature>> {
         if self.pending.is_empty() {
             return Err(bad("nothing to sign"));
-        }
-        if let Some(why) = self.refusal(now_ms) {
-            return Err(bad(why));
         }
         let leaves: Vec<[u8; 32]> = self.pending.iter().map(|m| leaf_hash(m)).collect();
         let root = root_of(&leaves);
@@ -492,7 +401,7 @@ impl Ticket {
         signed.map_err(|e| match e {
             mpsc::RecvTimeoutError::Timeout => bad("the batch was not signed in time"),
             mpsc::RecvTimeoutError::Disconnected => {
-                bad("the batch was dropped without a signature (signing refused)")
+                bad("the batch was dropped without a signature")
             }
         })
     }
@@ -505,7 +414,6 @@ struct State {
     batcher: HardwareBatcher,
     waiting: Vec<Waiter>,
     last_immediate_ms: Option<u64>,
-    refused: bool,
 }
 
 /// A hardware identity's batch signing, shared by every record type of a
@@ -515,7 +423,7 @@ struct State {
 /// minimum interval, for the callers that cannot wait. Every path ends in the
 /// identity key's hardware; no key is held here.
 pub struct BatchService {
-    identity: Arc<dyn HybridSigner>,
+    identity: Arc<dyn AccountSigner>,
     state: Mutex<State>,
     immediate_min_interval_ms: u64,
     /// Recent worst hardware time for one flush attempt, in ms: it follows
@@ -543,7 +451,7 @@ impl Drop for Signing<'_> {
 
 impl BatchService {
     pub fn new(
-        identity: Arc<dyn HybridSigner>,
+        identity: Arc<dyn AccountSigner>,
         params: BatchParams,
         immediate_min_interval_ms: u64,
     ) -> Result<Self> {
@@ -554,7 +462,6 @@ impl BatchService {
                 batcher,
                 waiting: Vec::new(),
                 last_immediate_ms: None,
-                refused: false,
             }),
             immediate_min_interval_ms,
             slow_flush_ms: AtomicU64::new(0),
@@ -576,7 +483,7 @@ impl BatchService {
     }
 
     /// The identity whose hardware key signs.
-    pub fn identity(&self) -> &CompositePublicKey {
+    pub fn identity(&self) -> &AccountPublicKey {
         self.identity.public_key()
     }
 
@@ -584,34 +491,18 @@ impl BatchService {
     /// failing does not grow the queue without bound.
     const QUEUE_FACTOR: usize = 16;
 
-    /// Called under the lock before any message is taken: when the identity may
-    /// not sign now, everything waiting is dropped (its tickets end at once
-    /// with an error) and nothing is queued. Not latched: a governed change of
-    /// the moment ends the refusal.
+    /// Called under the lock before any message is taken.
     ///
     /// `admitting` is true for a call that would add a message: only such a
     /// call is refused when the queue is full. A tick never is, because it is
     /// what empties the queue once the hardware signs again.
-    fn gate(st: &mut State, now_ms: u64, admitting: bool) -> Result<()> {
-        if let Some(why) = st.batcher.refusal(now_ms) {
-            st.batcher.discard();
-            st.waiting.clear();
-            st.refused = true;
-            return Err(bad(why));
-        }
-        st.refused = false;
+    fn gate(st: &mut State, admitting: bool) -> Result<()> {
         if admitting && st.batcher.pending() >= st.batcher.capacity() * Self::QUEUE_FACTOR {
             return Err(bad(
                 "the signing queue is full: the hardware is not signing",
             ));
         }
         Ok(())
-    }
-
-    /// Whether the last signing attempt was refused because this identity
-    /// lacks the ML-DSA leg the network requires.
-    pub fn refused(&self) -> bool {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).refused
     }
 
     fn resolve(waiting: &mut Vec<Waiter>, sigs: Vec<BatchedSignature>) {
@@ -625,7 +516,7 @@ impl BatchService {
     pub fn submit(&self, message: Vec<u8>, now_ms: u64) -> Result<Ticket> {
         let (tx, rx) = mpsc::channel();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Self::gate(&mut st, now_ms, true)?;
+        Self::gate(&mut st, true)?;
         st.waiting.push(tx);
         let _signing = (st.batcher.pending() + 1 >= st.batcher.capacity())
             .then(|| Signing::begin(&self.at_hardware));
@@ -648,7 +539,7 @@ impl BatchService {
     pub fn tick(&self, now_ms: u64) -> Result<usize> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.batcher.pending() > 0 {
-            Self::gate(&mut st, now_ms, false)?;
+            Self::gate(&mut st, false)?;
         }
         // A failed signature leaves everything pending and the next tick tries
         // the whole queue again; submissions are refused while it is full, so
@@ -674,7 +565,7 @@ impl BatchService {
     /// the governed interval ago, so the hardware is not driven per message.
     pub fn sign_now(&self, message: Vec<u8>, now_ms: u64) -> Result<BatchedSignature> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Self::gate(&mut st, now_ms, true)?;
+        Self::gate(&mut st, true)?;
         if let Some(last) = st.last_immediate_ms
             && now_ms.saturating_sub(last) < self.immediate_min_interval_ms
         {
@@ -726,49 +617,20 @@ pub fn batch_skew_ms() -> u64 {
     BATCH_SKEW_MS.load(Ordering::Relaxed)
 }
 
-static PQ_LEG_REQUIRED_FROM_MS: AtomicU64 = AtomicU64::new(u64::MAX);
-
-/// The moment from which a batch root needs the ML-DSA leg (the node sets it
-/// from chain state, see `records.pq_leg_required_from_ms`). Never until set.
-pub fn set_pq_leg_required_from_ms(from_ms: u64) {
-    PQ_LEG_REQUIRED_FROM_MS.store(from_ms, Ordering::Relaxed);
-}
-
-pub fn pq_leg_required_from_ms() -> u64 {
-    PQ_LEG_REQUIRED_FROM_MS.load(Ordering::Relaxed)
-}
-
 impl RecordSignature {
     pub fn batched(sig: BatchedSignature) -> Self {
         Self { batched: sig }
     }
 
     /// Verified at `at_ms` (the batch's own date), within the clock skew.
-    pub fn verify(&self, identity: &CompositePublicKey, message: &[u8], at_ms: u64) -> Result<()> {
+    pub fn verify(&self, identity: &AccountPublicKey, message: &[u8], at_ms: u64) -> Result<()> {
         self.batched
             .verify(identity, message, at_ms, batch_skew_ms())
     }
 
     /// Verified now.
-    pub fn verify_now(&self, identity: &CompositePublicKey, message: &[u8]) -> Result<()> {
-        self.verify_record_now(identity, message)
-    }
-
-    /// `message` was signed by `identity` for a record made now.
-    pub fn verify_record_now(&self, identity: &CompositePublicKey, message: &[u8]) -> Result<()> {
-        self.verify_record_at(identity, message, crate::session::now_ms())
-    }
-
-    /// `message` was signed by `identity`; a record is dated by its batch's
-    /// root signature.
-    pub fn verify_record_at(
-        &self,
-        identity: &CompositePublicKey,
-        message: &[u8],
-        _made_at_ms: u64,
-    ) -> Result<()> {
-        self.batched
-            .verify(identity, message, crate::session::now_ms(), batch_skew_ms())
+    pub fn verify_now(&self, identity: &AccountPublicKey, message: &[u8]) -> Result<()> {
+        self.verify(identity, message, crate::session::now_ms())
     }
 }
 
@@ -782,7 +644,7 @@ impl RecordSignature {
 /// form is chosen by the node, not by the record.
 pub trait RecordSigner: Send + Sync {
     /// The identity the signatures verify under.
-    fn identity(&self) -> &CompositePublicKey;
+    fn identity(&self) -> &AccountPublicKey;
     /// Signs `message`. The batched signer waits for its batch to be signed
     /// in hardware, at most its configured time.
     fn sign_record(&self, message: &[u8]) -> Result<RecordSignature>;
@@ -795,7 +657,7 @@ pub struct ImmediateRecordSigner(BatchService);
 
 #[cfg(any(test, feature = "test-keys"))]
 impl ImmediateRecordSigner {
-    pub fn new(identity: Arc<dyn HybridSigner>) -> Self {
+    pub fn new(identity: Arc<dyn AccountSigner>) -> Self {
         Self(
             BatchService::new(
                 identity,
@@ -809,14 +671,14 @@ impl ImmediateRecordSigner {
         )
     }
 
-    pub fn identity(&self) -> &CompositePublicKey {
+    pub fn identity(&self) -> &AccountPublicKey {
         self.0.identity()
     }
 }
 
 #[cfg(any(test, feature = "test-keys"))]
 impl RecordSigner for ImmediateRecordSigner {
-    fn identity(&self) -> &CompositePublicKey {
+    fn identity(&self) -> &AccountPublicKey {
         self.0.identity()
     }
     fn sign_record(&self, message: &[u8]) -> Result<RecordSignature> {
@@ -827,7 +689,7 @@ impl RecordSigner for ImmediateRecordSigner {
 }
 
 impl<T: RecordSigner + ?Sized> RecordSigner for Arc<T> {
-    fn identity(&self) -> &CompositePublicKey {
+    fn identity(&self) -> &AccountPublicKey {
         (**self).identity()
     }
     fn sign_record(&self, message: &[u8]) -> Result<RecordSignature> {
@@ -863,7 +725,7 @@ impl BatchRecordSigner {
 }
 
 impl RecordSigner for BatchRecordSigner {
-    fn identity(&self) -> &CompositePublicKey {
+    fn identity(&self) -> &AccountPublicKey {
         self.service.identity()
     }
     fn sign_record(&self, message: &[u8]) -> Result<RecordSignature> {
@@ -879,20 +741,23 @@ impl RecordSigner for BatchRecordSigner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::composite::testing::TestHybridSigner;
+    use crate::account_signature::testing::TestAccountSigner;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct Counted(TestHybridSigner, AtomicUsize);
-    impl HybridSigner for Counted {
-        fn sign(&self, c: SignatureContext, m: &[u8]) -> Result<CompositeSignature> {
+    struct Counted(TestAccountSigner, AtomicUsize);
+    impl AccountSigner for Counted {
+        fn sign(&self, c: SignatureContext, m: &[u8]) -> Result<AccountSignature> {
             self.1.fetch_add(1, Ordering::SeqCst);
             self.0.sign(c, m)
         }
-        fn public_key(&self) -> &CompositePublicKey {
+        fn public_key(&self) -> &AccountPublicKey {
             self.0.public_key()
         }
         fn sign_external(&self, d: &[u8]) -> Result<Vec<u8>> {
             self.0.sign_external(d)
+        }
+        fn external_public_key(&self) -> &[u8] {
+            self.0.external_public_key()
         }
     }
 
@@ -902,24 +767,27 @@ mod tests {
     };
 
     /// A hardware that takes `delay` per signature.
-    struct Slow(TestHybridSigner, Duration);
-    impl HybridSigner for Slow {
-        fn sign(&self, c: SignatureContext, m: &[u8]) -> Result<CompositeSignature> {
+    struct Slow(TestAccountSigner, Duration);
+    impl AccountSigner for Slow {
+        fn sign(&self, c: SignatureContext, m: &[u8]) -> Result<AccountSignature> {
             std::thread::sleep(self.1);
             self.0.sign(c, m)
         }
-        fn public_key(&self) -> &CompositePublicKey {
+        fn public_key(&self) -> &AccountPublicKey {
             self.0.public_key()
         }
         fn sign_external(&self, d: &[u8]) -> Result<Vec<u8>> {
             self.0.sign_external(d)
+        }
+        fn external_public_key(&self) -> &[u8] {
+            self.0.external_public_key()
         }
     }
 
     #[test]
     fn a_slow_hardware_lengthens_the_signer_wait_within_the_cap() {
         let slow = Arc::new(Slow(
-            TestHybridSigner::hybrid(44),
+            TestAccountSigner::new(44),
             Duration::from_millis(80),
         ));
         let svc = Arc::new(BatchService::new(slow, P, 0).unwrap());
@@ -940,7 +808,7 @@ mod tests {
 
     #[test]
     fn the_observed_flush_time_decays_as_the_hardware_recovers() {
-        let id = Arc::new(Counted(TestHybridSigner::hybrid(45), AtomicUsize::new(0)));
+        let id = Arc::new(Counted(TestAccountSigner::new(45), AtomicUsize::new(0)));
         let svc = BatchService::new(id, P, 0).unwrap();
         svc.slow_flush_ms.store(4_000, Ordering::Relaxed);
         svc.sign_now(b"a".to_vec(), 10).unwrap();
@@ -950,7 +818,7 @@ mod tests {
     #[test]
     fn a_ticket_waits_for_the_flush_that_is_signing_its_batch() {
         let slow = Arc::new(Slow(
-            TestHybridSigner::hybrid(46),
+            TestAccountSigner::new(46),
             Duration::from_millis(400),
         ));
         let svc = Arc::new(BatchService::new(slow, P, 0).unwrap());
@@ -968,7 +836,7 @@ mod tests {
     }
 
     fn rig(seed: u8) -> (Arc<Counted>, HardwareBatcher) {
-        let id = Arc::new(Counted(TestHybridSigner::hybrid(seed), AtomicUsize::new(0)));
+        let id = Arc::new(Counted(TestAccountSigner::new(seed), AtomicUsize::new(0)));
         (id.clone(), HardwareBatcher::new(id, P).unwrap())
     }
 
@@ -999,7 +867,7 @@ mod tests {
     }
 
     #[test]
-    fn tampering_another_identity_and_a_missing_ml_dsa_leg_are_refused() {
+    fn tampering_another_identity_and_a_classical_signature_are_refused() {
         let (id, mut b) = rig(33);
         b.submit(b"a".to_vec(), 10).unwrap();
         let s = b.flush(10).unwrap().remove(0);
@@ -1009,35 +877,20 @@ mod tests {
         let mut t = s.clone();
         t.root.signed_at_ms += 1;
         assert!(t.verify(id.public_key(), b"a", 20, 0).is_err());
-        let other = TestHybridSigner::hybrid(34);
+        let other = TestAccountSigner::new(34);
         assert!(s.verify(other.public_key(), b"a", 20, 0).is_err());
-        let mut stripped = s.clone();
-        stripped.root.signature.pq = None;
-        assert!(stripped.verify(id.public_key(), b"a", 20, 0).is_err());
+        // A P-256 signature where the ML-DSA-65 one belongs.
+        let mut classical = s.clone();
+        classical.root.signature.ml_dsa = id.0.sign_external(b"a").unwrap();
+        assert!(classical.verify(id.public_key(), b"a", 20, 0).is_err());
         // The future: signed later than the verifier's time plus skew.
         assert!(s.verify(id.public_key(), b"a", 5, 0).is_err());
         s.verify(id.public_key(), b"a", 5, 5).unwrap();
-        // An identity with no ML-DSA key batches with the classical leg alone, and its
-        // root is refused from the governed moment on.
-        let classical = Arc::new(Counted(
-            TestHybridSigner::p256_only(35),
-            AtomicUsize::new(0),
-        ));
-        let mut batcher = HardwareBatcher::new(classical.clone(), P).unwrap();
-        batcher.submit(b"a".to_vec(), 10).unwrap();
-        let sigs = batcher.flush(10).unwrap();
-        let (m, sig) = (b"a".as_slice(), &sigs[0]);
-        sig.verify_under(classical.public_key(), m, 20, 0, u64::MAX)
-            .unwrap();
-        assert!(
-            sig.verify_under(classical.public_key(), m, 20, 0, 0)
-                .is_err()
-        );
     }
 
     #[test]
     fn every_batch_size_proves_every_member_and_nothing_else() {
-        let id = Arc::new(Counted(TestHybridSigner::hybrid(36), AtomicUsize::new(0)));
+        let id = Arc::new(Counted(TestAccountSigner::new(36), AtomicUsize::new(0)));
         for n in 1..=9usize {
             let mut b = HardwareBatcher::new(
                 id.clone(),
@@ -1068,7 +921,7 @@ mod tests {
     /// or count, and not for the bytes of an inner node of the tree.
     #[test]
     fn a_batched_signature_binds_the_message_it_was_made_for_and_no_other() {
-        let id = Arc::new(Counted(TestHybridSigner::hybrid(52), AtomicUsize::new(0)));
+        let id = Arc::new(Counted(TestAccountSigner::new(52), AtomicUsize::new(0)));
         let refused = |s: &BatchedSignature, m: &[u8]| s.verify(id.public_key(), m, 0, 0).is_err();
         for n in 1..=8usize {
             let messages: Vec<Vec<u8>> = (0..n)
@@ -1152,15 +1005,15 @@ mod tests {
 
     #[test]
     fn a_batched_record_round_trips_and_verifies() {
-        let id = Arc::new(Counted(TestHybridSigner::hybrid(41), AtomicUsize::new(0)));
+        let id = Arc::new(Counted(TestAccountSigner::new(41), AtomicUsize::new(0)));
         let mut b = HardwareBatcher::new(id.clone(), P).unwrap();
         b.submit(b"m".to_vec(), crate::session::now_ms()).unwrap();
         let sig = b.flush(crate::session::now_ms()).unwrap().remove(0);
         let rec = RecordSignature::batched(sig);
         let bytes = serde_json::to_vec(&rec).unwrap();
         let again: RecordSignature = serde_json::from_slice(&bytes).unwrap();
-        again.verify_record_now(id.public_key(), b"m").unwrap();
-        assert!(again.verify_record_now(id.public_key(), b"x").is_err());
+        again.verify_now(id.public_key(), b"m").unwrap();
+        assert!(again.verify_now(id.public_key(), b"x").is_err());
     }
 
     /// The JSON form of a record's signature, pinned: a release that
@@ -1172,9 +1025,7 @@ mod tests {
         "[34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34]]},",
         "\"root\":{\"signed_at_ms\":1700000000000,\"count\":3,\"root\":",
         "[51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51],",
-        "\"signature\":{\"classical\":{\"form\":\"raw\",\"signature\":\"4444444444444444444444444444444444444444444444444444444444444444",
-        "4444444444444444444444444444444444444444444444444444444444444444\"},",
-        "\"pq\":\"5555555555555555\"}}}}",
+        "\"signature\":{\"ml_dsa\":\"5555555555555555\"}}}}",
     );
 
     fn vector_signature() -> RecordSignature {
@@ -1189,12 +1040,7 @@ mod tests {
                     signed_at_ms: 1_700_000_000_000,
                     count: 3,
                     root: [0x33; 32],
-                    signature: CompositeSignature::hybrid(
-                        crate::composite::ClassicalProof::Raw {
-                            signature: vec![0x44; 64],
-                        },
-                        vec![0x55; 8],
-                    ),
+                    signature: AccountSignature::new(vec![0x55; 8]),
                 },
             },
         }
@@ -1246,7 +1092,7 @@ mod tests {
 
     #[test]
     fn every_batched_record_signature_reads_back_as_written_and_still_verifies() {
-        let id = Arc::new(Counted(TestHybridSigner::hybrid(61), AtomicUsize::new(0)));
+        let id = Arc::new(Counted(TestAccountSigner::new(61), AtomicUsize::new(0)));
         for n in 1..=9usize {
             let mut b = HardwareBatcher::new(
                 id.clone(),
@@ -1274,7 +1120,7 @@ mod tests {
 
     #[test]
     fn the_service_resolves_tickets_on_a_full_batch_and_on_the_timer() {
-        let id = Arc::new(Counted(TestHybridSigner::hybrid(42), AtomicUsize::new(0)));
+        let id = Arc::new(Counted(TestAccountSigner::new(42), AtomicUsize::new(0)));
         let svc = BatchService::new(id.clone(), P, 0).unwrap();
         let t: Vec<_> = (0..4u8).map(|i| svc.submit(vec![i], 10).unwrap()).collect();
         assert_eq!(id.1.load(Ordering::SeqCst), 1);
@@ -1291,7 +1137,7 @@ mod tests {
 
     #[test]
     fn the_immediate_path_is_hardware_signed_and_rate_limited() {
-        let id = Arc::new(Counted(TestHybridSigner::hybrid(43), AtomicUsize::new(0)));
+        let id = Arc::new(Counted(TestAccountSigner::new(43), AtomicUsize::new(0)));
         let svc = BatchService::new(id.clone(), P, 1_000).unwrap();
         let waiting = svc.submit(b"queued".to_vec(), 0).unwrap();
         let s = svc.sign_now(b"now".to_vec(), 10).unwrap();
@@ -1310,7 +1156,7 @@ mod tests {
     /// to its own tickets.
     #[test]
     fn an_immediate_signature_that_fills_the_batch_resolves_every_ticket_with_its_own_message() {
-        let id = Arc::new(Counted(TestHybridSigner::hybrid(44), AtomicUsize::new(0)));
+        let id = Arc::new(Counted(TestAccountSigner::new(44), AtomicUsize::new(0)));
         let svc = BatchService::new(id.clone(), P, 0).unwrap();
         let queued: Vec<_> = (0..3u8).map(|i| svc.submit(vec![i], 10).unwrap()).collect();
         let now = svc.sign_now(b"now".to_vec(), 10).unwrap();
@@ -1332,7 +1178,7 @@ mod tests {
 
     #[test]
     fn the_record_signer_signs_records_that_verify() {
-        let id = Arc::new(Counted(TestHybridSigner::hybrid(91), AtomicUsize::new(0)));
+        let id = Arc::new(Counted(TestAccountSigner::new(91), AtomicUsize::new(0)));
         let svc = Arc::new(
             BatchService::new(
                 id.clone(),
@@ -1348,71 +1194,16 @@ mod tests {
             Box::new(BatchRecordSigner::new(svc, Duration::from_millis(100)));
         assert_eq!(signer.identity(), id.public_key());
         let sig = signer.sign_record(b"rec").unwrap();
-        sig.verify_record_now(signer.identity(), b"rec").unwrap();
-        assert!(sig.verify_record_now(signer.identity(), b"other").is_err());
+        sig.verify_now(signer.identity(), b"rec").unwrap();
+        assert!(sig.verify_now(signer.identity(), b"other").is_err());
     }
 
-    // -- the requirement is judged at block time --------------------------------
-
-    fn classical_batch(
-        seed: u8,
-        message: &[u8],
-        at: u64,
-    ) -> (CompositePublicKey, BatchedSignature) {
-        let id = Arc::new(TestHybridSigner::p256_only(seed));
-        let pk = id.public_key().clone();
-        let mut b = HardwareBatcher::new(id, P).unwrap();
-        b.submit(message.to_vec(), at).unwrap();
-        (pk, b.flush(at).unwrap().remove(0))
-    }
+    // -- dates are judged at block time ------------------------------------------
 
     #[test]
-    fn a_classical_root_dated_before_the_moment_is_refused_once_the_block_is_past_it() {
-        let from = 1_000_000;
-        let skew = 60_000;
-        let age = 3_600_000;
-        let (pk, sig) = classical_batch(11, b"receipt", from - 1_000);
-        // A block before the moment accepts the classical-only root.
-        sig.verify_for_record_at_block(&pk, b"receipt", from - 1_000, from - 500, skew, age, from)
-            .unwrap();
-        // A block at or after the moment refuses it, though the root is dated
-        // before the moment and well within the age window: the date is the
-        // signer's own claim and decides nothing.
-        for block in [from, from + 1, from + 60_000, from + age] {
-            assert!(
-                sig.verify_for_record_at_block(
-                    &pk,
-                    b"receipt",
-                    from - 1_000,
-                    block,
-                    skew,
-                    age,
-                    from
-                )
-                .is_err(),
-                "block {block}"
-            );
-        }
-        // Far enough past the window it is refused for its age as well.
-        let err = sig
-            .verify_for_record_at_block(
-                &pk,
-                b"receipt",
-                from - 1_000,
-                from + 10 * age,
-                skew,
-                age,
-                from,
-            )
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("too long before"), "{err}");
-    }
-
-    #[test]
-    fn a_hybrid_root_is_accepted_within_the_window_and_refused_beyond_it() {
+    fn a_root_is_accepted_within_the_window_and_refused_beyond_it() {
         let from = 100_000_000;
-        let id = Arc::new(TestHybridSigner::hybrid(12));
+        let id = Arc::new(TestAccountSigner::new(12));
         let pk = id.public_key().clone();
         let mut b = HardwareBatcher::new(id, P).unwrap();
         b.submit(b"r".to_vec(), from + 10_000).unwrap();
@@ -1424,7 +1215,6 @@ mod tests {
             from + 20_000,
             60_000,
             3_600_000,
-            from,
         )
         .unwrap();
         assert!(
@@ -1434,74 +1224,38 @@ mod tests {
                 from + 10_000,
                 from + 10_000_000,
                 60_000,
-                3_600_000,
-                from
+                3_600_000
             )
             .is_err()
         );
         // A record dated long before its root is refused for its own date.
         assert!(
-            sig.verify_for_record_at_block(&pk, b"r", 1, from + 20_000, 60_000, 3_600_000, from)
+            sig.verify_for_record_at_block(&pk, b"r", 1, from + 20_000, 60_000, 3_600_000)
                 .is_err()
         );
     }
 
-    // -- a classical-only node after the moment ----------------------------------
 
-    static GLOBAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    struct Failing(TestHybridSigner, AtomicUsize);
-    impl HybridSigner for Failing {
-        fn sign(&self, _: SignatureContext, _: &[u8]) -> Result<CompositeSignature> {
+    struct Failing(TestAccountSigner, AtomicUsize);
+    impl AccountSigner for Failing {
+        fn sign(&self, _: SignatureContext, _: &[u8]) -> Result<AccountSignature> {
             self.1.fetch_add(1, Ordering::SeqCst);
             Err(bad("the hardware is busy"))
         }
-        fn public_key(&self) -> &CompositePublicKey {
+        fn public_key(&self) -> &AccountPublicKey {
             self.0.public_key()
         }
         fn sign_external(&self, d: &[u8]) -> Result<Vec<u8>> {
             self.0.sign_external(d)
         }
-    }
-
-    #[test]
-    fn a_classical_only_service_refuses_once_and_does_not_sign_after_the_moment() {
-        let _guard = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
-        let before = pq_leg_required_from_ms();
-        let t = 2_000_000_000_000_000u64;
-        set_pq_leg_required_from_ms(t);
-        let id = Arc::new(Counted(
-            TestHybridSigner::p256_only(13),
-            AtomicUsize::new(0),
-        ));
-        let svc = BatchService::new(id.clone(), P, 0).unwrap();
-        let ticket = svc.submit(b"a".to_vec(), t - 1).unwrap();
-        assert!(svc.tick(t).is_err());
-        assert!(svc.refused());
-        assert!(
-            ticket
-                .wait(Duration::from_millis(50))
-                .unwrap_err()
-                .to_string()
-                .contains("refused")
-        );
-        assert!(svc.submit(b"b".to_vec(), t).is_err());
-        assert!(svc.sign_now(b"c".to_vec(), t).is_err());
-        assert_eq!(
-            id.1.load(Ordering::SeqCst),
-            0,
-            "no hardware signature is spent"
-        );
-        // Governance moving the moment back ends the refusal.
-        set_pq_leg_required_from_ms(u64::MAX);
-        svc.submit(b"d".to_vec(), t).unwrap();
-        assert!(!svc.refused());
-        set_pq_leg_required_from_ms(before);
+        fn external_public_key(&self) -> &[u8] {
+            self.0.external_public_key()
+        }
     }
 
     #[test]
     fn a_hardware_that_keeps_failing_does_not_grow_the_queue_without_bound() {
-        let id = Arc::new(Failing(TestHybridSigner::hybrid(14), AtomicUsize::new(0)));
+        let id = Arc::new(Failing(TestAccountSigner::new(14), AtomicUsize::new(0)));
         let svc = BatchService::new(id, P, 0).unwrap();
         let accepted = (0..1_000)
             .filter(|i| svc.submit(vec![*i as u8, (*i >> 8) as u8], 1).is_ok())
@@ -1509,26 +1263,29 @@ mod tests {
         assert_eq!(accepted, P.max_batch * 16);
     }
 
-    struct Flaky(TestHybridSigner, AtomicUsize, usize);
-    impl HybridSigner for Flaky {
-        fn sign(&self, c: SignatureContext, m: &[u8]) -> Result<CompositeSignature> {
+    struct Flaky(TestAccountSigner, AtomicUsize, usize);
+    impl AccountSigner for Flaky {
+        fn sign(&self, c: SignatureContext, m: &[u8]) -> Result<AccountSignature> {
             if self.1.fetch_add(1, Ordering::SeqCst) < self.2 {
                 return Err(bad("the hardware is busy"));
             }
             self.0.sign(c, m)
         }
-        fn public_key(&self) -> &CompositePublicKey {
+        fn public_key(&self) -> &AccountPublicKey {
             self.0.public_key()
         }
         fn sign_external(&self, d: &[u8]) -> Result<Vec<u8>> {
             self.0.sign_external(d)
+        }
+        fn external_public_key(&self) -> &[u8] {
+            self.0.external_public_key()
         }
     }
 
     #[test]
     fn a_full_queue_empties_and_signing_resumes_once_the_hardware_recovers() {
         let id = Arc::new(Flaky(
-            TestHybridSigner::hybrid(15),
+            TestAccountSigner::new(15),
             AtomicUsize::new(0),
             100,
         ));

@@ -145,7 +145,7 @@ async fn observe(net: &Net, window: Duration) -> Observed {
 fn a_four_validator_net_keeps_certifying_while_cpu_and_public_rpc_are_saturated() {
     network_test(async {
         const N: usize = 4;
-        let feeder_account = tenzro_crypto::composite::testing::TestHybridSigner::hybrid(1);
+        let feeder_account = tenzro_crypto::account_signature::testing::TestAccountSigner::new(1);
         let net = Net::start_with(N, vec![feeder_account.address()], time_rules()).await;
         let feeder = feed_transfers(
             (0..N).map(|i| net.node(i).consensus.clone()).collect(),

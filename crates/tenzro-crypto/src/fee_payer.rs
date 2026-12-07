@@ -3,7 +3,7 @@
 //!
 //! A transaction names the account that pays its fee by carrying that
 //! account's consent in its memo: the fixed prefix [`MEMO_PREFIX`], then the
-//! payer's account, its P-256 public key and its signature, hex, separated by
+//! payer's account, its ML-DSA-65 public key and its signature, hex, separated by
 //! `:`. The memo is part of the transaction hash, so the sender's signature
 //! covers the payer and its consent. The payer signs first, over
 //! [`consent_digest`]: the whole transaction body (chain id, sender,
@@ -16,30 +16,31 @@
 //! apply the fee payer rule reads the memo as a memo and charges the sender.
 
 use sha2::{Digest, Sha256};
-use tenzro_types::account_signature::{ClassicalProof, CompositeSignature};
+use tenzro_types::account_signature::AccountSignature;
 use tenzro_types::primitives::Address;
 use tenzro_types::transaction::Transaction;
 
-use crate::composite::{PqPolicy, SignatureContext, verify_classical_component};
+use crate::account_signature::{SignatureContext, SlhDsaPolicy, verify_ml_dsa_component};
+use crate::pq::{ML_DSA_65_SIG_LEN, ML_DSA_65_VK_LEN};
 
 /// What a memo that carries a fee payer's consent starts with. The trailing
 /// number is the version of the layout after it.
-pub const MEMO_PREFIX: &str = "tenzro-fee-payer-1:";
+pub const MEMO_PREFIX: &str = "tenzro-fee-payer-2:";
 
 /// Domain tag of [`consent_digest`].
-const CONSENT_DOMAIN: &[u8] = b"tenzro/fee-payer/consent/1";
+const CONSENT_DOMAIN: &[u8] = b"tenzro/fee-payer/consent/2";
 
 /// A fee payer's consent as a memo carries it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeePayerConsent {
     /// The account that pays the fee.
     pub fee_payer: Address,
-    /// The payer's P-256 public key, `x || y`; it names the payer's account.
+    /// The payer's ML-DSA-65 public key; it names the payer's account.
     pub public_key: Vec<u8>,
-    /// The payer's signature over [`consent_digest`]: a raw P-256 leg and
-    /// the ML-DSA-65 leg. The ledger requires both, as it does of a
-    /// transaction signature of the payer's account.
-    pub signature: CompositeSignature,
+    /// The payer's signature over [`consent_digest`]: ML-DSA-65 and, for a
+    /// payer that enrolled an SLH-DSA key, the SLH-DSA leg, as the ledger
+    /// requires of a transaction signature of the payer's account.
+    pub signature: AccountSignature,
 }
 
 /// Why a transaction's fee payer is refused.
@@ -61,23 +62,18 @@ pub enum FeePayerError {
 
 impl FeePayerConsent {
     /// The memo that carries this consent.
-    pub fn to_memo(&self) -> Result<String, FeePayerError> {
-        let ClassicalProof::Raw { signature } = &self.signature.classical else {
-            return Err(FeePayerError::Malformed(
-                "a fee payer signs with its P-256 key directly",
-            ));
-        };
+    pub fn to_memo(&self) -> String {
         let mut memo = format!(
             "{MEMO_PREFIX}{}:{}:{}",
             hex::encode(self.fee_payer.as_bytes()),
             hex::encode(&self.public_key),
-            hex::encode(signature),
+            hex::encode(&self.signature.ml_dsa),
         );
-        if let Some(pq) = &self.signature.pq {
+        if let Some(slh_dsa) = &self.signature.slh_dsa {
             memo.push(':');
-            memo.push_str(&hex::encode(pq));
+            memo.push_str(&hex::encode(slh_dsa));
         }
-        Ok(memo)
+        memo
     }
 
     /// The consent `memo` carries: `None` for a memo that does not start
@@ -100,22 +96,24 @@ impl FeePayerConsent {
             .try_into()
             .map_err(|_| FeePayerError::Malformed("the payer account is not 32 bytes"))?;
         let public_key = field("the payer key is not hex")?;
-        if public_key.len() != 64 {
+        if public_key.len() != ML_DSA_65_VK_LEN {
             return Err(FeePayerError::Malformed(
-                "the payer key is not a 64-byte P-256 point",
+                "the payer key is not a 1952-byte ML-DSA-65 key",
             ));
         }
-        let signature = field("the payer signature is not hex")?;
-        if signature.len() != 64 {
+        let ml_dsa = field("the payer signature is not hex")?;
+        if ml_dsa.len() != ML_DSA_65_SIG_LEN {
             return Err(FeePayerError::Malformed(
-                "the payer signature is not a 64-byte P-256 signature",
+                "the payer signature is not a 3309-byte ML-DSA-65 signature",
             ));
         }
-        let pq = match parts.next() {
+        let slh_dsa = match parts.next() {
             None => None,
-            Some(h) => Some(hex::decode(h).map_err(|_| {
-                FeePayerError::Malformed("the payer ML-DSA-65 signature is not hex")
-            })?),
+            Some(h) => Some(
+                hex::decode(h).map_err(|_| {
+                    FeePayerError::Malformed("the payer SLH-DSA signature is not hex")
+                })?,
+            ),
         };
         if parts.next().is_some() {
             return Err(FeePayerError::Malformed("the consent has too many fields"));
@@ -123,10 +121,7 @@ impl FeePayerConsent {
         Ok(Self {
             fee_payer: Address::new(fee_payer),
             public_key,
-            signature: CompositeSignature {
-                classical: ClassicalProof::Raw { signature },
-                pq,
-            },
+            signature: AccountSignature { ml_dsa, slh_dsa },
         })
     }
 }
@@ -176,20 +171,21 @@ pub fn consent_digest(tx: &Transaction, fee_payer: &Address) -> [u8; 32] {
 }
 
 /// Checks everything about the consent `tx` carries that needs no chain
-/// state: the payer is another account, its key names its account, and the P-256 leg of its signature
-/// verifies over [`consent_digest`] under [`SignatureContext::FeePayer`].
-/// Returns the consent; the caller owes the ML-DSA-65 leg against the key the
-/// payer enrolled ([`verify_pq_leg`]). `None` for a transaction whose memo
-/// names no payer.
-pub fn verify_classical(tx: &Transaction) -> Option<Result<FeePayerConsent, FeePayerError>> {
+/// state: the payer is another account, its key names its account, and the
+/// ML-DSA-65 leg of its signature verifies over [`consent_digest`] under
+/// [`SignatureContext::FeePayer`]. Returns the consent; the caller owes the
+/// SLH-DSA leg against the key the payer enrolled, if it enrolled one
+/// ([`verify_slh_dsa_leg`]). `None` for a transaction whose memo names no
+/// payer.
+pub fn verify_ml_dsa(tx: &Transaction) -> Option<Result<FeePayerConsent, FeePayerError>> {
     let consent = match named_in(tx)? {
         Ok(consent) => consent,
         Err(e) => return Some(Err(e)),
     };
-    Some(check_classical(tx, consent))
+    Some(check_ml_dsa(tx, consent))
 }
 
-fn check_classical(
+fn check_ml_dsa(
     tx: &Transaction,
     consent: FeePayerConsent,
 ) -> Result<FeePayerConsent, FeePayerError> {
@@ -199,29 +195,30 @@ fn check_classical(
     if !crate::controls_account(&consent.public_key, consent.fee_payer.as_bytes()) {
         return Err(FeePayerError::WrongKey);
     }
-    verify_classical_component(
+    verify_ml_dsa_component(
         &consent.public_key,
         SignatureContext::FeePayer,
         &consent_digest(tx, &consent.fee_payer),
-        &consent.signature.classical,
+        &consent.signature.ml_dsa,
     )
     .map_err(|e| FeePayerError::BadSignature(e.to_string()))?;
     Ok(consent)
 }
 
-/// The ML-DSA-65 leg of a consent over `digest`, against `enrolled`, the key
-/// the payer's account enrolled in chain state, under `policy`.
-pub fn verify_pq_leg(
+/// The SLH-DSA leg of a consent over `digest`, against `enrolled`, the
+/// SLH-DSA key the payer's account enrolled in chain state (`None` when it
+/// enrolled none), under `policy`.
+pub fn verify_slh_dsa_leg(
     enrolled: Option<&[u8]>,
     digest: &[u8],
-    signature: &CompositeSignature,
-    policy: PqPolicy,
+    signature: &AccountSignature,
+    policy: SlhDsaPolicy,
 ) -> Result<(), FeePayerError> {
-    crate::composite::verify_pq_component(
+    crate::account_signature::verify_slh_dsa_component(
         enrolled,
         SignatureContext::FeePayer,
         digest,
-        signature.pq.as_deref(),
+        signature.slh_dsa.as_deref(),
         policy,
     )
     .map(|_| ())
@@ -231,12 +228,12 @@ pub fn verify_pq_leg(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::composite::HybridSigner;
-    use crate::composite::testing::TestHybridSigner;
+    use crate::account_signature::AccountSigner;
+    use crate::account_signature::testing::TestAccountSigner;
     use tenzro_types::primitives::{ChainId, Nonce, Timestamp};
     use tenzro_types::transaction::TransactionType;
 
-    fn body(sender: &TestHybridSigner) -> Transaction {
+    fn body(sender: &TestAccountSigner) -> Transaction {
         let mut tx = Transaction::new(
             ChainId::from(9u64),
             sender.address(),
@@ -251,66 +248,69 @@ mod tests {
         tx
     }
 
-    fn consent(payer: &TestHybridSigner, context: SignatureContext, tx: &Transaction) -> String {
+    fn consent(payer: &TestAccountSigner, context: SignatureContext, tx: &Transaction) -> String {
         FeePayerConsent {
             fee_payer: payer.address(),
-            public_key: payer.public_key().p256.clone(),
+            public_key: payer.public_key().ml_dsa.clone(),
             signature: payer
                 .sign(context, &consent_digest(tx, &payer.address()))
                 .unwrap(),
         }
         .to_memo()
-        .unwrap()
     }
 
     /// A consent round-trips through the memo, and its size is what the
     /// two signature legs cost in hex.
     #[test]
     fn a_consent_travels_in_the_memo() {
-        let (sender, payer) = (TestHybridSigner::hybrid(1), TestHybridSigner::hybrid(2));
+        let (sender, payer) = (TestAccountSigner::new(1), TestAccountSigner::new(2));
         let mut tx = body(&sender);
         assert!(named_in(&tx).is_none());
         tx.memo = Some("thanks".into());
         assert!(named_in(&tx).is_none());
         let memo = consent(&payer, SignatureContext::FeePayer, &tx);
         assert!(memo.starts_with(MEMO_PREFIX));
-        // Prefix, 32-byte account, 64-byte key, 64-byte P-256 signature and
-        // the ML-DSA-65 leg, in hex with separators: about 7 KB.
-        assert!(memo.len() > 6_000 && memo.len() < 8_000, "{}", memo.len());
+        // Prefix, 32-byte account, 1952-byte key and the 3309-byte
+        // ML-DSA-65 signature, in hex with separators: about 10.6 KB.
+        assert!(memo.len() > 10_000 && memo.len() < 11_000, "{}", memo.len());
         tx.memo = Some(memo);
-        let read = verify_classical(&tx).unwrap().unwrap();
+        let read = verify_ml_dsa(&tx).unwrap().unwrap();
         assert_eq!(read.fee_payer, payer.address());
-        verify_pq_leg(
-            payer.public_key().pq.as_deref(),
+        // A payer with no SLH-DSA key enrolled owes no second leg.
+        verify_slh_dsa_leg(
+            None,
             &consent_digest(&tx, &read.fee_payer),
             &read.signature,
-            PqPolicy::Required,
+            SlhDsaPolicy::WhenPresent,
         )
         .unwrap();
-
-        // The ledger requires the ML-DSA-65 leg of a payer as it does of a
-        // sender: a consent without it does not pass.
-        let mut classical = read.clone();
-        classical.signature.pq = None;
+        // A payer that enrolled one owes it on every consent.
         assert!(
-            verify_pq_leg(
-                payer.public_key().pq.as_deref(),
-                &consent_digest(&tx, &read.fee_payer),
-                &classical.signature,
-                PqPolicy::default(),
-            )
-            .is_err()
-        );
-        // An account with no ML-DSA-65 key enrolled pays for nobody.
-        assert!(
-            verify_pq_leg(
-                None,
+            verify_slh_dsa_leg(
+                Some(&[7u8; 48]),
                 &consent_digest(&tx, &read.fee_payer),
                 &read.signature,
-                PqPolicy::default(),
+                SlhDsaPolicy::WhenPresent,
             )
             .is_err()
         );
+    }
+
+    /// A consent of the format before 0.2.4 (a P-256 key and signature) is
+    /// not a consent.
+    #[test]
+    fn a_p256_consent_is_refused() {
+        let old = format!(
+            "{MEMO_PREFIX}{}:{}:{}",
+            "0".repeat(64),
+            "0".repeat(128),
+            "0".repeat(128)
+        );
+        assert!(matches!(
+            FeePayerConsent::from_memo(&old),
+            Some(Err(FeePayerError::Malformed(_)))
+        ));
+        assert!(FeePayerConsent::from_memo("tenzro-fee-payer-1:00").is_none());
     }
 
     /// A memo that starts with the prefix and is not a consent is an error,
@@ -321,12 +321,12 @@ mod tests {
             "",
             "zz",
             "00:11:22",
-            &format!("{}:{}:{}", "0".repeat(64), "0".repeat(128), "0".repeat(126)),
+            &format!("{}:{}:{}", "0".repeat(64), "0".repeat(3904), "0".repeat(6616)),
             &format!(
                 "{}:{}:{}:00:00",
                 "0".repeat(64),
-                "0".repeat(128),
-                "0".repeat(128)
+                "0".repeat(3904),
+                "0".repeat(6618)
             ),
         ] {
             let memo = format!("{MEMO_PREFIX}{bad}");
@@ -338,7 +338,7 @@ mod tests {
                 "{bad}"
             );
         }
-        assert!(FeePayerConsent::from_memo("tenzro-fee-payer-2:00").is_none());
+        assert!(FeePayerConsent::from_memo("tenzro-fee-payer-3:00").is_none());
     }
 
     /// The payer's signature is bound to the chain, the sender, the nonce,
@@ -346,7 +346,7 @@ mod tests {
     /// pays for no other transaction.
     #[test]
     fn a_consent_pays_for_one_transaction_only() {
-        let (sender, payer) = (TestHybridSigner::hybrid(1), TestHybridSigner::hybrid(2));
+        let (sender, payer) = (TestAccountSigner::new(1), TestAccountSigner::new(2));
         let signed = body(&sender);
         let memo = consent(&payer, SignatureContext::FeePayer, &signed);
         let with_memo = |mut tx: Transaction| {
@@ -354,12 +354,12 @@ mod tests {
             tx
         };
         assert!(
-            verify_classical(&with_memo(signed.clone()))
+            verify_ml_dsa(&with_memo(signed.clone()))
                 .unwrap()
                 .is_ok()
         );
 
-        let other_sender = TestHybridSigner::hybrid(5);
+        let other_sender = TestAccountSigner::new(5);
         let changes: [(&str, Box<dyn Fn(&mut Transaction)>); 8] = [
             ("chain id", Box::new(|t| t.chain_id = ChainId::from(10u64))),
             ("sender", Box::new(move |t| t.from = other_sender.address())),
@@ -381,7 +381,7 @@ mod tests {
             change(&mut tx);
             assert!(
                 matches!(
-                    verify_classical(&with_memo(tx)),
+                    verify_ml_dsa(&with_memo(tx)),
                     Some(Err(FeePayerError::BadSignature(_)))
                 ),
                 "{what}"
@@ -392,11 +392,11 @@ mod tests {
         let mut tx = signed.clone();
         tx.memo = Some(consent(&payer, SignatureContext::Transaction, &signed));
         assert!(matches!(
-            verify_classical(&tx),
+            verify_ml_dsa(&tx),
             Some(Err(FeePayerError::BadSignature(_)))
         ));
         // Another account's key under the payer's name.
-        let stranger = TestHybridSigner::hybrid(6);
+        let stranger = TestAccountSigner::new(6);
         let mut forged =
             FeePayerConsent::from_memo(&consent(&stranger, SignatureContext::FeePayer, &signed))
                 .unwrap()
@@ -404,24 +404,12 @@ mod tests {
 
         forged.fee_payer = payer.address();
         let mut tx = signed.clone();
-        tx.memo = Some(forged.to_memo().unwrap());
-        assert_eq!(verify_classical(&tx), Some(Err(FeePayerError::WrongKey)));
+        tx.memo = Some(forged.to_memo());
+        assert_eq!(verify_ml_dsa(&tx), Some(Err(FeePayerError::WrongKey)));
         // The sender naming itself.
         let mut tx = signed.clone();
         tx.memo = Some(consent(&sender, SignatureContext::FeePayer, &signed));
-        assert_eq!(verify_classical(&tx), Some(Err(FeePayerError::IsSender)));
-        // The P-256 leg alone, for a payer with an ML-DSA-65 key enrolled.
-        let mut classical = FeePayerConsent::from_memo(&memo).unwrap().unwrap();
-        classical.signature.pq = None;
-        assert!(
-            verify_pq_leg(
-                payer.public_key().pq.as_deref(),
-                &consent_digest(&signed, &payer.address()),
-                &classical.signature,
-                PqPolicy::Required,
-            )
-            .is_err()
-        );
+        assert_eq!(verify_ml_dsa(&tx), Some(Err(FeePayerError::IsSender)));
     }
 
     /// A transaction whose sender's signature does not cover its memo (an
@@ -429,13 +417,13 @@ mod tests {
     /// not read at all, so a memo someone attaches to it changes nothing.
     #[test]
     fn a_memo_the_sender_did_not_sign_names_no_fee_payer() {
-        let (sender, payer) = (TestHybridSigner::hybrid(1), TestHybridSigner::hybrid(2));
+        let (sender, payer) = (TestAccountSigner::new(1), TestAccountSigner::new(2));
         let mut tx = body(&sender);
         tx.tx_type = TransactionType::ExternalEvm { raw: vec![1] };
         assert!(!may_name_fee_payer(&tx));
         tx.memo = Some(consent(&payer, SignatureContext::FeePayer, &tx));
         assert!(named_in(&tx).is_none());
-        assert!(verify_classical(&tx).is_none());
+        assert!(verify_ml_dsa(&tx).is_none());
         tx.memo = Some(format!("{MEMO_PREFIX}garbage"));
         assert!(named_in(&tx).is_none());
         assert!(may_name_fee_payer(&body(&sender)));

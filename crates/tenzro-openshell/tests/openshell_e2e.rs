@@ -40,7 +40,7 @@ use std::time::Duration;
 
 use openshell_e2e::harness::binary::openshell_cmd;
 use openshell_e2e::harness::sandbox::SandboxGuard;
-use tenzro_crypto::composite::HybridSigner;
+use tenzro_crypto::account_signature::AccountSigner;
 use tenzro_openshell::authority::StateAuthority;
 use tenzro_openshell::credential_driver::TenzroCredentialDriver;
 use tenzro_openshell::gateway_auth::{CallerKind, GatewayKey, Guard, PeerRule, TokenRule};
@@ -215,8 +215,8 @@ async fn an_openshell_sandbox_acts_under_tenzro_terms() {
 
     // The serving node's identity is this machine's TPM; the host is
     // verified by a TPM quote over a challenge naming that identity.
-    let identity: Arc<dyn HybridSigner> = Arc::new(
-        tenzro_device_key::signer::HardwareHybridSigner::open_or_create("tenzro-openshell-e2e")
+    let identity: Arc<dyn AccountSigner> = Arc::new(
+        tenzro_device_key::signer::HardwareAccountSigner::open_or_create("tenzro-openshell-e2e")
             .expect("a TPM-held identity"),
     );
     let serving_key = identity.public_key().clone();
@@ -728,7 +728,7 @@ network_middlewares:
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
     };
-    let named: tenzro_crypto::composite::CompositePublicKey =
+    let named: tenzro_crypto::account_signature::AccountPublicKey =
         serde_json::from_str(&std::fs::read_to_string(export.join("identity.json")).unwrap())
             .unwrap();
     assert_eq!(

@@ -59,3 +59,9 @@ min_age_days = 7
 # name = "example"
 # version = "1.2.3"
 # reason = "fixes RUSTSEC-0000-0000"
+
+[[new_versions.exception]]
+ecosystem = "cargo"
+name = "curve25519-dalek"
+version = "5.1.0"
+reason = "security fix, published 2026-11-29: the only release patched for RUSTSEC-2026-0620 (wrong scalar multiplication in the AVX-512 backend, x86_64); replaces 5.0.0 with the same dependency set"

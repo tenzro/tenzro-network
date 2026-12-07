@@ -137,6 +137,74 @@ pub fn amount_confirmation_matches(amount_wei: u128, typed: &str) -> bool {
     w.checked_mul(ONE_TNZO).and_then(|x| x.checked_add(f)) == Some(amount_wei)
 }
 
+/// One transfer an account sent, as a node's history of the account lists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SentTransfer {
+    /// Height of the block the transfer is in.
+    pub block_height: u64,
+    /// What it moved, wei.
+    pub amount_wei: u128,
+}
+
+/// The transfers `account` sent that moved value, read from a node's history
+/// of it (`tenzro_getTransactionHistory`).
+pub fn sent_transfers(history: &serde_json::Value, account: &[u8; 32]) -> Vec<SentTransfer> {
+    let slot = |text: &str| {
+        let bytes = hex::decode(text.trim().trim_start_matches("0x")).ok()?;
+        let mut slot = [0u8; 32];
+        match bytes.len() {
+            20 | 32 => slot[..bytes.len()].copy_from_slice(&bytes),
+            _ => return None,
+        }
+        Some(slot)
+    };
+    history
+        .get("transactions")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|tx| {
+            tx.get("from")
+                .and_then(|v| v.as_str())
+                .and_then(slot)
+                .as_ref()
+                == Some(account)
+        })
+        .filter_map(|tx| {
+            let amount_wei = tx
+                .get("value")
+                .and_then(|v| v.as_str())
+                .and_then(|s| match s.strip_prefix("0x") {
+                    Some(h) => u128::from_str_radix(h, 16).ok(),
+                    None => s.parse().ok(),
+                })
+                .unwrap_or(0);
+            (amount_wei > 0).then(|| SentTransfer {
+                block_height: tx.get("block_height").and_then(|v| v.as_u64()).unwrap_or(0),
+                amount_wei,
+            })
+        })
+        .collect()
+}
+
+/// What left the account inside the window that ends at `now_ms`: the
+/// transfers whose block is no older than `window_ms`. The window is time,
+/// read from each block's own timestamp (`block_time_ms`), so it is the same
+/// span whether blocks come every two seconds or every minute. A transfer
+/// whose block time is not known counts, so a gap in what the node answers
+/// never raises what may be sent.
+pub fn sent_in_window(
+    sent: &[SentTransfer],
+    block_time_ms: impl Fn(u64) -> Option<u64>,
+    now_ms: u64,
+    window_ms: u64,
+) -> u128 {
+    let floor_ms = now_ms.saturating_sub(window_ms);
+    sent.iter()
+        .filter(|t| block_time_ms(t.block_height).is_none_or(|at| at >= floor_ms))
+        .fold(0u128, |sum, t| sum.saturating_add(t.amount_wei))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,5 +261,33 @@ mod tests {
         assert!(!amount_confirmation_matches(1_500 * T, "150"));
         assert!(!amount_confirmation_matches(1_500 * T, "1,500"));
         assert!(!amount_confirmation_matches(1_500 * T, ""));
+    }
+
+    #[test]
+    fn what_was_sent_is_counted_by_the_time_of_its_block() {
+        let me = [5u8; 32];
+        let mine = format!("0x{}", hex::encode(me));
+        let history = serde_json::json!({ "transactions": [
+            { "from": mine, "block_height": 59, "value": "1000" },
+            { "from": mine, "block_height": 250, "value": "0x10" },
+            { "from": mine, "block_height": 251, "value": "0" },
+            { "from": mine, "block_height": 300, "value": "7" },
+            { "from": format!("0x{}", "22".repeat(32)), "block_height": 250, "value": "500" },
+        ]});
+        let sent = sent_transfers(&history, &me);
+        assert_eq!(sent.len(), 3);
+        // A slow chain: block 59 is 25 hours old though only 241 blocks back.
+        let hour = 3_600_000u64;
+        let now = 100 * hour;
+        let at = |h: u64| match h {
+            59 => Some(now - 25 * hour),
+            250 => Some(now - 2 * hour),
+            _ => None,
+        };
+        // Block 300's time is not known, so it counts.
+        assert_eq!(sent_in_window(&sent, at, now, DEFAULT_WINDOW_MS), 0x10 + 7);
+        assert_eq!(sent_in_window(&sent, at, now, 26 * hour), 1000 + 0x10 + 7);
+        assert_eq!(sent_in_window(&sent, |_| Some(0), now, hour), 0);
+        assert!(sent_transfers(&serde_json::json!({}), &me).is_empty());
     }
 }

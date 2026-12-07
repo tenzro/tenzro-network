@@ -1,9 +1,8 @@
 //! Compact checkpoint certificates.
 //!
-//! A raw checkpoint certificate carries one composite signature per signer.
-//! The compact form replaces the quorum's ML-DSA signatures with one STARK
-//! and a short claim per signer; the ECDSA halves travel alongside it
-//! unaggregated.
+//! A raw checkpoint certificate carries one ML-DSA signature per signer.
+//! The compact form replaces the quorum's signatures with one STARK and a
+//! short claim per signer; the proof is all that stands for them.
 //!
 //! A committee's session keys are of one ML-DSA parameter set, its
 //! [`Scheme`]: ML-DSA-65 ([`ml_dsa_65`]) or ML-DSA-87 ([`ml_dsa_87`]). Each

@@ -31,11 +31,10 @@ function node(answers) {
 function signer() {
   const s = {
     signed: 0,
-    p256PublicKey: () => new Uint8Array(64).fill(7),
-    mlDsaPublicKey: () => null,
-    signComposite: async () => {
+    mlDsaPublicKey: () => new Uint8Array(1952).fill(7),
+    signAccount: async () => {
       s.signed += 1;
-      return [new Uint8Array(64).fill(9), null];
+      return { mlDsa: new Uint8Array(3309).fill(9) };
     },
   };
   return s;

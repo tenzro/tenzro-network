@@ -511,12 +511,11 @@ fn a_block_with_an_unaccounted_write_is_refused() {
 /// Chain id every test transaction carries.
 const CHAIN_ID: u64 = 1337;
 
-/// A validator: its account, a software composite consensus key standing in
+/// A validator: its account, a software ML-DSA-65 consensus key standing in
 /// for its hardware key, and its node key.
 struct Validator {
     address: [u8; 32],
     ml_dsa: ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa65>,
-    p256: p256::ecdsa::SigningKey,
     public: ValidatorPublicKey,
     node: Ed25519SignerImpl,
 }
@@ -526,24 +525,20 @@ impl Validator {
     /// `seed`.
     fn new(byte: u8, seed: u8) -> Self {
         let ml_dsa = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa65>::from_seed(&[seed; 32].into());
-        let mut s = [seed; 32];
-        s[0] = 1;
-        let p256 = p256::ecdsa::SigningKey::from_slice(&s).unwrap();
-        let public = ValidatorPublicKey::new(
-            ml_dsa.verifying_key().encode().to_vec(),
-            p256.verifying_key()
-                .to_sec1_point(false)
-                .as_bytes()
-                .to_vec(),
-        )
-        .unwrap();
+        let public = ValidatorPublicKey::new(ml_dsa.verifying_key().encode().to_vec()).unwrap();
         Self {
             address: [byte; 32],
             ml_dsa,
-            p256,
             public,
             node: Ed25519SignerImpl::generate().unwrap(),
         }
+    }
+
+    /// The SLH-DSA-SHAKE-192s key the validator registers with.
+    fn slh_dsa(&self) -> tenzro_crypto::slh_dsa::SlhDsaSigningKey {
+        use tenzro_crypto::slh_dsa::SLH_DSA_SEED_LEN;
+        let seed = |tag: u8| [tag ^ self.address[0]; SLH_DSA_SEED_LEN];
+        tenzro_crypto::slh_dsa::SlhDsaSigningKey::from_seeds(&seed(0x11), &seed(0x22), &seed(0x33))
     }
 
     fn register_data(&self, stake: u128) -> Vec<u8> {
@@ -557,7 +552,8 @@ impl Validator {
         #[derive(serde::Serialize)]
         struct Register {
             ml_dsa_pubkey: Vec<u8>,
-            p256_pubkey: Vec<u8>,
+            slh_dsa_pubkey: Vec<u8>,
+            slh_dsa_proof: Vec<u8>,
             node_key: [u8; 32],
             proof_of_possession: Vec<u8>,
             node_key_proof: Vec<u8>,
@@ -598,7 +594,18 @@ impl Validator {
         .to_vec();
         let payload = Register {
             ml_dsa_pubkey: self.public.ml_dsa.clone(),
-            p256_pubkey: self.public.p256.clone(),
+            slh_dsa_pubkey: self.slh_dsa().verifying_key_bytes().to_vec(),
+            slh_dsa_proof: self
+                .slh_dsa()
+                .sign(
+                    tenzro_crypto::account_signature::LABEL_SLH_DSA,
+                    &tenzro_consensus::validator_key::registration_message(
+                        &self.address,
+                        &self.public,
+                        &node_key,
+                    ),
+                )
+                .unwrap(),
             node_key,
             proof_of_possession: proof,
             node_key_proof,
@@ -683,19 +690,14 @@ impl ValidatorSigner for Validator {
         &self,
         domain: &[u8],
         message: &[u8],
-    ) -> tenzro_consensus::Result<tenzro_consensus::CompositeSignature> {
-        use p256::ecdsa::signature::hazmat::PrehashSigner;
-        use sha2::Digest;
+    ) -> tenzro_consensus::Result<tenzro_consensus::ValidatorSignature> {
         let rep = tenzro_consensus::validator_key::message_representative(domain, message).unwrap();
         let ml = self
             .ml_dsa
             .sign_deterministic(&rep, tenzro_consensus::validator_key::ml_dsa_context())
             .unwrap();
-        let digest: [u8; 32] = sha2::Sha256::digest(&rep).into();
-        let ec: p256::ecdsa::Signature = self.p256.sign_prehash(&digest).unwrap();
-        Ok(tenzro_consensus::CompositeSignature {
+        Ok(tenzro_consensus::ValidatorSignature {
             ml_dsa: ml.encode().to_vec(),
-            p256: ec.to_bytes().to_vec(),
         })
     }
 }

@@ -52,7 +52,7 @@ agent action:
 The grant is written to chain state at `agent_grant:<did>:<caip2>` in a fixed
 layout every chain decodes the same way: the chain, the account, the agent,
 the sequence, the time window, the asset, the budget, the per-action limit,
-the cosign threshold, the Merkle roots of the serving nodes' P-256 keys and of
+the cosign threshold, the Merkle roots of the serving nodes' grant-signing keys (P-256, the format the target chains verify) and of
 the allowed targets, the payload hash of an exact grant, the relay refund cap
 and the void flag.
 
@@ -81,7 +81,7 @@ ceremony.
 An action names its target, the function, the amount of the grant's asset it
 moves, the relayer's refund and its data. The serving node signs the digest
 `sha256("tenzro/agent-act/v1" || chain || account || seq || nonce || action)`
-with its hardware P-256 key after checking the action against the live grant
+with its hardware P-256 key (an external-format adapter: the target chains verify P-256 natively, not ML-DSA) after checking the action against the live grant
 (`tenzro agent act`, RPC `tenzro_signRemoteAction`, MCP `agent_remote_act`).
 The account checks, in order: a live, unvoided grant inside its time window;
 each signature low-S and valid under the chain's native P-256 verification;

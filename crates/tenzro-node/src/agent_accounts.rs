@@ -251,7 +251,7 @@ pub(crate) async fn build_remote_action(
             serde_json::json!({
                 "machine_did": n.machine_did,
                 "operator_did": n.operator_did,
-                "public_key": format!("04{}", n.dpop_public_key),
+                "public_key": n.node_public_key,
                 "proof": merkle_proof(&leaves, i).iter().map(hex::encode).collect::<Vec<_>>(),
             })
         })

@@ -269,18 +269,19 @@ pub struct RegisterIdentityPayload {
     pub identity_type: String,
     /// Human-readable display / legal name.
     pub display_name: String,
-    /// Classical controller public key (Ed25519 / Secp256k1) — becomes
-    /// `public_keys[0]` on the reconstructed identity record.
+    /// The identity's ML-DSA-65 public key (1952 bytes). The DID derives
+    /// from it.
     pub controller_pubkey: Vec<u8>,
-    /// Key type string for `controller_pubkey` (`"Ed25519"` / `"Secp256k1"`).
+    /// Key type string for `controller_pubkey` (`"ML-DSA-65"`).
     pub key_type: String,
     /// Wallet ID bound to the identity's primary wallet.
     pub wallet_id: String,
     /// On-chain address of the identity's primary wallet.
     pub wallet_address: crate::primitives::Address,
-    /// ML-DSA-65 (FIPS 204) verifying key. Empty when unset.
-    #[serde(default)]
-    pub pq_verifying_key: Vec<u8>,
+    /// The identity's SLH-DSA-SHAKE-192s public key (48 bytes). Required: an
+    /// identity root registers with both keys and its proof carries both
+    /// legs.
+    pub slh_dsa_verifying_key: Vec<u8>,
     /// Additional public metadata. `BTreeMap` for deterministic ordering.
     #[serde(default)]
     pub metadata: std::collections::BTreeMap<String, String>,
@@ -304,7 +305,7 @@ pub enum RegistrationProof {
     /// hardware ML-DSA-65 leg.
     Hardware {
         /// The composite signature, context `IdentityRegistration`.
-        signature: crate::account_signature::CompositeSignature,
+        signature: crate::account_signature::AccountSignature,
     },
     /// A TPM-admitted machine: the DID derives from the TPM attestation key,
     /// whose quote in the record's `tpm_attestation` metadata vouches for the
@@ -315,7 +316,7 @@ pub enum RegistrationProof {
     TpmQuote {
         /// The controller key's composite signature, context
         /// `IdentityRegistration`.
-        signature: crate::account_signature::CompositeSignature,
+        signature: crate::account_signature::AccountSignature,
     },
 }
 
@@ -323,7 +324,7 @@ pub enum RegistrationProof {
 ///
 /// Commits to every field of the registration except the proof itself, so a
 /// captured signature cannot be replayed onto a record with a different wallet
-/// address, a different post-quantum key or different metadata. Length-prefixed
+/// address, a different SLH-DSA key or different metadata. Length-prefixed
 /// throughout: concatenation without lengths lets two different registrations
 /// produce one statement.
 pub fn registration_statement(payload: &RegisterIdentityPayload) -> [u8; 32] {
@@ -341,7 +342,7 @@ pub fn registration_statement(payload: &RegisterIdentityPayload) -> [u8; 32] {
     field(&mut h, payload.key_type.as_bytes());
     field(&mut h, payload.wallet_id.as_bytes());
     field(&mut h, payload.wallet_address.as_bytes());
-    field(&mut h, &payload.pq_verifying_key);
+    field(&mut h, &payload.slh_dsa_verifying_key);
     h.update((payload.metadata.len() as u64).to_le_bytes());
     for (k, v) in &payload.metadata {
         field(&mut h, k.as_bytes());
@@ -375,7 +376,7 @@ pub struct AttachMachineAttestationOp {
     pub attestation: String,
     /// The identity key's composite signature over
     /// [`attach_attestation_statement`].
-    pub signature: crate::account_signature::CompositeSignature,
+    pub signature: crate::account_signature::AccountSignature,
 }
 
 impl AttachMachineAttestationOp {
@@ -427,10 +428,10 @@ pub fn attach_attestation_nonce(did: &str, sender: &[u8], account_nonce: u64) ->
 #[cfg(test)]
 mod revocation_tests {
     use super::*;
-    use crate::account_signature::{ClassicalProof, CompositeSignature};
+    use crate::account_signature::AccountSignature;
     use crate::agent_terms::AgentTermsApproval;
 
-    fn op(signature: CompositeSignature) -> IdentityRevocationOp {
+    fn op(signature: AccountSignature) -> IdentityRevocationOp {
         IdentityRevocationOp {
             did: "did:tenzro:human:aa".into(),
             reason: "passkey lost".into(),
@@ -438,29 +439,20 @@ mod revocation_tests {
             approval: AgentTermsApproval {
                 account: vec![1u8; 32],
                 nonce: [2u8; 16],
-                root_public_key: vec![3u8; 64],
+                root_public_key: vec![3u8; 1952],
                 signature,
             },
         }
     }
 
     /// The same revocation arrives as JSON in a transaction and as bincode
-    /// on the wire; both decode to what was signed, for a raw hardware
-    /// signature, a passkey assertion and a hybrid with an ML-DSA-65 leg.
+    /// on the wire; both decode to what was signed, with and without the
+    /// SLH-DSA leg.
     #[test]
     fn a_revocation_round_trips_in_json_and_bincode_for_every_signature_shape() {
-        let raw = ClassicalProof::Raw {
-            signature: vec![4u8; 64],
-        };
-        let passkey = ClassicalProof::WebAuthn {
-            authenticator_data: vec![5u8; 37],
-            client_data_json: br#"{"type":"webauthn.get"}"#.to_vec(),
-            signature: vec![6u8; 70],
-        };
         for signature in [
-            CompositeSignature::classical(raw.clone()),
-            CompositeSignature::classical(passkey),
-            CompositeSignature::hybrid(raw, vec![7u8; 3309]),
+            AccountSignature::new(vec![4u8; 3309]),
+            AccountSignature::with_slh_dsa(vec![4u8; 3309], vec![7u8; 16224]),
         ] {
             let op = op(signature);
             op.validate().expect("a well-formed revocation");
@@ -498,9 +490,7 @@ mod revocation_tests {
 
     #[test]
     fn a_revocation_no_root_could_approve_is_refused() {
-        let mut bad = op(CompositeSignature::classical(ClassicalProof::Raw {
-            signature: vec![4u8; 64],
-        }));
+        let mut bad = op(AccountSignature::new(vec![4u8; 3309]));
         bad.reason = "x".repeat(MAX_REVOCATION_REASON_LEN + 1);
         assert!(bad.validate().is_err());
         bad.reason.clear();

@@ -2522,47 +2522,46 @@ fn admit_err(f: &RouteFramework, s: &mut MemState, d: &Delivery) -> String {
 }
 
 #[test]
-fn a_delivery_carries_both_signature_legs_through_encoding() {
+fn a_delivery_carries_its_committee_signatures_through_encoding() {
     let (_, _, route) = evm_setup(0);
     let d = signed_evm_delivery(&route, 5);
     assert_eq!(d.committee.len(), 3);
-    assert_eq!(d.committee_pq.len(), 3);
-    assert_eq!(d.blessing_pq.len(), 3);
+    assert_eq!(d.blessing.len(), 3);
+    assert!(d.committee.iter().all(|(_, sig)| sig.len() == 3309));
     assert_eq!(Delivery::decode(&d.encode()).unwrap(), d);
 }
 
 #[test]
-fn a_committee_attestation_forged_on_the_classical_leg_alone_is_refused() {
+fn a_committee_attestation_not_signed_by_the_members_ml_dsa_keys_is_refused() {
     let (f, mut s, route) = evm_setup(1_000);
 
-    // A forger who breaks secp256k1 signs for three seats but holds no
-    // ML-DSA-65 key of theirs.
+    // A forger signs for three seats with an ML-DSA-65 key of their own.
     let mut d = signed_evm_delivery(&route, 5);
-    d.committee_pq.clear();
-    d.blessing_pq.clear();
-    let err = admit_err(&f, &mut s, &d);
-    assert!(err.contains("ML-DSA-65"), "{err}");
-
-    // The forger supplies ML-DSA-65 signatures of their own key.
     let digest = attestation_digest(&route, &d);
-    let forger = super::attestation::testing::pq_key(b"forger");
-    let wrong_pq = |keys: &[k256::ecdsa::SigningKey]| {
+    let forger = super::attestation::testing::ml_dsa_key(b"forger");
+    let forged = |keys: &[k256::ecdsa::SigningKey]| {
         keys.iter()
             .take(3)
-            .map(|k| super::attestation::testing::sign_pq(&forger, member_address(k), &digest))
+            .map(|k| super::attestation::testing::sign_with(&forger, member_address(k), &digest))
             .collect::<Vec<_>>()
     };
-    d.committee_pq = wrong_pq(&keys().committee);
-    d.blessing_pq = wrong_pq(&keys().blessing);
+    d.committee = forged(&keys().committee);
+    d.blessing = forged(&keys().blessing);
     let err = admit_err(&f, &mut s, &d);
-    assert!(err.contains("ML-DSA-65"), "{err}");
+    assert!(err.contains("verifiers: only 0 valid ML-DSA-65"), "{err}");
 
-    // Valid ML-DSA-65 signatures with forged secp256k1 signatures fail too.
+    // secp256k1 signatures of the members' own keys are not a delivery.
     let mut d = signed_evm_delivery(&route, 5);
-    for (_, sig) in d.committee.iter_mut() {
-        sig[10] ^= 0xFF;
+    for (k, (_, sig)) in keys().committee.iter().zip(d.committee.iter_mut()) {
+        use k256::ecdsa::signature::hazmat::PrehashSigner;
+        let (ecdsa, rec): (k256::ecdsa::Signature, k256::ecdsa::RecoveryId) =
+            k.sign_prehash(&digest).expect("sign");
+        *sig = [ecdsa.to_bytes().as_slice(), &[rec.to_byte()]].concat();
     }
-    assert!(admit_err(&f, &mut s, &d).contains("verifiers"));
+    assert!(
+        f.admit_inbound(&mut s, BridgeRouteAdapter::Ccip, "ethereum", &d.encode())
+            .is_err()
+    );
 
     // Nothing was minted by any attempt, and the honest delivery still lands.
     let honest = signed_evm_delivery(&route, 5);
@@ -2576,21 +2575,20 @@ fn a_committee_attestation_forged_on_the_classical_leg_alone_is_refused() {
 }
 
 #[test]
-fn a_member_counts_only_with_both_legs() {
+fn a_member_counts_once_and_only_with_a_valid_signature() {
     let (f, mut s, route) = evm_setup(1_000);
-    // Three classical signatures, but only two members' ML-DSA-65 legs.
-    let mut d = signed_evm_delivery(&route, 5);
-    d.committee_pq.truncate(2);
-    let err = admit_err(&f, &mut s, &d);
-    assert!(err.contains("only 2 members signed with both"), "{err}");
-    // Two classical signatures with all three ML-DSA-65 legs: short as well.
+    // Two signatures where three are required.
     let mut d = signed_evm_delivery(&route, 5);
     d.committee.truncate(2);
     assert!(admit_err(&f, &mut s, &d).contains("signatures < threshold"));
-    // A tampered ML-DSA-65 signature drops that member.
+    // A tampered signature drops that member.
     let mut d = signed_evm_delivery(&route, 5);
-    d.committee_pq[0].1[100] ^= 0x01;
-    assert!(admit_err(&f, &mut s, &d).contains("only 2 members signed with both"));
+    d.committee[0].1[100] ^= 0x01;
+    assert!(admit_err(&f, &mut s, &d).contains("only 2 valid ML-DSA-65"));
+    // The same member twice counts once.
+    let mut d = signed_evm_delivery(&route, 5);
+    d.committee[2] = d.committee[0].clone();
+    assert!(admit_err(&f, &mut s, &d).contains("only 2 valid ML-DSA-65"));
 }
 
 #[test]

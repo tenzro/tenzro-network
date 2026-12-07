@@ -31,7 +31,7 @@ impl MachineAccessClient {
 
     /// Issue the custody challenge for `change`: `{"action":"add", ...terms}`,
     /// `{"action":"list"}` or `{"action":"revoke","grant_id":...}`. Returns
-    /// `challenge_id`, `webauthn_challenge` (what the owner's passkey signs) and the owner's
+    /// `challenge_id`, `challenge_hex` (what the owner's account key signs) and the owner's
     /// `account_address`. Terms the node would refuse are refused here, before
     /// the owner is asked to sign them.
     pub async fn challenge(&self, change: Value) -> SdkResult<Value> {

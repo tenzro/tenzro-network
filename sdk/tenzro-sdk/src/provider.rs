@@ -729,17 +729,17 @@ pub struct ProviderStats {
 /// The identity key a micro node's wallet is bound to.
 #[derive(Debug, Clone)]
 pub enum MicroNodeIdentity {
-    /// A human, holding a passkey: the P-256 key (x || y, hex) and the
-    /// passkey credential id (hex).
+    /// A human: the ML-DSA-65 account key (hex) and the credential id (hex)
+    /// of the passkey that unlocks it.
     Human {
-        /// P-256 public key, x || y, hex
+        /// ML-DSA-65 public key, hex
         public_key: String,
-        /// Passkey credential id, hex
+        /// Credential id of the passkey that unlocks the key, hex
         credential_id: String,
     },
-    /// A machine, holding a secure-element key.
+    /// A machine, holding an ML-DSA-65 account key.
     Machine {
-        /// P-256 public key, x || y, hex
+        /// ML-DSA-65 public key, hex
         public_key: String,
         /// The machine's id
         machine_id: String,

@@ -29,7 +29,6 @@ use parking_lot::RwLock;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tenzro_cluster::VerifiedMembership;
-use tenzro_device_key::HardwareSigner;
 #[cfg(feature = "inference")]
 use tenzro_model::layer_pipeline::{
     LayerPipelinePlan, LayerRange, PipelineDriverOptions, PipelineStageOptions, StageAuthenticator,
@@ -137,14 +136,14 @@ pub fn build_plan(
 
 /// Authenticates pipeline links with this machine's hardware identity key.
 ///
-/// The identity is the machine DID. A signature is the signer's SEC1 public key
-/// followed by its P-256 signature; it verifies for a DID only when the DID
+/// The identity is the machine DID. A signature is the signer's ML-DSA-65 public key
+/// followed by its ML-DSA-65 signature; it verifies for a DID only when the DID
 /// derives from that key and the DID is a member of the cluster the pipeline
 /// runs in.
 #[cfg(feature = "inference")]
 pub struct MachineStageAuth {
     did: String,
-    signer: &'static dyn HardwareSigner,
+    key: Vec<u8>,
     membership: VerifiedMembership,
 }
 
@@ -156,12 +155,9 @@ impl MachineStageAuth {
     ///
     /// The key cannot be read, or this machine is not in `membership`.
     pub fn new(
-        signer: &'static dyn HardwareSigner,
+        key: Vec<u8>,
         membership: VerifiedMembership,
     ) -> Result<Self, String> {
-        let key = signer
-            .public_key_sec1()
-            .map_err(|e| format!("hardware key: {e}"))?;
         let did = tenzro_types::did_derivation::machine_did(&key);
         if !membership.contains(&did) {
             return Err(format!(
@@ -171,7 +167,7 @@ impl MachineStageAuth {
         }
         Ok(Self {
             did,
-            signer,
+            key,
             membership,
         })
     }
@@ -189,10 +185,10 @@ impl StageAuthenticator for MachineStageAuth {
     }
 
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, String> {
-        let key = self.signer.public_key_sec1().map_err(|e| e.to_string())?;
-        let signature = self.signer.sign(message).map_err(|e| e.to_string())?;
-        let mut out = Vec::with_capacity(key.len() + signature.len());
-        out.extend_from_slice(&key);
+        let digest: [u8; 32] = Sha256::digest(message).into();
+        let signature = crate::identity_bootstrap::machine_sign_digest(&digest)?;
+        let mut out = Vec::with_capacity(self.key.len() + signature.len());
+        out.extend_from_slice(&self.key);
         out.extend_from_slice(&signature);
         Ok(out)
     }
@@ -214,15 +210,22 @@ pub fn verify_machine_signature(
     let Ok(did) = std::str::from_utf8(identity) else {
         return false;
     };
-    if signature.len() != 65 + 64 || !membership.contains(did) {
+    const KEY: usize = tenzro_crypto::pq::ML_DSA_65_VK_LEN;
+    if signature.len() != KEY + tenzro_crypto::pq::ML_DSA_65_SIG_LEN || !membership.contains(did) {
         return false;
     }
-    let (key, sig) = signature.split_at(65);
+    let (key, sig) = signature.split_at(KEY);
     if tenzro_types::did_derivation::machine_did(key) != did {
         return false;
     }
     let digest: [u8; 32] = Sha256::digest(message).into();
-    tenzro_device_key::signer::verify_p256_prehash(key, &digest, sig)
+    tenzro_crypto::account_signature::verify_ml_dsa_component(
+        key,
+        tenzro_crypto::account_signature::SignatureContext::AccountOwner,
+        &digest,
+        sig,
+    )
+    .is_ok()
 }
 
 /// What this machine does in the pipeline, for the status RPC.
@@ -267,7 +270,8 @@ pub struct Context {
     pub runtime: Arc<ModelRuntime>,
     pub gguf_path: Option<std::path::PathBuf>,
     pub membership: Option<VerifiedMembership>,
-    pub signer: Option<&'static dyn HardwareSigner>,
+    /// This machine's ML-DSA-65 identity key, when its root opens.
+    pub machine_key: Option<Vec<u8>>,
 }
 
 /// Start this machine's part of the configured pipeline in the background.
@@ -285,12 +289,9 @@ pub fn spawn(config: LayerPipelineConfig, ctx: Context) {
 
 #[cfg(feature = "inference")]
 async fn run(config: &LayerPipelineConfig, ctx: Context) -> Result<(), String> {
-    let signer = ctx
-        .signer
-        .ok_or("this machine has no TPM or Secure Enclave identity key")?;
-    let key = signer
-        .public_key_sec1()
-        .map_err(|e| format!("hardware key: {e}"))?;
+    let key = ctx
+        .machine_key
+        .ok_or("this machine has no ML-DSA-65 identity key")?;
     let own_did = tenzro_types::did_derivation::machine_did(&key);
     let Some(index) = config.stages.iter().position(|s| s.machine_did == own_did) else {
         info!(did = %own_did, "this machine is not part of the configured layer pipeline");
@@ -310,7 +311,7 @@ async fn run(config: &LayerPipelineConfig, ctx: Context) -> Result<(), String> {
             membership.cluster_did()
         ));
     }
-    let auth: Arc<dyn StageAuthenticator> = Arc::new(MachineStageAuth::new(signer, membership)?);
+    let auth: Arc<dyn StageAuthenticator> = Arc::new(MachineStageAuth::new(key, membership)?);
 
     let model_id = config.model_id.as_str();
     let gguf = ctx.gguf_path.ok_or_else(|| {
@@ -476,11 +477,10 @@ mod tests {
 
     #[test]
     fn a_link_signature_verifies_only_for_a_member_whose_did_derives_from_the_key() {
-        use tenzro_cluster::membership::testing::{Key, RP_ID, custody_digest, membership};
+        use tenzro_cluster::membership::testing::{Key, custody_digest, membership};
         let (operator, a, b, outsider) = (Key::new(1), Key::new(2), Key::new(3), Key::new(4));
         let members = VerifiedMembership::verify(
             membership(&operator, "lab", 1, &[&a, &b]),
-            RP_ID,
             custody_digest,
         )
         .unwrap();

@@ -2776,17 +2776,13 @@ mod tests {
             identity_type: "human".into(),
             display_name: String::new(),
             controller_pubkey: Vec::new(),
-            key_type: "p256".into(),
+            key_type: "ML-DSA-65".into(),
             wallet_id: String::new(),
             wallet_address: maker,
-            pq_verifying_key: Vec::new(),
+            slh_dsa_verifying_key: Vec::new(),
             metadata: Default::default(),
             proof: tenzro_types::identity::RegistrationProof::Hardware {
-                signature: tenzro_types::account_signature::CompositeSignature::classical(
-                    tenzro_types::account_signature::ClassicalProof::Raw {
-                        signature: Vec::new(),
-                    },
-                ),
+                signature: tenzro_crypto::AccountSignature::new(Vec::new()),
             },
         };
         b.state.set_storage(
@@ -4005,7 +4001,7 @@ mod tests {
 
     /// A delegated agent whose terms allow plans up to `cap` wei a
     /// transaction, served by one node, with 10 TNZO in its wallet.
-    fn plan_agent(b: &mut Book, cap: u128) -> (String, p256::ecdsa::SigningKey) {
+    fn plan_agent(b: &mut Book, cap: u128) -> (String, tenzro_crypto::pq::MlDsaSigningKey) {
         plan_agent_with(b, cap, Vec::new())
     }
 
@@ -4063,7 +4059,7 @@ mod tests {
         b: &mut Book,
         cap: u128,
         asset_limits: Vec<tenzro_types::agent_terms::AssetLimit>,
-    ) -> (String, p256::ecdsa::SigningKey) {
+    ) -> (String, tenzro_crypto::pq::MlDsaSigningKey) {
         lock_route(b, Some(ETH));
         let remote = vec![tenzro_types::agent_terms::RemoteLimit {
             caip19: ETH.into(),
@@ -4077,11 +4073,10 @@ mod tests {
         cap: u128,
         asset_limits: Vec<tenzro_types::agent_terms::AssetLimit>,
         remote_limits: Vec<tenzro_types::agent_terms::RemoteLimit>,
-    ) -> (String, p256::ecdsa::SigningKey) {
+    ) -> (String, tenzro_crypto::pq::MlDsaSigningKey) {
         use tenzro_types::agent_terms::{AgentTerms, ServingNode, TermsScope};
         crate::native::economy::count_wei_as_units_for_tests(&mut b.state);
-        let key = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
-        let point = key.verifying_key().to_sec1_point(false);
+        let key = tenzro_crypto::pq::MlDsaSigningKey::from_seed(&[7u8; 32]).unwrap();
         let terms = AgentTerms {
             controller_did: "did:tenzro:human:ctl".into(),
             agent_name: "settler".into(),
@@ -4096,7 +4091,7 @@ mod tests {
             serving_nodes: vec![ServingNode {
                 machine_did: MACHINE.into(),
                 operator_did: "did:tenzro:human:op".into(),
-                dpop_public_key: hex::encode(&point.as_bytes()[1..]),
+                node_public_key: hex::encode(key.verifying_key_bytes()),
                 ..Default::default()
             }],
             min_distinct_operators: 1,
@@ -4109,7 +4104,7 @@ mod tests {
             tenzro_types::agent_terms::agent_did(&terms.controller_did, &terms.agent_name).unwrap();
         let record = super::super::super::agent_terms::StoredAgentTerms {
             terms,
-            root: tenzro_types::agent_terms::RootKind::Passkey,
+            root: tenzro_types::agent_terms::RootKind::Human,
             version: 1,
             approval_digest: String::new(),
             updated_at_ms: 0,
@@ -4134,7 +4129,7 @@ mod tests {
     fn plan_action(
         b: &Book,
         did: &str,
-        key: &p256::ecdsa::SigningKey,
+        key: &tenzro_crypto::pq::MlDsaSigningKey,
         amount: u128,
         usd_e6: u64,
     ) -> tenzro_types::agent_terms::AgentAuthorization {
@@ -4144,12 +4139,11 @@ mod tests {
     fn plan_action_in(
         b: &Book,
         did: &str,
-        key: &p256::ecdsa::SigningKey,
+        key: &tenzro_crypto::pq::MlDsaSigningKey,
         asset: Option<String>,
         amount: u128,
         usd_e6: u64,
     ) -> tenzro_types::agent_terms::AgentAuthorization {
-        use p256::ecdsa::signature::hazmat::PrehashSigner;
         let action = tenzro_types::agent_terms::AgentAction {
             agent_did: did.into(),
             machine_did: MACHINE.into(),
@@ -4171,10 +4165,10 @@ mod tests {
             tainted: false,
             step_up: None,
         };
-        let sig: p256::ecdsa::Signature = key.sign_prehash(&action.digest()).unwrap();
+        let sig = key.sign(tenzro_types::account_signature::AGENT_NODE_PQ_CONTEXT, &action.digest());
         tenzro_types::agent_terms::AgentAuthorization {
             action,
-            signature: sig.to_bytes().to_vec(),
+            signature: sig,
         }
     }
 
@@ -4327,7 +4321,7 @@ mod tests {
             b
         };
         let open_with =
-            |b: &Book, did: &str, key: &p256::ecdsa::SigningKey, nonce: u64, leg: Leg| {
+            |b: &Book, did: &str, key: &tenzro_crypto::pq::MlDsaSigningKey, nonce: u64, leg: Leg| {
                 let total = TNZO + super::super::usd_e6_to_wei(&b.state, off_usd);
                 agent_open(
                     nonce,

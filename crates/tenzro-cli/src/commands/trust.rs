@@ -2,7 +2,7 @@
 //! provenance.
 //!
 //! Drafting and signing happen on this machine: `draft-*` writes the
-//! unsigned document, `sign` signs it with a P-256 key held in this machine's
+//! unsigned document, `sign` signs it with the ML-DSA-65 key of this machine's
 //! TPM or Secure Enclave (the key never leaves it), and `submit` sends the
 //! signed record to a node, which verifies it and gossips it. Anyone can
 //! issue; what a credential is worth is up to each relying party.
@@ -114,8 +114,8 @@ fn write_or_print(value: &Value, out: Option<&PathBuf>) -> Result<()> {
 
 /// The labelled key in this machine's TPM or Secure Enclave, created on
 /// first use. There is no software fallback.
-fn open_key(label: &str) -> Result<Box<dyn tenzro_device_key::HardwareSigner>> {
-    tenzro_device_key::signer::open_or_create(label)
+fn open_key(label: &str) -> Result<tenzro_device_key::HardwareAccountSigner> {
+    tenzro_device_key::HardwareAccountSigner::open_or_create(label)
         .map_err(|e| anyhow!("hardware key {label}: {e}"))
 }
 
@@ -135,9 +135,9 @@ impl WhoamiCmd {
 
 /// The DID the labelled hardware key derives.
 pub(crate) fn hardware_did(key_label: &str) -> Result<String> {
+    use tenzro_crypto::account_signature::AccountSigner as _;
     let key = open_key(key_label)?;
-    let pk = key.public_key_sec1().map_err(|e| anyhow!("{e}"))?;
-    Ok(tenzro_trust::proof::machine_did(&pk))
+    Ok(tenzro_trust::proof::machine_did(&key.public_key().ml_dsa))
 }
 
 /// `tenzro trust sign --doc <file> --key-label <label>`
@@ -162,20 +162,21 @@ impl SignCmd {
 /// TPM or Secure Enclave, and check the result verifies.
 pub(crate) fn sign_with_hardware(doc: Value, key_label: &str) -> Result<Value> {
     let key = open_key(key_label)?;
-    let pk = key.public_key_sec1().map_err(|e| anyhow!("{e}"))?;
+    use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
+    let pk = key.public_key().ml_dsa.clone();
     let did = tenzro_trust::proof::machine_did(&pk);
     let opts = tenzro_trust::proof::options(&tenzro_trust::proof::ProofRequest {
         signer_did: did,
-        public_key_sec1: pk,
+        public_key: pk,
         purpose: "assertionMethod".into(),
         created: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        rp_id: None,
     });
     let digest = tenzro_trust::proof::signing_digest(&doc, &opts);
     let sig = key
-        .sign_prehash(&digest)
-        .map_err(|e| anyhow!("hardware signing failed: {e}"))?;
-    let signed = tenzro_trust::proof::attach_hardware(doc, opts, &sig);
+        .sign(SignatureContext::Credential, &digest)
+        .map_err(|e| anyhow!("hardware signing failed: {e}"))?
+        .ml_dsa;
+    let signed = tenzro_trust::proof::attach_signature(doc, opts, &sig);
     tenzro_trust::proof::verify(&signed)
         .map_err(|e| anyhow!("the signed document does not verify: {e}"))?;
     Ok(signed)

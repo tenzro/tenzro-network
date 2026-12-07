@@ -10,20 +10,20 @@ use tenzro_wallet::{
     traits::WalletService,
 };
 
-use tenzro_crypto::HybridSigner;
-use tenzro_crypto::composite::testing::TestHybridSigner;
+use tenzro_crypto::AccountSigner;
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
 
-/// Bind the in-memory signer for `seed`, standing in for the passkey or
-/// secure element that holds the real key.
+/// Bind the in-memory signer for `seed`, standing in for the holder's
+/// ML-DSA-65 signer.
 fn bind_signer(service: &TenzroWalletService, wallet_id: &WalletId, seed: u8) {
-    service.set_hybrid_signer(
+    service.set_signer(
         wallet_id.clone(),
-        std::sync::Arc::new(TestHybridSigner::hybrid(seed)),
+        std::sync::Arc::new(TestAccountSigner::new(seed)),
     );
 }
 
-fn pk(seed: u8) -> tenzro_crypto::CompositePublicKey {
-    TestHybridSigner::hybrid(seed).public_key().clone()
+fn pk(seed: u8) -> tenzro_crypto::AccountPublicKey {
+    TestAccountSigner::new(seed).public_key().clone()
 }
 
 /// A human identity for tests. `seed` distinguishes one test identity from
@@ -58,16 +58,15 @@ async fn test_wallet_provisioning_and_signing() {
     let signature = service
         .sign_data(
             &wallet.wallet_id,
-            tenzro_crypto::composite::SignatureContext::X402Payment,
+            tenzro_crypto::account_signature::SignatureContext::X402Payment,
             data,
         )
         .await
         .unwrap();
 
-    // Hybrid signature: classical leg from the identity signer + the
-    // mandatory ML-DSA-65 leg.
-    assert!(signature.has_classical_leg());
-    assert_eq!(signature.pq.as_ref().map(Vec::len), Some(3309));
+    // The account signature is the ML-DSA-65 signature.
+    assert!(signature.has_ml_dsa_leg());
+    assert_eq!(signature.ml_dsa.len(), 3309);
 }
 
 #[tokio::test]
@@ -92,8 +91,8 @@ async fn test_wallet_transaction_signing() {
         .await
         .unwrap();
 
-    assert!(signature.has_classical_leg());
-    assert_eq!(signature.pq.as_ref().map(Vec::len), Some(3309));
+    assert!(signature.has_ml_dsa_leg());
+    assert_eq!(signature.ml_dsa.len(), 3309);
 }
 
 #[tokio::test]

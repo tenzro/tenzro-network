@@ -1,27 +1,25 @@
-//! Authenticates a smart account against the hardware key of the TDIP
-//! identity that owns it.
+//! Authenticates a smart account against the key of the TDIP identity that
+//! owns it.
 //!
 //! # What it checks
 //!
-//! A machine identity's key is its TPM or Secure Enclave P-256 key with the
-//! hardware's ML-DSA-65 key beside it, and both legs are required. This
-//! validator holds that composite key per account and verifies the
-//! UserOperation's composite signature against the operation hash, so the only
-//! party who can move a machine's account is the machine.
+//! A machine identity's key is an ML-DSA-65 key held in, or sealed to, its
+//! TPM or Secure Enclave, with an SLH-DSA key beside it when the identity
+//! has one. This validator holds that key per account and verifies the
+//! UserOperation's signature against the operation hash, so the only party
+//! who can move a machine's account is the machine.
 //!
-//! # Why not one of the existing validators
+//! # Why not the keystore validator
 //!
-//! [`WebAuthnValidator`](crate::aa_webauthn_validator::WebAuthnValidator) is
-//! P-256 over a WebAuthn ceremony, which is the right thing for a human with a
-//! passkey and the wrong shape for a headless machine, whose hardware signs
-//! the composite digest directly.
+//! [`KeystoreValidator`](crate::aa_keystore_validator::KeystoreValidator)
+//! reads the keys a person's keystore links in chain state. A machine's
+//! account has no keystore: its one key is the identity's.
 
 use std::sync::Arc;
 
 use dashmap::DashMap;
 use tenzro_crypto::{
-    ClassicalProof, CompositePublicKey, CompositeSignature, PqPolicy, SignatureContext,
-    verify_composite,
+    AccountPublicKey, AccountSignature, SignatureContext, SlhDsaPolicy, verify_account_signature,
 };
 
 use crate::aa_validators::{
@@ -39,32 +37,29 @@ pub fn module_address() -> [u8; 20] {
     out
 }
 
-/// Verify `signature`, a bincode-encoded [`CompositeSignature`] whose P-256
-/// leg is a raw hardware signature, against `key` over `hash` under `context`.
-/// The ML-DSA-65 leg is required and verifies against the bound key.
+/// Verify `signature`, a bincode-encoded [`AccountSignature`], against `key`
+/// over `hash` under `context`. The SLH-DSA leg is required when the bound
+/// key has an SLH-DSA key.
 fn verify(
-    key: &CompositePublicKey,
+    key: &AccountPublicKey,
     context: SignatureContext,
     hash: &[u8; 32],
     signature: &[u8],
 ) -> bool {
-    let Ok(sig) = bincode::deserialize::<CompositeSignature>(signature) else {
+    let Ok(sig) = bincode::deserialize::<AccountSignature>(signature) else {
         return false;
     };
-    if !matches!(sig.classical, ClassicalProof::Raw { .. }) {
-        return false;
-    }
-    verify_composite(key, context, hash, &sig, PqPolicy::Required).is_ok()
+    verify_account_signature(key, context, hash, &sig, SlhDsaPolicy::WhenPresent).is_ok()
 }
 
-/// Per-account hardware-key authenticator for identity-owned smart accounts.
+/// Per-account identity-key authenticator for identity-owned smart accounts.
 ///
 /// One instance serves every identity-owned account on the node, mapping each
-/// account address to the composite key of the identity that owns it.
+/// account address to the key of the identity that owns it.
 pub struct IdentityKeyValidator {
     address: [u8; 20],
-    /// account address (20-byte EVM form) -> the identity's hardware key.
-    keys: Arc<DashMap<Vec<u8>, CompositePublicKey>>,
+    /// account address (20-byte EVM form) -> the identity's key.
+    keys: Arc<DashMap<Vec<u8>, AccountPublicKey>>,
 }
 
 impl IdentityKeyValidator {
@@ -76,30 +71,16 @@ impl IdentityKeyValidator {
         }
     }
 
-    /// Bind `account` to the identity's hardware key: its 64-byte P-256
-    /// `x || y` and its ML-DSA-65 key.
-    ///
-    /// A key that cannot verify anything is refused here: an account bound to
-    /// it could never be moved again. A binding without an ML-DSA-65 key is
-    /// such a key, since every signature must carry that leg.
+    /// Bind `account` to the identity's key: its ML-DSA-65 key and, when it
+    /// has one, its SLH-DSA key.
     pub fn install_for(
         &self,
         account: Vec<u8>,
-        p256_xy: &[u8],
-        ml_dsa: Option<&[u8]>,
+        ml_dsa: &[u8],
+        slh_dsa: Option<&[u8]>,
     ) -> Result<(), ValidatorError> {
-        if ml_dsa.is_none() {
-            return Err(ValidatorError::InvalidInput(
-                "identity key has no ML-DSA-65 key; every signature must carry that leg"
-                    .to_string(),
-            ));
-        }
-        let key =
-            CompositePublicKey::new(p256_xy.to_vec(), ml_dsa.map(<[u8]>::to_vec)).map_err(|e| {
-                ValidatorError::InvalidInput(format!(
-                    "identity key is not a hardware composite key: {e}"
-                ))
-            })?;
+        let key = AccountPublicKey::new(ml_dsa.to_vec(), slh_dsa.map(<[u8]>::to_vec))
+            .map_err(|e| ValidatorError::InvalidInput(format!("identity key: {e}")))?;
         self.keys.insert(account, key);
         Ok(())
     }
@@ -110,7 +91,7 @@ impl IdentityKeyValidator {
     }
 
     /// The key bound to `account`, if any.
-    pub fn key_for(&self, account: &[u8]) -> Option<CompositePublicKey> {
+    pub fn key_for(&self, account: &[u8]) -> Option<AccountPublicKey> {
         self.keys.get(account).map(|e| e.value().clone())
     }
 }
@@ -167,20 +148,20 @@ impl IValidator for IdentityKeyValidator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tenzro_crypto::HybridSigner as _;
-    use tenzro_crypto::testing::TestHybridSigner;
+    use tenzro_crypto::AccountSigner as _;
+    use tenzro_crypto::testing::TestAccountSigner;
 
     fn module_addr() -> [u8; 20] {
         [0x1du8; 20]
     }
 
-    fn install(v: &IdentityKeyValidator, account: &[u8], signer: &TestHybridSigner) {
+    fn install(v: &IdentityKeyValidator, account: &[u8], signer: &TestAccountSigner) {
         let key = signer.public_key();
-        v.install_for(account.to_vec(), &key.p256, key.pq.as_deref())
+        v.install_for(account.to_vec(), &key.ml_dsa, key.slh_dsa.as_deref())
             .unwrap();
     }
 
-    fn sign(signer: &TestHybridSigner, context: SignatureContext, hash: &[u8; 32]) -> Vec<u8> {
+    fn sign(signer: &TestAccountSigner, context: SignatureContext, hash: &[u8; 32]) -> Vec<u8> {
         bincode::serialize(&signer.sign(context, hash).unwrap()).unwrap()
     }
 
@@ -216,7 +197,7 @@ mod tests {
     fn the_identitys_key_validates_its_operations() {
         let v = IdentityKeyValidator::new(module_addr());
         let op_hash = [0x42u8; 32];
-        for (i, signer) in [TestHybridSigner::hybrid(7), TestHybridSigner::hybrid(8)]
+        for (i, signer) in [TestAccountSigner::new(7), TestAccountSigner::new(8)]
             .iter()
             .enumerate()
         {
@@ -230,28 +211,33 @@ mod tests {
         }
     }
 
-    /// A binding without an ML-DSA-65 key is refused: no signature could carry
-    /// the leg it would be checked against.
+    /// A P-256 key binds nothing: the identity key is an ML-DSA-65 key.
     #[test]
-    fn a_key_without_an_ml_dsa_key_cannot_be_bound() {
+    fn a_p256_key_cannot_be_bound() {
         let v = IdentityKeyValidator::new(module_addr());
-        let key = TestHybridSigner::p256_only(7).public_key().clone();
-        assert!(v.install_for(vec![0xACu8; 20], &key.p256, None).is_err());
+        assert!(v.install_for(vec![0xACu8; 20], &[7u8; 64], None).is_err());
         assert!(v.key_for(&[0xACu8; 20]).is_none());
     }
 
-    /// The ML-DSA-65 leg is mandatory: stripping it fails.
+    /// For a key bound with an SLH-DSA key, the SLH-DSA leg is mandatory:
+    /// stripping it fails.
     #[test]
-    fn a_signature_stripped_of_its_ml_dsa_leg_is_rejected() {
+    fn a_signature_stripped_of_its_slh_dsa_leg_is_rejected() {
         let v = IdentityKeyValidator::new(module_addr());
-        let signer = TestHybridSigner::hybrid(9);
+        let signer = TestAccountSigner::with_slh_dsa(9);
         let account = vec![0xABu8; 20];
         install(&v, &account, &signer);
         let op_hash = [0x42u8; 32];
         let mut sig = signer
             .sign(SignatureContext::UserOperation, &op_hash)
             .unwrap();
-        sig.pq = None;
+        assert!(validates(
+            &v,
+            &account,
+            &op_hash,
+            bincode::serialize(&sig).unwrap()
+        ));
+        sig.slh_dsa = None;
         assert!(!validates(
             &v,
             &account,
@@ -265,7 +251,7 @@ mod tests {
     fn a_single_junk_byte_no_longer_authorizes_an_account() {
         let v = IdentityKeyValidator::new(module_addr());
         let account = vec![0xAAu8; 20];
-        install(&v, &account, &TestHybridSigner::hybrid(7));
+        install(&v, &account, &TestAccountSigner::new(7));
         assert!(!validates(&v, &account, &[0x42u8; 32], vec![0x01]));
         assert!(!validates(&v, &account, &[0x42u8; 32], vec![]));
     }
@@ -274,10 +260,10 @@ mod tests {
     fn another_keys_signature_does_not_authorize_this_account() {
         let v = IdentityKeyValidator::new(module_addr());
         let account = vec![0xAAu8; 20];
-        install(&v, &account, &TestHybridSigner::hybrid(7));
+        install(&v, &account, &TestAccountSigner::new(7));
         let op_hash = [0x42u8; 32];
         let sig = sign(
-            &TestHybridSigner::hybrid(8),
+            &TestAccountSigner::new(8),
             SignatureContext::UserOperation,
             &op_hash,
         );
@@ -287,7 +273,7 @@ mod tests {
     #[test]
     fn a_signature_over_a_different_operation_or_context_is_rejected() {
         let v = IdentityKeyValidator::new(module_addr());
-        let signer = TestHybridSigner::hybrid(7);
+        let signer = TestAccountSigner::new(7);
         let account = vec![0xAAu8; 20];
         install(&v, &account, &signer);
         let sig = sign(&signer, SignatureContext::UserOperation, &[0x01u8; 32]);
@@ -315,7 +301,7 @@ mod tests {
     #[test]
     fn the_erc1271_path_agrees_with_user_op_validation() {
         let v = IdentityKeyValidator::new(module_addr());
-        let signer = TestHybridSigner::hybrid(7);
+        let signer = TestAccountSigner::new(7);
         let account = vec![0xAAu8; 20];
         install(&v, &account, &signer);
         let hash = [0x33u8; 32];
@@ -325,7 +311,7 @@ mod tests {
             ERC1271_MAGIC_VALUE
         );
         let wrong = sign(
-            &TestHybridSigner::hybrid(8),
+            &TestAccountSigner::new(8),
             SignatureContext::SmartAccountMessage,
             &hash,
         );
@@ -343,7 +329,7 @@ mod tests {
     fn uninstalling_a_binding_stops_it_validating() {
         let v = IdentityKeyValidator::new(module_addr());
         let account = vec![0xAAu8; 20];
-        install(&v, &account, &TestHybridSigner::hybrid(7));
+        install(&v, &account, &TestAccountSigner::new(7));
         v.uninstall(&account);
         assert!(v.key_for(&account).is_none());
     }

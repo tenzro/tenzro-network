@@ -47,7 +47,7 @@
 pub mod aa_execution;
 pub mod aa_identity_key_validator;
 pub mod aa_validators;
-pub mod aa_webauthn_validator;
+pub mod aa_keystore_validator;
 pub mod account_abstraction;
 pub mod account_keys;
 pub mod calls;
@@ -99,8 +99,8 @@ pub use aa_validators::{
     SELECTOR_ATTEST_MODULE, SELECTOR_INSTALL_VALIDATOR, SELECTOR_UNINSTALL_VALIDATOR,
     ValidationData, ValidatorError, ValidatorRegistry,
 };
-pub use aa_webauthn_validator::{
-    KeystoreCredential, PasskeySignature, SecondFactorPolicy, WebAuthnValidator,
+pub use aa_keystore_validator::{
+    KeystoreCredential, KeystoreSignature, KeystoreValidator, SecondFactorPolicy,
 };
 pub use account_abstraction::{
     AccountAbstractionError, EIP_7702_DESIGNATOR_LEN, EIP_7702_DESIGNATOR_PREFIX, EIP_7702_MAGIC,

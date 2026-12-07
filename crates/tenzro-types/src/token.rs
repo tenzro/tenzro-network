@@ -128,12 +128,16 @@ pub enum StakeCapacity {
     Domain(String),
     /// The keys an attestor signs bridge deliveries with, which make it
     /// eligible to be drawn onto bridge route committees, and the RPC
-    /// provider it reads source chains from. A delivery needs both legs of a
-    /// member: the secp256k1 key (`address`, `proof`) and the ML-DSA-65 key
-    /// (`pq_public_key`, `pq_proof`). `proof` is the secp256k1 key's
-    /// recoverable signature over [`bridge_signer_digest`] of the bonding
-    /// account; `pq_proof` is the ML-DSA-65 key's signature over the same
-    /// digest under [`BRIDGE_SIGNER_PQ_CONTEXT`]. Only the attestor role
+    /// provider it reads source chains from. The signer's authority is its
+    /// ML-DSA-65 key (`pq_public_key`), which signs route attestations; its
+    /// registration also carries its SLH-DSA-SHAKE-192s key
+    /// (`slh_dsa_public_key`), and the secp256k1 key (`address`) is the form
+    /// external chains know it by. Each key proves itself over
+    /// [`bridge_signer_digest`] of the bonding account: `proof` is the
+    /// secp256k1 key's recoverable signature, `pq_proof` the ML-DSA-65
+    /// key's signature under [`BRIDGE_SIGNER_PQ_CONTEXT`], and
+    /// `slh_dsa_proof` the SLH-DSA key's signature under
+    /// [`BRIDGE_SIGNER_SLH_DSA_CONTEXT`]. Only the attestor role
     /// declares one; an attestor that does not attests settlement and
     /// reserves only.
     BridgeSigner {
@@ -150,8 +154,18 @@ pub enum StakeCapacity {
         /// ML-DSA-65 signature, 3309 bytes, hex.
         #[serde(with = "hex::serde")]
         pq_proof: Vec<u8>,
+        /// The SLH-DSA-SHAKE-192s verifying key, 48 bytes, hex.
+        #[serde(with = "hex::serde")]
+        slh_dsa_public_key: Vec<u8>,
+        /// SLH-DSA-SHAKE-192s signature, 16224 bytes, hex.
+        #[serde(with = "hex::serde")]
+        slh_dsa_proof: Vec<u8>,
     },
 }
+
+/// FIPS 205 context under which a bridge signer's SLH-DSA-SHAKE-192s key
+/// signs [`bridge_signer_digest`] to bind itself to a bonding account.
+pub const BRIDGE_SIGNER_SLH_DSA_CONTEXT: &[u8] = b"tenzro/bridge/signer/slh-dsa-shake-192s";
 
 /// FIPS 204 context under which a bridge signer's ML-DSA-65 key signs
 /// [`bridge_signer_digest`] to bind itself to a bonding account.
@@ -465,7 +479,7 @@ pub enum PolicyUpdate {
     /// `feature.boot_nodes.activation_epoch` is in force. A node with no
     /// chain state yet dials the list its genesis file names.
     BootNodesSet { identities: Vec<String> },
-    /// Replace the release signing keys (hex SEC1 P-256) a signed update notice
+    /// Replace the release signing keys (hex ML-DSA-65) a signed update notice
     /// must verify under, once `feature.update_notice_keys.activation_epoch`
     /// is in force.
     UpdateNoticeKeysSet { keys_hex: Vec<String> },

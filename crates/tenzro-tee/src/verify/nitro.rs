@@ -21,7 +21,7 @@ use ciborium::value::Value;
 use sha2::{Digest, Sha384};
 use tenzro_types::tee::{AttestationReport, Measurement, TeeVendor};
 
-use super::{VerifiedAttestation, VerifyPolicy, ct_eq, fail};
+use super::{HardwareCustody, VerifiedAttestation, VerifyPolicy, ct_eq, fail, minimums};
 use crate::error::Result;
 use crate::x509::{self, Cert};
 
@@ -163,9 +163,8 @@ pub fn verify_document(
             }
         }
     }
-    if pcr0.is_empty() || pcr0.iter().all(|b| *b == 0) {
-        return Err(fail("Nitro enclave PCR0 is empty or zero (debug mode)"));
-    }
+    // A debug-mode enclave's PCR0 is all zeros.
+    minimums::require_debug_disabled("AWS Nitro", pcr0.is_empty() || pcr0.iter().all(|b| *b == 0))?;
 
     let user_data = bytes(map_get(&fields, "user_data"), "user_data")?;
     if !ct_eq(&user_data, &policy.expected_user_data) {
@@ -178,12 +177,16 @@ pub fn verify_document(
 
     let mut details = BTreeMap::new();
     details.insert("timestamp_ms".into(), timestamp_ms.to_string());
+    // Only AWS's own hosts hold a key under the Nitro root.
+    let custody = HardwareCustody::ProviderDatacentre;
+    details.insert("hardware_custody".into(), custody.as_str().into());
     Ok(VerifiedAttestation {
         vendor: TeeVendor::AwsNitro,
         measurement: pcr0,
         user_data,
         tcb_status: "NsmSigned".into(),
         platform_id: module_id.into_bytes(),
+        custody,
         measurements,
         details,
     })
@@ -300,6 +303,7 @@ mod tests {
             expected_user_data: user_data.to_vec(),
             max_age_secs: 600,
             nvidia_jwks: None,
+            minimums: minimums::NOT_IN_FORCE,
         }
     }
 

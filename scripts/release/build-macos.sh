@@ -58,7 +58,8 @@ release_console "$src" "$stage"
 # macOS 14), so it is built with Xcode 26 or newer. A runner whose default Xcode is older has the
 # newer ones installed beside it: use the newest.
 if [ -z "${DEVELOPER_DIR:-}" ]; then
-  xc=$(ls -d /Applications/Xcode_2[6-9]*.app 2>/dev/null | sort -V | tail -n 1)
+  # No such app is the usual case on a Mac with one Xcode: under pipefail the failed `ls` must not end the build.
+  xc=$(ls -d /Applications/Xcode_2[6-9]*.app 2>/dev/null | sort -V | tail -n 1 || true)
   if [ -n "$xc" ]; then DEVELOPER_DIR="$xc/Contents/Developer"; export DEVELOPER_DIR; fi
 fi
 echo "Xcode: $(xcode-select -p) (SDK $(xcrun --sdk macosx --show-sdk-version 2>/dev/null || echo unknown))"

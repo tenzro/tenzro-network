@@ -55,7 +55,7 @@ pub mod payer_invoice;
 pub mod payment;
 pub mod permit2;
 pub mod power;
-pub mod pq_hybrid;
+pub mod account_keys;
 pub mod preflight;
 pub mod provenance;
 pub mod provider;
@@ -123,7 +123,7 @@ pub use multimodal::{
 pub use node::NodeCommand;
 pub use payment::PaymentCommand;
 pub use permit2::Permit2Command;
-pub use pq_hybrid::PqHybridCommand;
+pub use account_keys::AccountKeysCommand;
 pub use provenance::ProvenanceCommand;
 pub use provider::ProviderCommand;
 pub use registry::RegistryCommand;

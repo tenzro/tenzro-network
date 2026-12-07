@@ -38,7 +38,7 @@ use crate::error::{ModelError, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tenzro_crypto::batch::RecordSigner;
-use tenzro_crypto::composite::CompositePublicKey;
+use tenzro_crypto::account_signature::AccountPublicKey;
 use tenzro_crypto::keys::Address;
 #[cfg(test)]
 use tenzro_crypto::vrf::VrfSecretKey;
@@ -272,11 +272,11 @@ impl BeaconProbe {
 /// A signature on an SLA response that can be checked against the
 /// subject's registered hardware identity key.
 pub trait SlaSignature {
-    fn verified_by(&self, key: &CompositePublicKey, payload: &[u8]) -> bool;
+    fn verified_by(&self, key: &AccountPublicKey, payload: &[u8]) -> bool;
 }
 
 impl SlaSignature for tenzro_crypto::batch::BatchedSignature {
-    fn verified_by(&self, key: &CompositePublicKey, payload: &[u8]) -> bool {
+    fn verified_by(&self, key: &AccountPublicKey, payload: &[u8]) -> bool {
         self.verify(
             key,
             payload,
@@ -293,7 +293,7 @@ impl SlaSignature for tenzro_crypto::batch::BatchedSignature {
 pub struct Verified;
 
 impl SlaSignature for Verified {
-    fn verified_by(&self, _key: &CompositePublicKey, _payload: &[u8]) -> bool {
+    fn verified_by(&self, _key: &AccountPublicKey, _payload: &[u8]) -> bool {
         true
     }
 }
@@ -303,7 +303,7 @@ impl SlaResponse {
     /// `None` when it is not signed by that key.
     pub fn into_verified(
         self,
-        registered: Option<&CompositePublicKey>,
+        registered: Option<&AccountPublicKey>,
     ) -> Option<SlaResponse<Verified>> {
         SlaManager::signed_by(&self, registered).then(|| self.strip())
     }
@@ -640,7 +640,7 @@ impl SlaManager {
     /// and get an honest provider marked failing.
     pub fn signed_by<S: SlaSignature>(
         response: &SlaResponse<S>,
-        registered: Option<&CompositePublicKey>,
+        registered: Option<&AccountPublicKey>,
     ) -> bool {
         let Some(key) = registered else { return false };
         let payload = Self::response_signing_payload(
@@ -659,7 +659,7 @@ impl SlaManager {
         probe: &SlaProbe,
         response: Option<&SlaResponse<S>>,
         received_at_ms: i64,
-        registered: Option<&CompositePublicKey>,
+        registered: Option<&AccountPublicKey>,
     ) -> SlaResult {
         let response = match response {
             Some(r) => r,
@@ -713,10 +713,10 @@ mod tests {
 
         // A response travels as variant 1, scores Ok for the registered
         // identity, and not for another identity.
-        let id = std::sync::Arc::new(tenzro_crypto::composite::testing::TestHybridSigner::hybrid(
+        let id = std::sync::Arc::new(tenzro_crypto::account_signature::testing::TestAccountSigner::new(
             71,
         ));
-        let registered = tenzro_crypto::composite::HybridSigner::public_key(id.as_ref()).clone();
+        let registered = tenzro_crypto::account_signature::AccountSigner::public_key(id.as_ref()).clone();
         let svc = BatchService::new(
             id,
             BatchParams {
@@ -832,10 +832,10 @@ mod tests {
     fn provider_keypair() -> (
         tenzro_types::primitives::Address,
         ImmediateRecordSigner,
-        CompositePublicKey,
+        AccountPublicKey,
     ) {
         let signer = ImmediateRecordSigner::new(std::sync::Arc::new(
-            tenzro_crypto::testing::TestHybridSigner::random(),
+            tenzro_crypto::testing::TestAccountSigner::random(),
         ));
         let pk = signer.identity().clone();
         (

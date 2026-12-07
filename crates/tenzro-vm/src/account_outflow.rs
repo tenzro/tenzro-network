@@ -8,8 +8,8 @@
 //! before it unlocks.
 //!
 //! - `Set` writes the policy: a cap per rolling window, a hold (the cancel
-//!   window) and an optional guardian: a human identity whose passkey
-//!   (WebAuthn assertion, plus the ML-DSA-65 leg once it enrolled one) is
+//!   window) and an optional guardian: a human identity whose ML-DSA-65
+//!   signature (plus the SLH-DSA leg once it enrolled one) is
 //!   the step-up, verified as every other root approval is. A first policy, or any change that tightens it, takes effect
 //!   at once. A change that loosens it (a higher rate, a shorter hold, a
 //!   removed or replaced guardian, or `Remove`) is queued for the current

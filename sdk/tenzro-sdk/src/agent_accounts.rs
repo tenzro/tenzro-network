@@ -18,7 +18,7 @@ use crate::rpc::RpcClient;
 /// Domain of the per-DID salt.
 pub const SALT_DOMAIN: &[u8] = b"tenzro/omni-account/v1";
 /// Domain of the digest serving nodes sign for an action.
-pub const ACT_DOMAIN: &[u8] = b"tenzro/agent-act/v1";
+pub const ACT_DOMAIN: &[u8] = b"tenzro/agent-act/v2";
 
 /// Where the agent account code is deployed on one chain, as the node's
 /// `tenzro_agentAccounts` and the network's configuration name it.
@@ -268,7 +268,7 @@ pub fn act_digest(
 }
 
 /// Domain tag of a channel voucher an agent's account pays.
-pub const CHANNEL_DOMAIN: &[u8] = b"tenzro/agent-channel/v1";
+pub const CHANNEL_DOMAIN: &[u8] = b"tenzro/agent-channel/v2";
 
 /// The digest a serving node signs for a voucher paying `cumulative` on
 /// channel `channel_id` of `account` (left-padded to 32 bytes) on `caip2`.

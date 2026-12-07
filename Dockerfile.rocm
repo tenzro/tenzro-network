@@ -8,7 +8,7 @@
 # The CPU image is built from ./Dockerfile and is unchanged by this file.
 
 # Stage 1: Build
-FROM rocm/dev-ubuntu-24.04:7.2.4-complete@sha256:92f309c51b52cef8762867848f1529dee821624f23cd5df38455e819538f762f AS builder
+FROM docker.io/rocm/dev-ubuntu-24.04:7.2.4-complete@sha256:92f309c51b52cef8762867848f1529dee821624f23cd5df38455e819538f762f AS builder
 
 # Install build dependencies
 RUN apt-get update && apt-get install -y \
@@ -84,7 +84,7 @@ RUN set -eux; mkdir -p /debug; \n    for b in tenzro-node tenzro; do \n      obj
 
 
 # Stage 2: Runtime
-FROM rocm/dev-ubuntu-24.04:7.2.4-complete@sha256:92f309c51b52cef8762867848f1529dee821624f23cd5df38455e819538f762f AS runtime
+FROM docker.io/rocm/dev-ubuntu-24.04:7.2.4-complete@sha256:92f309c51b52cef8762867848f1529dee821624f23cd5df38455e819538f762f AS runtime
 
 RUN apt-get update && apt-get install -y \
     ca-certificates \

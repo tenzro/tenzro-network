@@ -53,7 +53,7 @@ impl VerificationLevel {
 pub const MAX_FAULT_DISPUTE_BYTES: usize = 64 * 1024;
 
 /// Domain tag an inference receipt's signed preimage begins with.
-pub const INFERENCE_RECEIPT_DOMAIN: &[u8] = b"tenzro/inference-receipt";
+pub const INFERENCE_RECEIPT_DOMAIN: &[u8] = b"tenzro/inference-receipt/v2";
 
 /// Appends `b` to a receipt preimage, length-prefixed (u64 LE).
 pub fn put_receipt_field(buf: &mut Vec<u8>, b: &[u8]) {
@@ -62,12 +62,10 @@ pub fn put_receipt_field(buf: &mut Vec<u8>, b: &[u8]) {
 }
 
 /// The tail every receipt preimage ends with: when it was signed, then the
-/// signer's hardware identity key (P-256 point, then its ML-DSA-65 key or
-/// nothing).
-pub fn receipt_preimage_tail(signed_at_ms: u64, p256: &[u8], pq: Option<&[u8]>) -> Vec<u8> {
+/// signer's ML-DSA-65 identity key.
+pub fn receipt_preimage_tail(signed_at_ms: u64, ml_dsa_public_key: &[u8]) -> Vec<u8> {
     let mut tail = signed_at_ms.to_le_bytes().to_vec();
-    put_receipt_field(&mut tail, p256);
-    put_receipt_field(&mut tail, pq.unwrap_or_default());
+    put_receipt_field(&mut tail, ml_dsa_public_key);
     tail
 }
 
@@ -232,11 +230,11 @@ mod tests {
         for f in ["model", "hash", "engine", "did:tenzro:machine:m", "nonce"] {
             put_receipt_field(&mut p, f.as_bytes());
         }
-        p.extend_from_slice(&receipt_preimage_tail(42, &[4; 64], None));
+        p.extend_from_slice(&receipt_preimage_tail(42, &[4; 1952]));
         assert_eq!(receipt_preimage_machine(&p), Some("did:tenzro:machine:m"));
-        assert!(p.ends_with(&receipt_preimage_tail(42, &[4; 64], None)));
-        assert!(!p.ends_with(&receipt_preimage_tail(43, &[4; 64], None)));
-        assert!(!p.ends_with(&receipt_preimage_tail(42, &[4; 64], Some(&[1; 8]))));
+        assert!(p.ends_with(&receipt_preimage_tail(42, &[4; 1952])));
+        assert!(!p.ends_with(&receipt_preimage_tail(43, &[4; 1952])));
+        assert!(!p.ends_with(&receipt_preimage_tail(42, &[5; 1952])));
         assert_eq!(receipt_preimage_machine(&p[..40]), None);
         assert_eq!(receipt_preimage_machine(b"tenzro/other"), None);
     }

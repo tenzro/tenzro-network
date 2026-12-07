@@ -1,13 +1,10 @@
-//! Key management for Tenzro Network.
+//! Key envelopes for the formats other systems fix, and for session keys.
 //!
-//! Supports Ed25519 (for native signatures) and Secp256k1 (for EVM compatibility).
-//!
-//! NIST P-256 / secp256r1 (WebAuthn / passkeys / EIP-7951 RIP-7212 precompile)
-//! is exposed via the dedicated [`crate::p256`] module — it does not share the
-//! `KeyType`/`PublicKey`/`Signature` envelope here, because passkey-bound keys
-//! live in hardware secure elements (Secure Enclave, StrongBox, TPM, YubiKey)
-//! and the `tenzro_crypto::p256::P256KeyPair` deliberately exposes a narrower
-//! surface aligned with the on-chain precompile + WebAuthn assertion path.
+//! Ed25519 and secp256k1 are here because another system verifies them (EVM
+//! transactions and addresses, external chains, transport endpoint ids):
+//! neither is Tenzro authority. Accounts, validators and identities sign with
+//! ML-DSA-65 ([`crate::account_signature`]); [`KeyType::MlDsa65`] is the
+//! session key of [`crate::session`].
 
 use crate::error::{CryptoError, Result};
 use crate::hash::keccak256;
@@ -27,19 +24,17 @@ use getrandom_0_4::{SysRng, rand_core::UnwrapErr};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// Key type supported by Tenzro Network.
+/// Key types of this envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeyType {
-    /// Ed25519 signature scheme (native)
+    /// Ed25519, for external formats that fix it.
     Ed25519,
-    /// Secp256k1 signature scheme (EVM compatible)
+    /// Secp256k1, for EVM transactions and addresses.
     Secp256k1,
-    /// A hybrid session key (see [`crate::session`]): the Ed25519 key (32
-    /// bytes) followed by the ML-DSA-65 key (1952 bytes). Its signatures are
-    /// the Ed25519 signature (64 bytes) followed by the ML-DSA-65 signature
-    /// (3309 bytes), and both must verify. It signs for a session only and
-    /// names no account.
-    Ed25519MlDsa65,
+    /// An ML-DSA-65 session key (see [`crate::session`]): the 1952-byte
+    /// verifying key. Its signatures are ML-DSA-65 signatures (3309 bytes).
+    /// It signs for a session only and names no account.
+    MlDsa65,
 }
 
 /// Public key for Tenzro Network.
@@ -88,7 +83,7 @@ impl PublicKey {
     /// (Ethereum-style).
     pub fn to_address(&self) -> Address {
         match self.key_type {
-            KeyType::Ed25519 | KeyType::Ed25519MlDsa65 => {
+            KeyType::Ed25519 | KeyType::MlDsa65 => {
                 let hash = crate::hash::sha256(&self.bytes);
                 let mut addr_bytes = [0u8; 20];
                 addr_bytes.copy_from_slice(&hash.as_bytes()[..20]);
@@ -256,8 +251,8 @@ impl KeyPair {
                     public_key,
                 })
             }
-            KeyType::Ed25519MlDsa65 => Err(CryptoError::InvalidKey(
-                "a hybrid session key is made by a session signer, never as a key pair".to_string(),
+            KeyType::MlDsa65 => Err(CryptoError::InvalidKey(
+                "a session key is made by a session signer, never as a key pair".to_string(),
             )),
         }
     }
@@ -324,8 +319,8 @@ impl KeyPair {
                     public_key,
                 })
             }
-            KeyType::Ed25519MlDsa65 => Err(CryptoError::InvalidSecretKey(
-                "a hybrid session key is held by a session signer, never as a key pair".to_string(),
+            KeyType::MlDsa65 => Err(CryptoError::InvalidSecretKey(
+                "a session key is held by a session signer, never as a key pair".to_string(),
             )),
         }
     }

@@ -5,21 +5,19 @@ early.
 
 ## What it does
 
-- `Composite`: the composite signature format Tenzro accounts sign with (ML-DSA-65 paired with
-  ECDSA P-256): the message representative `M'` for a protocol context, the account address of a
-  P-256 key, and a check of a P-256 leg.
-- `TenzroSigner` and `JcaSigner`: the P-256 leg with any JCA key. On Android,
-  `JcaSigner.fromKeyStore(KeyStore.getInstance("AndroidKeyStore").apply { load(null) }, alias)`
-  signs with a key in the device's TEE or StrongBox; create it with `KeyGenParameterSpec`
-  (`PURPOSE_SIGN`, `secp256r1`, `DIGEST_SHA256`).
+- `AccountSigning`: the signature format Tenzro accounts sign with (ML-DSA-65): the message
+  representative `M'` for a protocol context, the account address of an ML-DSA-65 key, and a check
+  of a signature. `AccountSignature` is the wire form `{"ml_dsa":"hex"[,"slh_dsa":"hex"]}`.
+- `TenzroSigner` and `SoftwareMlDsaSigner`: an account key made from a 32-byte seed (Bouncy
+  Castle, pinned). A passkey's PRF output or a hardware key (the Android Keystore's P-256 key
+  attests and unseals) only unlocks the seed; neither signs for the account.
 
-Tests hold the format and the signer to the shared vectors in `../fixtures/hwsign/vectors.json`.
+Tests hold the format and the signer to the shared vectors in `../fixtures/signing/composite.txt`.
 
 ## Not done
 
-- The ML-DSA-65 leg, which transactions and payment authorizations need.
-- A JSON-RPC client, passkey signing, and an Android library (AAR) build; the Android Keystore
-  path has not run on a device.
+- The SLH-DSA leg of root objects.
+- A JSON-RPC client, passkey unlock, and an Android library (AAR) build.
 
 ## Build
 

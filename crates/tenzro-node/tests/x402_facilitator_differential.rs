@@ -18,8 +18,8 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use tenzro_crypto::composite::testing::TestHybridSigner;
-use tenzro_crypto::composite::{ClassicalProof, HybridSigner};
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
+use tenzro_crypto::account_signature::AccountSigner;
 use tenzro_payments::PaymentProtocol;
 use tenzro_payments::gateway::{RailOutcome, SettlementInstruction, SettlementRail};
 use tenzro_payments::payer_auth::{
@@ -38,17 +38,24 @@ const CHAIN_ID: u64 = 1337;
 const PAYEE: &str = "0909090909090909090909090909090909090909";
 const PRICE: u128 = 900;
 
-fn signer(seed: u8) -> TestHybridSigner {
-    TestHybridSigner::hybrid(seed)
+/// The seeds of the test payers.
+const PAYER_SEEDS: [u8; 2] = [0x51, 0x52];
+
+fn signer(seed: u8) -> TestAccountSigner {
+    TestAccountSigner::with_slh_dsa(seed)
 }
 
 /// The facilitator reads enrolled keys the way the node does; consensus reads
-/// the same state. Every test payer enrolled the ML-DSA-65 key it signs with.
+/// the same state. Every test payer enrolled the SLH-DSA key it signs with.
 struct EnrolledPayers;
 
 impl tenzro_payments::EnrolledKeys for EnrolledPayers {
-    fn enrolled_pq_key(&self, p256_xy: &[u8]) -> tenzro_payments::Result<Option<Vec<u8>>> {
-        Ok(TestHybridSigner::hybrid_pq_key(p256_xy))
+    fn enrolled_slh_dsa_key(&self, account_key: &[u8]) -> tenzro_payments::Result<Option<Vec<u8>>> {
+        Ok(PAYER_SEEDS
+            .iter()
+            .map(|seed| signer(*seed))
+            .find(|s| s.public_key().ml_dsa == account_key)
+            .and_then(|s| s.public_key().slh_dsa.clone()))
     }
 }
 
@@ -56,16 +63,16 @@ fn keys() -> Arc<dyn tenzro_payments::EnrolledKeys> {
     Arc::new(EnrolledPayers)
 }
 
-/// Chain state holding each payer's enrolled ML-DSA-65 key.
-fn chain_state(payers: &[&TestHybridSigner]) -> tenzro_vm::StateAdapter {
+/// Chain state holding each payer's enrolled SLH-DSA key.
+fn chain_state(payers: &[&TestAccountSigner]) -> tenzro_vm::StateAdapter {
     let mut state = tenzro_vm::StateAdapter::new();
     let mut changes = Vec::new();
     for p in payers {
         let pk = p.public_key();
-        tenzro_vm::account_keys::set_enrolled_pq_key(
+        tenzro_vm::account_keys::set_enrolled_slh_dsa_key(
             &mut state,
-            &pk.p256,
-            pk.pq.clone().expect("hybrid"),
+            &pk.ml_dsa,
+            pk.slh_dsa.clone().expect("an SLH-DSA signer"),
             &mut changes,
         );
     }
@@ -224,7 +231,7 @@ async fn decide(
 }
 
 async fn signed(
-    by: &TestHybridSigner,
+    by: &TestAccountSigner,
     amount: u128,
     ceiling: u128,
 ) -> (PaymentChallenge, PaymentCredential) {
@@ -297,28 +304,26 @@ async fn the_facilitator_never_accepts_what_consensus_refuses() {
             Box::new(|c| c.amount = PRICE + 1),
         ),
         (
-            "classical signature",
-            Box::new(|c| {
-                if let Some(sig) = c.signature.as_mut()
-                    && let ClassicalProof::Raw { signature } = &mut sig.classical
-                {
-                    signature[0] ^= 1;
-                }
-            }),
-        ),
-        (
-            "post-quantum signature",
-            Box::new(|c| {
-                if let Some(pq) = c.signature.as_mut().and_then(|s| s.pq.as_mut()) {
-                    pq[0] ^= 1;
-                }
-            }),
-        ),
-        (
-            "post-quantum leg stripped",
+            "ML-DSA-65 signature",
             Box::new(|c| {
                 if let Some(sig) = c.signature.as_mut() {
-                    sig.pq = None;
+                    sig.ml_dsa[0] ^= 1;
+                }
+            }),
+        ),
+        (
+            "SLH-DSA signature",
+            Box::new(|c| {
+                if let Some(slh) = c.signature.as_mut().and_then(|s| s.slh_dsa.as_mut()) {
+                    slh[0] ^= 1;
+                }
+            }),
+        ),
+        (
+            "SLH-DSA leg stripped",
+            Box::new(|c| {
+                if let Some(sig) = c.signature.as_mut() {
+                    sig.slh_dsa = None;
                 }
             }),
         ),

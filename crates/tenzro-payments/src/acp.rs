@@ -530,7 +530,7 @@ mod tests {
             asset: &str,
         ) -> X402PaymentRequirement {
             let mut r = X402PaymentRequirement::new(
-                "tenzro-hybrid",
+                "tenzro-mldsa65",
                 "tenzro:1337",
                 total.to_string(),
                 "09".repeat(20),

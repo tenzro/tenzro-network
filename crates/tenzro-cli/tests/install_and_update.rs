@@ -91,8 +91,10 @@ fn fake_binary(dir: &Path, version: &str) -> PathBuf {
     out
 }
 
-/// A P-256 key standing in for the release key, for both the installer's
-/// signed SHA256SUMS and the update channel's signed documents.
+/// A P-256 key standing in for the key the installer checks its signed
+/// SHA256SUMS with (the download check of `install.sh`). The update channel's
+/// documents are not signed with it: the end-to-end test only shows that a
+/// channel signed with it is refused.
 struct TestKey(SigningKey);
 
 impl TestKey {
@@ -444,33 +446,39 @@ mod linux_end_to_end {
 
     use super::*;
 
-    const TARGETS_DOMAIN: &[u8] = b"tenzro-update/1\ntargets\n";
-    const TIMESTAMP_DOMAIN: &[u8] = b"tenzro-update/1\ntimestamp\n";
+    const TARGETS_DOMAIN: &[u8] = b"tenzro-update/3\ntargets\n";
+    const TIMESTAMP_DOMAIN: &[u8] = b"tenzro-update/3\ntimestamp\n";
 
     fn platform() -> String {
         format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS)
     }
 
-    fn envelope(key: &TestKey, domain: &[u8], payload: &serde_json::Value) -> Vec<u8> {
-        let payload = serde_json::to_vec(payload).unwrap();
-        let mut message = domain.to_vec();
-        message.extend_from_slice(&payload);
-        let sig = key.sign(&message);
-        serde_json::to_vec(&serde_json::json!({
-            "payload": base64::engine::general_purpose::STANDARD.encode(&payload),
-            "signatures": [{
-                "keyid": sha256_hex(&key.sec1()),
-                "sig": hex::encode(sig.to_bytes()),
-            }],
-        }))
-        .unwrap()
+    /// The key id of a channel key: SHA-256 of the scheme's name, a newline and the key.
+    fn key_id(scheme: &str, key: &[u8]) -> String {
+        let mut h = Sha256::new();
+        h.update(scheme.as_bytes());
+        h.update(b"\n");
+        h.update(key);
+        hex::encode(h.finalize())
+    }
+
+    /// Which signatures a published targets document carries.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Signed {
+        /// ML-DSA-65 and SLH-DSA: what a release carries.
+        Both,
+        MlDsaOnly,
+        SlhDsaOnly,
+        /// ECDSA P-256 alone, which the format does not have.
+        P256,
     }
 
     /// A local update channel signed with test keys.
     struct Channel {
         dir: PathBuf,
-        targets_key: TestKey,
-        timestamp_key: TestKey,
+        targets_ml_dsa: tenzro_crypto::pq::MlDsaSigningKey,
+        targets_slh_dsa: tenzro_crypto::slh_dsa::SlhDsaSigningKey,
+        timestamp_ml_dsa: tenzro_crypto::pq::MlDsaSigningKey,
     }
 
     impl Channel {
@@ -479,8 +487,11 @@ mod linux_end_to_end {
             std::fs::create_dir_all(dir.join("files")).unwrap();
             Channel {
                 dir,
-                targets_key: TestKey::new(11),
-                timestamp_key: TestKey::new(12),
+                targets_ml_dsa: tenzro_crypto::pq::MlDsaSigningKey::from_seed(&[11; 32]).unwrap(),
+                targets_slh_dsa: tenzro_crypto::slh_dsa::SlhDsaSigningKey::from_seeds(
+                    &[11; 24], &[12; 24], &[13; 24],
+                ),
+                timestamp_ml_dsa: tenzro_crypto::pq::MlDsaSigningKey::from_seed(&[12; 32]).unwrap(),
             }
         }
 
@@ -489,8 +500,9 @@ mod linux_end_to_end {
             std::fs::write(
                 &path,
                 serde_json::to_vec(&serde_json::json!({
-                    "targets": [hex::encode(self.targets_key.sec1())],
-                    "timestamp": [hex::encode(self.timestamp_key.sec1())],
+                    "targets_ml_dsa": [hex::encode(self.targets_ml_dsa.verifying_key_bytes())],
+                    "targets_slh_dsa": [hex::encode(self.targets_slh_dsa.verifying_key_bytes())],
+                    "timestamp_ml_dsa": [hex::encode(self.timestamp_ml_dsa.verifying_key_bytes())],
                 }))
                 .unwrap(),
             )
@@ -498,45 +510,95 @@ mod linux_end_to_end {
             path
         }
 
+        fn ml_dsa_signature(
+            key: &tenzro_crypto::pq::MlDsaSigningKey,
+            message: &[u8],
+        ) -> serde_json::Value {
+            serde_json::json!({
+                "keyid": key_id("ML-DSA-65", key.verifying_key_bytes()),
+                "sig": hex::encode(key.sign(b"tenzro/update/ml-dsa", message)),
+            })
+        }
+
+        fn envelope(payload: &[u8], signatures: Vec<serde_json::Value>) -> Vec<u8> {
+            serde_json::to_vec(&serde_json::json!({
+                "payload": base64::engine::general_purpose::STANDARD.encode(payload),
+                "signatures": signatures,
+            }))
+            .unwrap()
+        }
+
         /// Publishes `node` as `tenzro-node` of release `release`, manifest `number`.
         fn publish(&self, number: u64, release: &str, node: &Path) {
+            self.publish_signed(number, release, node, Signed::Both);
+        }
+
+        fn publish_signed(&self, number: u64, release: &str, node: &Path, signed: Signed) {
             let bytes = std::fs::read(node).unwrap();
             let path = format!("files/{release}-{number}/tenzro-node");
             std::fs::create_dir_all(self.dir.join(&path).parent().unwrap()).unwrap();
             std::fs::write(self.dir.join(&path), &bytes).unwrap();
-            let targets = envelope(
-                &self.targets_key,
-                TARGETS_DOMAIN,
-                &serde_json::json!({
-                    "_type": "targets",
-                    "spec": "tenzro-update/1",
-                    "version": number,
-                    "release": release,
-                    "class": "C0",
-                    "description": "test release",
-                    "files": [{
-                        "platform": platform(),
-                        "name": "tenzro-node",
-                        "path": path,
-                        "length": bytes.len(),
-                        "sha256": sha256_hex(&bytes),
-                    }],
-                }),
-            );
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "_type": "targets",
+                "spec": "tenzro-update/3",
+                "version": number,
+                "release": release,
+                "class": "C0",
+                "description": "test release",
+                "files": [{
+                    "platform": platform(),
+                    "name": "tenzro-node",
+                    "path": path,
+                    "length": bytes.len(),
+                    "sha256": sha256_hex(&bytes),
+                }],
+            }))
+            .unwrap();
+            let mut message = TARGETS_DOMAIN.to_vec();
+            message.extend_from_slice(&payload);
+            let mut signatures = Vec::new();
+            if matches!(signed, Signed::Both | Signed::MlDsaOnly) {
+                signatures.push(Self::ml_dsa_signature(&self.targets_ml_dsa, &message));
+            }
+            if matches!(signed, Signed::Both | Signed::SlhDsaOnly) {
+                let sig = self
+                    .targets_slh_dsa
+                    .sign(tenzro_crypto::slh_dsa::context::UPDATE_METADATA, &message)
+                    .unwrap();
+                signatures.push(serde_json::json!({
+                    "keyid": key_id(
+                        tenzro_crypto::slh_dsa::SLH_DSA_PARAMETER_SET,
+                        self.targets_slh_dsa.verifying_key_bytes(),
+                    ),
+                    "sig": hex::encode(sig),
+                }));
+            }
+            if signed == Signed::P256 {
+                let key = TestKey::new(11);
+                signatures.push(serde_json::json!({
+                    "keyid": sha256_hex(&key.sec1()),
+                    "sig": hex::encode(key.sign(&message).to_bytes()),
+                }));
+            }
+            let targets = Self::envelope(&payload, signatures);
             let now = chrono::Utc::now().timestamp_millis() as u64;
-            let timestamp = envelope(
-                &self.timestamp_key,
-                TIMESTAMP_DOMAIN,
-                &serde_json::json!({
-                    "_type": "timestamp",
-                    "spec": "tenzro-update/1",
-                    "version": number + 100,
-                    "issued_ms": now - 3_600_000,
-                    "expires_ms": now + 23 * 3_600_000,
-                    "targets_version": number,
-                    "targets_length": targets.len(),
-                    "targets_sha256": sha256_hex(&targets),
-                }),
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "_type": "timestamp",
+                "spec": "tenzro-update/3",
+                "version": number + 100,
+                "issued_ms": now - 3_600_000,
+                "expires_ms": now + 23 * 3_600_000,
+                "targets_version": number,
+                "targets_length": targets.len(),
+                "targets_sha256": sha256_hex(&targets),
+            }))
+            .unwrap();
+            let mut message = TIMESTAMP_DOMAIN.to_vec();
+            message.extend_from_slice(&payload);
+            // A timestamp carries the ML-DSA-65 signature alone.
+            let timestamp = Self::envelope(
+                &payload,
+                vec![Self::ml_dsa_signature(&self.timestamp_ml_dsa, &message)],
             );
             std::fs::write(self.dir.join("targets.json"), targets).unwrap();
             std::fs::write(self.dir.join("timestamp.json"), timestamp).unwrap();
@@ -797,6 +859,23 @@ mod linux_end_to_end {
             "{}",
             text(&out)
         );
+        assert_eq!(pointer(&root, "current").as_deref(), Some(r1.as_str()));
+
+        // A release document takes ML-DSA-65 and SLH-DSA signatures, both: one
+        // alone is refused, and so is a P-256 signature.
+        for (signed, missing) in [
+            (Signed::MlDsaOnly, "0 valid SLH-DSA"),
+            (Signed::SlhDsaOnly, "0 valid ML-DSA-65"),
+            (Signed::P256, "0 valid ML-DSA-65"),
+        ] {
+            channel.publish_signed(4, "0.9.1", &r2_node, signed);
+            let out = update("check", &channel_args);
+            assert!(
+                !out.status.success() && text(&out).contains(missing),
+                "{}",
+                text(&out)
+            );
+        }
         assert_eq!(pointer(&root, "current").as_deref(), Some(r1.as_str()));
 
         // Release 2, fixed and published again: switched in, restarted, healthy.

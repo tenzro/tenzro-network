@@ -19,6 +19,10 @@ fn every_registry_entry_has_a_loader() {
         .iter()
         .filter_map(|e| match e.model.loader() {
             Loader::Missing(why) => Some(format!("{}: {why}", e.id())),
+            // The one explicit exemption: a safetensors entry served by an
+            // external operator. Any other variant resolving to External fails.
+            Loader::External(_) if matches!(e.model, tenzro_catalog::ModelSpec::Safetensors(_)) => None,
+            Loader::External(why) => Some(format!("{}: external but not safetensors: {why}", e.id())),
             Loader::Engine([]) => Some(format!("{}: no engine architecture named", e.id())),
             _ => None,
         })

@@ -1,4 +1,4 @@
-//! Kani proof harnesses for the ledger, governance, slashing, insurance,
+//! Kani proof harnesses for the ledger, escrow, governance, slashing, insurance,
 //! training challenge bond, settlement-reward and bridge-limit arithmetic.
 //! Built only under `cargo kani --features kani`:
 //!
@@ -19,6 +19,7 @@
 //! one operation leads to a state that still satisfies it.
 
 mod bridge;
+mod escrow;
 mod governance;
 mod insurance;
 mod ledger;

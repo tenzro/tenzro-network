@@ -211,8 +211,8 @@ async fn test_rpc_server_start_no_args() {
 /// Test: Transaction submitted through event loop
 #[tokio::test]
 async fn test_transaction_submission() {
-    use tenzro_crypto::composite::testing::TestHybridSigner;
-    use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
+    use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
     use tenzro_node::event_loop::NodeEvent;
     use tenzro_types::primitives::{Address, ChainId, Nonce};
     use tenzro_types::transaction::{SignedTransaction, Transaction, TransactionType};
@@ -223,7 +223,7 @@ async fn test_transaction_submission() {
 
     let event_sender = node.event_sender().expect("event sender");
 
-    let signer = TestHybridSigner::hybrid(1);
+    let signer = TestAccountSigner::new(1);
     let tx = Transaction::new(
         ChainId::from(1337),
         signer.address(),
@@ -236,7 +236,7 @@ async fn test_transaction_submission() {
     let signature = signer
         .sign(SignatureContext::Transaction, tx.hash().as_bytes())
         .expect("sign");
-    let signed_tx = SignedTransaction::new(tx, signer.public_key().p256.clone(), signature);
+    let signed_tx = SignedTransaction::new(tx, signer.public_key().ml_dsa.clone(), signature);
 
     // Submit transaction
     event_sender

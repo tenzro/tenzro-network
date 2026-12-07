@@ -3,9 +3,9 @@
 //!
 //! A payment is authorized by the payer's own signature over a canonical
 //! preimage defined in `tenzro_types::payment_authorization`, checked here
-//! against the account being debited: the payer's P-256 key must name that
-//! account, and the ML-DSA-65 leg is checked against the key the account has
-//! enrolled in state, never one the record carries. A delegated agent has no key of its own:
+//! against the account being debited: the payer's ML-DSA-65 key must name
+//! that account or be linked by its keystore, and the SLH-DSA leg is checked
+//! against the key enrolled in state, never one the record carries. A delegated agent has no key of its own:
 //! it pays through an `AgentAct` held to its terms, and its vouchers are
 //! signed by a serving node its terms assign, with that node's hardware key
 //! for the agent. The submitting account pays gas and has no other
@@ -15,7 +15,7 @@
 //! rail, leaves one record at `pay:<pay_ref>` binding the request, the
 //! payee's quote, the amount and the delivery receipts.
 
-use tenzro_settlement::escrow::{EscrowAccount, EscrowStatus};
+use tenzro_settlement::escrow::{EscrowAccount, EscrowStatus, Refusal, Step, stream_accrued};
 use tenzro_types::payment_authorization::{
     EscrowClaim, EscrowVoucher, PaymentAuthorization, PaymentBinding, agent_voucher_digest,
     asset_token_id, escrow_voucher_preimage, pay_ref,
@@ -138,15 +138,9 @@ pub(super) fn stream_progress(
         }
         judged = judged.max(until);
     }
-    let elapsed = until.saturating_sub(created).max(0) as u64;
-    let epochs = elapsed / epoch_ms.max(1);
-    let withheld = rate_per_epoch.saturating_mul(withheld_ms) / u128::from(epoch_ms.max(1));
-    let accrued = rate_per_epoch
-        .saturating_mul(u128::from(epochs))
-        .saturating_sub(withheld)
-        .min(escrow.amount);
+    let accrued = stream_accrued(rate_per_epoch, epoch_ms, created, until, withheld_ms);
     Some((
-        accrued.saturating_sub(escrow.claimed),
+        escrow.position().stream_due(accrued),
         StreamCursor {
             judged_ms: judged,
             withheld_ms,
@@ -223,7 +217,7 @@ pub fn verify_payment_authorization(
     now_ms: u64,
 ) -> Result<()> {
     asset_token_id(&auth.asset).map_err(|e| VmError::InvalidTransaction(e.to_string()))?;
-    let (key, rp_id) =
+    let key =
         crate::keystore::account_signing_key(state, &auth.public_key, payer.as_bytes(), now_ms)
             .map_err(|e| {
                 VmError::InvalidTransaction(format!("PayerSettle authorization key: {e}"))
@@ -245,13 +239,16 @@ pub fn verify_payment_authorization(
             &auth.binding,
             &auth.resellers,
         );
-    crate::keystore::verify_for_relying_party(
-        rp_id.as_deref(),
+    tenzro_crypto::account_signature::verify_account_signature(
         &key,
-        tenzro_crypto::composite::SignatureContext::PaymentAuthorization,
+        tenzro_crypto::account_signature::SignatureContext::PaymentAuthorization,
         &message,
         &auth.signature,
-        tenzro_crypto::composite::PqPolicy::Required,
+        crate::account_keys::policy_for(
+            state,
+            payer.as_bytes(),
+            tenzro_crypto::account_signature::SlhDsaPolicy::WhenPresent,
+        ),
     )
     .map(|_| ())
     .map_err(|e| VmError::InvalidTransaction(format!("signature does not verify: {e}")))
@@ -1578,6 +1575,7 @@ struct CheckedClaim {
     escrow_blob: Vec<u8>,
     storage_key: String,
     payout: u128,
+    step: Step,
 }
 
 /// Check `voucher` and a claim of `amount` in total under it: the voucher
@@ -1599,42 +1597,37 @@ fn check_voucher(
             "Failed to decode escrow record {escrow_id_hex}: {e}"
         ))
     })?;
-    if escrow.status != EscrowStatus::Funded {
-        return Err(VmError::InvalidTransaction(format!(
-            "Escrow {escrow_id_hex} is not claimable ({:?})",
-            escrow.status
-        )));
-    }
-    // A claim after expiry would race the payer's refund of the remainder.
-    if now_ms > escrow.expires_at.0 {
-        return Err(VmError::InvalidTransaction(format!(
-            "Escrow {escrow_id_hex} has expired; its remainder belongs to the payer"
-        )));
-    }
-    if voucher.cumulative_amount > escrow.amount {
-        return Err(VmError::InvalidTransaction(format!(
-            "voucher for {} exceeds escrow {escrow_id_hex} holding {}",
-            voucher.cumulative_amount, escrow.amount
-        )));
-    }
-    if amount > voucher.cumulative_amount {
-        return Err(VmError::InvalidTransaction(format!(
-            "a claim of {amount} exceeds its voucher for {} on escrow {escrow_id_hex}",
-            voucher.cumulative_amount
-        )));
-    }
-    if amount <= escrow.claimed {
-        return Err(VmError::InvalidTransaction(format!(
-            "a claim of {amount} does not advance escrow {escrow_id_hex} past {} already claimed",
-            escrow.claimed
-        )));
-    }
+    let step = escrow
+        .position()
+        .claim_voucher(now_ms, voucher.cumulative_amount, amount)
+        .map_err(|refusal| match refusal {
+            Refusal::NotFunded => VmError::InvalidTransaction(format!(
+                "Escrow {escrow_id_hex} is not claimable ({:?})",
+                escrow.status
+            )),
+            Refusal::Expired => VmError::InvalidTransaction(format!(
+                "Escrow {escrow_id_hex} has expired; its remainder belongs to the payer"
+            )),
+            Refusal::VoucherExceedsEscrow => VmError::InvalidTransaction(format!(
+                "voucher for {} exceeds escrow {escrow_id_hex} holding {}",
+                voucher.cumulative_amount, escrow.amount
+            )),
+            Refusal::ClaimExceedsVoucher => VmError::InvalidTransaction(format!(
+                "a claim of {amount} exceeds its voucher for {} on escrow {escrow_id_hex}",
+                voucher.cumulative_amount
+            )),
+            Refusal::ClaimDoesNotAdvance => VmError::InvalidTransaction(format!(
+                "a claim of {amount} does not advance escrow {escrow_id_hex} past {} already claimed",
+                escrow.claimed
+            )),
+            other => super::unsound_escrow(&escrow_id_hex, other),
+        })?;
     if let Some(a) = &voucher.attribution {
         check_attribution(state, a)?;
     }
     match &voucher.agent {
         None => {
-            let (key, rp_id) = crate::keystore::account_signing_key(
+            let key = crate::keystore::account_signing_key(
                 state,
                 &voucher.public_key,
                 escrow.payer.as_bytes(),
@@ -1654,13 +1647,16 @@ fn check_voucher(
                 ),
                 voucher.attribution.as_ref(),
             );
-            crate::keystore::verify_for_relying_party(
-                rp_id.as_deref(),
+            tenzro_crypto::account_signature::verify_account_signature(
                 &key,
-                tenzro_crypto::composite::SignatureContext::EscrowVoucher,
+                tenzro_crypto::account_signature::SignatureContext::EscrowVoucher,
                 &message,
                 &voucher.signature,
-                tenzro_crypto::composite::PqPolicy::Required,
+                crate::account_keys::policy_for(
+                    state,
+                    escrow.payer.as_bytes(),
+                    tenzro_crypto::account_signature::SlhDsaPolicy::WhenPresent,
+                ),
             )
             .map_err(|e| {
                 VmError::InvalidTransaction(format!("voucher signature does not verify: {e}"))
@@ -1668,12 +1664,12 @@ fn check_voucher(
         }
         Some(signer) => check_agent_voucher(state, chain_id, now_ms, &escrow, voucher, signer)?,
     }
-    let payout = amount - escrow.claimed;
     Ok(CheckedClaim {
         escrow,
         escrow_blob,
         storage_key,
-        payout,
+        payout: step.to_payee,
+        step,
     })
 }
 
@@ -1722,20 +1718,14 @@ fn check_agent_voucher(
     signer: &tenzro_types::payment_authorization::AgentVoucherSigner,
 ) -> Result<()> {
     let refuse = |m: String| VmError::InvalidTransaction(m);
-    // The node's raw P-256 signature, and its ML-DSA-65 signature when the
-    // agent requires that leg.
-    let (node_signature, node_pq) = match (&voucher.signature.classical, &voucher.signature.pq) {
-        (tenzro_crypto::composite::ClassicalProof::Raw { signature }, pq)
-            if voucher.public_key.is_empty() =>
-        {
-            (signature.clone(), pq.clone())
-        }
-        _ => {
-            return Err(refuse(
-                "an agent voucher carries the node's raw signature".to_string(),
-            ));
-        }
-    };
+    // The serving node's ML-DSA-65 signature, alone: the voucher names no
+    // key of its own, the agent's terms name the node's.
+    if !voucher.public_key.is_empty() || voucher.signature.slh_dsa.is_some() {
+        return Err(refuse(
+            "an agent voucher carries the serving node's ML-DSA-65 signature alone".to_string(),
+        ));
+    }
+    let node_signature = &voucher.signature.ml_dsa;
     if escrow.payer.as_bytes() != tenzro_types::agent_terms::agent_wallet(&signer.agent_did) {
         return Err(refuse(format!(
             "escrow {} is not funded by {}'s wallet",
@@ -1806,15 +1796,7 @@ fn check_agent_voucher(
         &stored.terms,
         &signer.machine_did,
         &digest,
-        &node_signature,
-    )
-    .map_err(refuse)?;
-    super::agent_terms::verify_node_pq_leg(
-        state,
-        &signer.agent_did,
-        &signer.machine_did,
-        &digest,
-        node_pq.as_deref(),
+        node_signature,
     )
     .map_err(refuse)
 }
@@ -1905,6 +1887,7 @@ impl NativeExecutor {
                 escrow_blob,
                 storage_key,
                 payout,
+                step,
             } = claim;
             let mut earning =
                 escrow_earning(&*state, escrow.payee.as_bytes(), false, Some(voucher));
@@ -1922,10 +1905,7 @@ impl NativeExecutor {
             burned = burned.saturating_add(settled.burned);
             let payee_bytes = escrow.payee.as_bytes().to_vec();
 
-            escrow.claimed = leg.amount;
-            if escrow.claimed == escrow.amount {
-                escrow.status = EscrowStatus::Released;
-            }
+            escrow.settle(&step);
             let new_blob = serde_json::to_vec(&escrow)
                 .map_err(|e| VmError::Internal(format!("Failed to serialize escrow: {e}")))?;
             state.set_storage(&SYSTEM_ADDRESS, storage_key.as_bytes(), new_blob.clone());
@@ -2024,11 +2004,15 @@ impl NativeExecutor {
                 escrow.status
             )));
         }
-        if deterministic_now_ms(tx)? > escrow.expires_at.0 {
-            return Err(VmError::InvalidTransaction(format!(
-                "Escrow {escrow_id_hex} has expired; its remainder belongs to the payer"
-            )));
-        }
+        let step = escrow
+            .position()
+            .release(deterministic_now_ms(tx)?)
+            .map_err(|refusal| match refusal {
+                Refusal::Expired => VmError::InvalidTransaction(format!(
+                    "Escrow {escrow_id_hex} has expired; its remainder belongs to the payer"
+                )),
+                other => super::unsound_escrow(&escrow_id_hex, other),
+            })?;
         let digest: [u8; 32] = Sha256::digest(&payload.preimage).into();
         if digest != hash {
             return Err(VmError::InvalidTransaction(format!(
@@ -2048,7 +2032,7 @@ impl NativeExecutor {
         }
         state.set_balance(&tx.from, caller_balance - gas_cost);
 
-        let payout = escrow.amount - escrow.claimed;
+        let payout = step.to_payee;
         let mut fee_changes = Vec::new();
         let mut earning = escrow_earning(&*state, escrow.payee.as_bytes(), false, None);
         earning.paid_at_ms = Some(deterministic_now_ms(tx)?);
@@ -2068,8 +2052,7 @@ impl NativeExecutor {
         super::economy::count_settlement(state, 1, &mut fee_changes)?;
         let payee_bytes = escrow.payee.as_bytes().to_vec();
 
-        escrow.claimed = escrow.amount;
-        escrow.status = EscrowStatus::Released;
+        escrow.settle(&step);
         let new_blob = serde_json::to_vec(&escrow)
             .map_err(|e| VmError::Internal(format!("Failed to serialize escrow: {e}")))?;
         state.set_storage(&SYSTEM_ADDRESS, storage_key.as_bytes(), new_blob.clone());
@@ -2160,11 +2143,15 @@ impl NativeExecutor {
             .ok_or_else(|| {
                 VmError::InvalidTransaction(format!("Escrow {escrow_id_hex} is not a stream"))
             })?;
-        if due == 0 {
-            return Err(VmError::InvalidTransaction(format!(
-                "stream {escrow_id_hex} has accrued nothing unpaid"
-            )));
-        }
+        let step = escrow
+            .position()
+            .claim_stream(due)
+            .map_err(|refusal| match refusal {
+                Refusal::NothingAccrued => VmError::InvalidTransaction(format!(
+                    "stream {escrow_id_hex} has accrued nothing unpaid"
+                )),
+                other => super::unsound_escrow(&escrow_id_hex, other),
+            })?;
 
         let gas_cost = tx.gas_price.saturating_mul(GAS_ESCROW_STREAM_CLAIM as u128);
         let caller_balance = state.get_balance(&tx.from);
@@ -2191,10 +2178,7 @@ impl NativeExecutor {
         super::economy::count_settlement(state, 1, &mut fee_changes)?;
         let payee_bytes = escrow.payee.as_bytes().to_vec();
 
-        escrow.claimed += due;
-        if escrow.claimed == escrow.amount {
-            escrow.status = EscrowStatus::Released;
-        }
+        escrow.settle(&step);
         let new_blob = serde_json::to_vec(&escrow)
             .map_err(|e| VmError::Internal(format!("Failed to serialize escrow: {e}")))?;
         state.set_storage(&SYSTEM_ADDRESS, storage_key.as_bytes(), new_blob.clone());

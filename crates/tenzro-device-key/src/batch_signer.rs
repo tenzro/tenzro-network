@@ -2,8 +2,7 @@
 //!
 //! No session key exists in memory. A [`RootSigner`] is the identity key held
 //! by a TPM (the machine's own, or a provider's reached over the network) or
-//! a secure element; it signs one statement per batch, with both legs
-//! (Ed25519 and ML-DSA-65). A [`Batcher`] collects messages and asks the
+//! a secure element; it signs one statement per batch with ML-DSA-65. A [`Batcher`] collects messages and asks the
 //! signer for one signature over the Merkle root of the batch. Each message
 //! then travels with a [`BatchProof`] (32 bytes per tree level) and the one
 //! [`RootSignature`] the batch shares.
@@ -14,7 +13,6 @@
 //! is measured, not assumed: about 6 s on a hardware TPM, so the flush
 //! interval is chosen above the signing time or batches queue behind it.
 
-use ed25519_dalek::VerifyingKey;
 use sha2::{Digest, Sha256};
 use tenzro_crypto::pq::{ML_DSA_65_SIG_LEN, ML_DSA_65_VK_LEN, context};
 
@@ -24,14 +22,14 @@ use crate::delegation::{
 };
 
 /// Domain of the statement the identity key signs over a batch root.
-pub const HARDWARE_BATCH_DOMAIN: &[u8] = b"tenzro/hardware-batch/v1";
-const FORMAT_VERSION: u8 = 1;
+pub const HARDWARE_BATCH_DOMAIN: &[u8] = b"tenzro/hardware-batch/v2";
+const FORMAT_VERSION: u8 = 2;
 const MAX_IDENTITY_LEN: usize = 256;
 
 /// The identity key, in hardware. Implemented over a TPM, a provider's TPM
 /// or a secure element; never over a key held in this process.
 pub trait RootSigner: Send + Sync {
-    /// Signs the batch `root` of `count` messages with both legs and returns
+    /// Signs the batch `root` of `count` messages with ML-DSA-65 and returns
     /// the whole [`RootSignature`]: the signer names the identity, the key
     /// version in force and (for a remote provider) its own time. `now_ms` is
     /// the caller's time, used by a signer that has no clock of its own.
@@ -52,17 +50,15 @@ pub struct BatchParams {
     pub flush_interval_ms: u64,
 }
 
-/// One hardware signature over a batch root.
+/// One hardware ML-DSA-65 signature over a batch root.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootSignature {
     pub identity: String,
     pub issuer_version: u64,
-    pub issuer_ed25519: [u8; 32],
     pub issuer_ml_dsa: Vec<u8>,
     pub signed_at_ms: u64,
     pub count: u32,
     pub root: [u8; 32],
-    pub ed_signature: [u8; 64],
     pub ml_dsa_signature: Vec<u8>,
 }
 
@@ -83,7 +79,7 @@ impl RootSignature {
         Sha256::digest(self.statement()).into()
     }
 
-    /// The bytes both legs sign.
+    /// The bytes the identity key signs.
     pub fn statement(&self) -> Vec<u8> {
         let mut out = HARDWARE_BATCH_DOMAIN.to_vec();
         out.extend_from_slice(&self.body());
@@ -92,9 +88,7 @@ impl RootSignature {
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = self.body();
-        out.extend_from_slice(&self.issuer_ed25519);
         put_lp(&mut out, &self.issuer_ml_dsa);
-        out.extend_from_slice(&self.ed_signature);
         put_lp(&mut out, &self.ml_dsa_signature);
         out
     }
@@ -113,46 +107,35 @@ impl RootSignature {
         let signed_at_ms = r.u64()?;
         let count = u32::from_be_bytes(r.arr::<4>()?);
         let root = r.arr::<32>()?;
-        let issuer_ed25519 = r.arr::<32>()?;
         let issuer_ml_dsa = r.lp(ML_DSA_65_VK_LEN)?.to_vec();
-        let ed_signature = r.arr::<64>()?;
         let ml_dsa_signature = r.lp(ML_DSA_65_SIG_LEN)?.to_vec();
         r.done()?;
         Ok(Self {
             identity,
             issuer_version,
-            issuer_ed25519,
             issuer_ml_dsa,
             signed_at_ms,
             count,
             root,
-            ed_signature,
             ml_dsa_signature,
         })
     }
 
-    /// Both legs verify under the keys the signature carries.
-    pub fn verify_signatures(&self) -> DelegationResult<()> {
+    /// The signature verifies under the key it carries.
+    pub fn verify_signature(&self) -> DelegationResult<()> {
         let statement = self.statement();
-        let vk = VerifyingKey::from_bytes(&self.issuer_ed25519)
-            .map_err(|_| DelegationError::BadSignature("issuer Ed25519 key"))?;
-        vk.verify_strict(
-            &statement,
-            &ed25519_dalek::Signature::from_bytes(&self.ed_signature),
-        )
-        .map_err(|_| DelegationError::BadSignature("Ed25519 leg"))?;
         tenzro_crypto::pq::ml_dsa_verify(
             &self.issuer_ml_dsa,
             context::BATCH_ROOT,
             &statement,
             &self.ml_dsa_signature,
         )
-        .map_err(|_| DelegationError::BadSignature("ML-DSA-65 leg"))
+        .map_err(|_| DelegationError::BadSignature("ML-DSA-65"))
     }
 
     /// The identity's chain-recorded key stood behind this signature when it
     /// was made and still does (rotation overlap, compromise as the resolver
-    /// decides), and both legs verify.
+    /// decides), and the signature verifies.
     pub fn verify(
         &self,
         resolver: &dyn IssuerResolver,
@@ -168,18 +151,15 @@ impl RootSignature {
             self.signed_at_ms,
             now_ms,
         )?;
-        if rec.version != self.issuer_version
-            || rec.ed25519 != self.issuer_ed25519
-            || rec.ml_dsa != self.issuer_ml_dsa
-        {
+        if rec.version != self.issuer_version || rec.ml_dsa != self.issuer_ml_dsa {
             return Err(DelegationError::WrongIssuer(
-                "not the keys the chain records for that version".into(),
+                "not the key the chain records for that version".into(),
             ));
         }
         if resolver.is_revoked(&self.identity, &self.id()) {
             return Err(DelegationError::Revoked);
         }
-        self.verify_signatures()
+        self.verify_signature()
     }
 }
 
@@ -375,7 +355,7 @@ impl<S: RootSigner> Batcher<S> {
         if signature.root != root || signature.count as usize != refs.len() {
             return Err(DelegationError::BadSignature("signer signed another batch"));
         }
-        signature.verify_signatures()?;
+        signature.verify_signature()?;
         self.pending.clear();
         self.oldest_ms = None;
         Ok(Flushed {
@@ -421,16 +401,13 @@ mod tests {
             let mut sig = RootSignature {
                 identity: crate::delegation::tests::IDENTITY.to_string(),
                 issuer_version: v,
-                issuer_ed25519: hw.ed25519_public(&label).unwrap(),
                 issuer_ml_dsa: hw.ml_dsa65_public(&label).unwrap(),
                 signed_at_ms: now_ms,
                 count,
                 root: *root,
-                ed_signature: [0; 64],
                 ml_dsa_signature: Vec::new(),
             };
             let st = sig.statement();
-            sig.ed_signature = hw.ed25519_sign(&label, &st).unwrap();
             sig.ml_dsa_signature = hw.ml_dsa65_sign(&label, context::BATCH_ROOT, &st).unwrap();
             Ok(sig)
         }
@@ -571,7 +548,7 @@ mod tests {
         };
         let f = FailoverRootSigner::new(vec![Box::new(mk(true)), Box::new(mk(false))]).unwrap();
         let sig = f.sign_root(&[7; 32], 1, 5).unwrap();
-        sig.verify_signatures().unwrap();
+        sig.verify_signature().unwrap();
         assert_eq!(f.last_good.load(Ordering::SeqCst), 1);
         assert!(FailoverRootSigner::new(vec![]).is_err());
         let all_down =

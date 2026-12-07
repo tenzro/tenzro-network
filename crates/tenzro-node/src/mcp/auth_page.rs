@@ -209,9 +209,6 @@ pub fn render_authorize_page(page: &ConsentPage<'_>) -> String {
                 <input type="hidden" name="session_token" value="{session_token}" />
                 <input type="hidden" name="action" id="action" value="deny" />
                 <input type="hidden" name="credential_id" id="credential_id" />
-                <input type="hidden" name="authenticator_data" id="authenticator_data" />
-                <input type="hidden" name="client_data_json" id="client_data_json" />
-                <input type="hidden" name="signature" id="signature" />
                 <label class="detail-label" for="account_address">Account address</label>
                 <input class="detail-value" type="text" name="account_address" id="account_address"
                        placeholder="0x..." autocomplete="username webauthn" />
@@ -247,11 +244,6 @@ pub fn render_authorize_page(page: &ConsentPage<'_>) -> String {
                     }},
                 }});
                 document.getElementById('credential_id').value = b64(cred.rawId);
-                document.getElementById('authenticator_data').value =
-                    b64(cred.response.authenticatorData);
-                document.getElementById('client_data_json').value =
-                    b64(cred.response.clientDataJSON);
-                document.getElementById('signature').value = b64(cred.response.signature);
                 document.getElementById('action').value = 'approve';
                 form.submit();
             }} catch (e) {{

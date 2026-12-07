@@ -3147,11 +3147,11 @@ fn run_tpm_provision() -> Result<()> {
     let did = tenzro_node::identity_bootstrap::machine_did()
         .ok_or_else(|| error::NodeError::Other("the node identity key does not open".into()))?;
     println!("{:<18} {did}", "machine DID");
-    let wallet = tenzro_device_key::HardwareHybridSigner::open_or_create(
+    let wallet = tenzro_device_key::HardwareAccountSigner::open_or_create(
         tenzro_node::machine_admission::MACHINE_WALLET_KEY_LABEL,
     )
     .map_err(|e| error::NodeError::Other(format!("the node account key: {e}")))?;
-    let account = tenzro_crypto::composite::HybridSigner::public_key(&wallet).account_slot();
+    let account = tenzro_crypto::account_signature::AccountSigner::public_key(&wallet).account_slot();
     println!("{:<18} 0x{}", "node account", hex::encode(account));
     Ok(())
 }
@@ -4847,11 +4847,11 @@ mod dev_genesis_namespace_tests {
 
         let genesis = config.genesis.expect("--dev writes a genesis");
         assert_eq!(genesis.validators.len(), 1);
-        let identity = tenzro_device_key::HardwareHybridSigner::open_or_create(
+        let identity = tenzro_device_key::HardwareAccountSigner::open_or_create(
             tenzro_node::machine_admission::MACHINE_WALLET_KEY_LABEL,
         )
         .unwrap();
-        let account = tenzro_crypto::composite::HybridSigner::public_key(&identity).account_slot();
+        let account = tenzro_crypto::account_signature::AccountSigner::public_key(&identity).account_slot();
         assert_eq!(
             genesis.validators[0].address,
             hex::encode(account),

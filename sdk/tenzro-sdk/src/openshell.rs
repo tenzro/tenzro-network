@@ -7,10 +7,11 @@
 //! sandbox's traffic through the extensions, which read the agent's Terms
 //! from Tenzro on every decision.
 //!
-//! Every decision is a tenzro-types agent audit entry, signed by a session
-//! key that the serving node's hardware identity certified. An entry is
+//! Every decision is a tenzro-types agent audit entry, signed by the serving
+//! node's identity key in a batch: the key signs the Merkle root of a batch of
+//! entries, and each entry carries its path to that root. An entry is
 //! `{"body": <hex of the entry JSON>, "signature": <hex of the
-//! SessionSignature JSON>}`; entries of one session are numbered from 0,
+//! RecordSignature JSON>}`; entries of one session are numbered from 0,
 //! each chained to the leaf hash of the one before, and the session's root
 //! is the MMR root of their leaf hashes. A session is named by
 //! SHA-256("tenzro/openshell/session/v1" || 0x00 || gateway || 0x00 || name),
@@ -26,13 +27,19 @@ use sha2::{Digest, Sha256};
 use crate::auth::{AuthClient, DelegatedAgent};
 use crate::error::{SdkError, SdkResult};
 use crate::passkey_client::CustodyChallengeResponse;
-use crate::wallet::{COMPOSITE_LABEL_MLDSA65_P256, composite_message_representative};
+use crate::wallet::{
+    LABEL_MLDSA65, LABEL_SLH_DSA, ML_DSA_65_SIG_LEN, ML_DSA_65_VK_LEN, SLH_DSA_SIG_LEN,
+    SLH_DSA_VK_LEN, message_representative,
+};
 
 const SESSION_DOMAIN: &[u8] = b"tenzro/openshell/session/v1\0";
-const CERTIFICATE_CONTEXT: &[u8] = b"tenzro/session/certificate";
-const HYBRID_SESSION_CONTEXT: &[u8] = b"tenzro/session/ml-dsa-65";
-const ML_DSA_65_VK_LEN: usize = 1952;
-const ML_DSA_65_SIG_LEN: usize = 3309;
+/// Signature context of a batch root, `SignatureContext::BatchRoot`.
+const BATCH_ROOT_CONTEXT: &[u8] = b"tenzro/session/batch-root";
+/// How far ahead of an entry's own date its batch may have been signed, ms:
+/// a batch is signed after the entries it holds.
+const BATCH_SKEW_MS: u64 = 60_000;
+/// Most levels a batch proof may have.
+const MAX_PROOF_PATH: usize = 40;
 
 /// The middleware name the Tenzro supervisor middleware registers under.
 pub const OPENSHELL_TENZRO_MIDDLEWARE: &str = "tenzro";
@@ -305,25 +312,22 @@ pub struct OpenShellSignedEntry {
     pub signature: String,
 }
 
-/// The hardware identity that certifies the session keys.
+/// The identity key that signs the batches: ML-DSA-65 and, when it has one,
+/// SLH-DSA-SHAKE-192s.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenShellIdentity {
-    /// P-256 `x || y`, hex.
-    pub p256: String,
-    /// The ML-DSA-65 key, hex, when the identity has one.
+    /// The ML-DSA-65 key, hex (1952 bytes).
+    pub ml_dsa: String,
+    /// The SLH-DSA-SHAKE-192s key, hex (48 bytes), when the identity has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pq: Option<String>,
+    pub slh_dsa: Option<String>,
 }
 
 /// Verifier options.
 #[derive(Debug, Clone)]
 pub struct OpenShellVerifyOptions {
-    /// The serving node's hardware identity.
+    /// The serving node's identity key.
     pub identity: OpenShellIdentity,
-    /// The moment hybrid records are in force, ms (chain state): an entry
-    /// made at or after it must carry a hybrid session signature. `None`
-    /// while not in force.
-    pub hybrid_records_from_ms: Option<u64>,
     /// The session the entries must belong to, hex.
     pub session_id: Option<String>,
 }
@@ -383,8 +387,6 @@ pub struct OpenShellRecord {
     pub call: Option<Value>,
     /// Its leaf hash in the session's MMR, hex.
     pub leaf: String,
-    /// Whether a hybrid (Ed25519 + ML-DSA-65) session key signed it.
-    pub hybrid: bool,
 }
 
 /// A session every entry of which verified.
@@ -419,11 +421,6 @@ fn byte_array(v: &Value, what: &str) -> SdkResult<Vec<u8>> {
         .collect()
 }
 
-fn put(m: &mut Vec<u8>, bytes: &[u8]) {
-    m.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-    m.extend_from_slice(bytes);
-}
-
 fn ml_dsa_verify(vk: &[u8], ctx: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, VerifyingKey};
     if vk.len() != ML_DSA_65_VK_LEN || sig.len() != ML_DSA_65_SIG_LEN {
@@ -442,136 +439,184 @@ fn ml_dsa_verify(vk: &[u8], ctx: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     key.verify_with_context(msg, ctx, &sig)
 }
 
-fn p256_signature(sig: &[u8]) -> SdkResult<p256::ecdsa::Signature> {
-    if sig.len() == 64 {
-        p256::ecdsa::Signature::from_slice(sig)
-    } else {
-        p256::ecdsa::Signature::from_der(sig)
+fn slh_dsa_verify(vk: &[u8], ctx: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    use slh_dsa::{Shake192s, Signature, VerifyingKey};
+    if vk.len() != SLH_DSA_VK_LEN || sig.len() != SLH_DSA_SIG_LEN {
+        return false;
     }
-    .map_err(|_| SdkError::InvalidParameter("the P-256 leg is neither raw r || s nor DER".into()))
+    let (Ok(key), Ok(sig)) = (
+        VerifyingKey::<Shake192s>::try_from(vk),
+        Signature::<Shake192s>::try_from(sig),
+    ) else {
+        return false;
+    };
+    key.try_verify_with_context(msg, ctx, &sig).is_ok()
 }
 
-fn verify_composite(identity: &OpenShellIdentity, message: &[u8], sig: &Value) -> SdkResult<bool> {
-    use p256::ecdsa::signature::hazmat::PrehashVerifier;
-    let classical = &sig["classical"];
-    let (Some("raw"), Some(raw)) = (classical["form"].as_str(), classical["signature"].as_str())
-    else {
-        return refuse("the certificate's P-256 leg is not a raw hardware signature");
-    };
-    let m = composite_message_representative(CERTIFICATE_CONTEXT, message);
-    let xy = unhex(&identity.p256, "the identity's P-256 key")?;
-    if xy.len() != 64 {
-        return refuse("the identity's P-256 key is not x || y");
+/// `SHA-256(0x00 || "tenzro/batch/leaf/v1" || len(message) as u64 BE || message)`.
+fn batch_leaf(message: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update([0u8]);
+    h.update(b"tenzro/batch/leaf/v1");
+    h.update((message.len() as u64).to_be_bytes());
+    h.update(message);
+    h.finalize().into()
+}
+
+/// The largest power of two below `n` (`n >= 2`): where a batch of `n` leaves
+/// splits into its left and right subtrees.
+fn batch_split(n: u64) -> u64 {
+    1u64 << (63 - (n - 1).leading_zeros())
+}
+
+fn batch_fold(index: u64, count: u64, leaf: [u8; 32], path: &[[u8; 32]]) -> Option<[u8; 32]> {
+    if count == 1 {
+        return path.is_empty().then_some(leaf);
     }
-    let key =
-        p256::ecdsa::VerifyingKey::from_sec1_bytes(&[&[4u8][..], &xy].concat()).map_err(|_| {
-            SdkError::InvalidParameter("the identity's P-256 key is not on the curve".into())
-        })?;
-    let digest: [u8; 32] = Sha256::digest(&m).into();
-    if key
-        .verify_prehash(&digest, &p256_signature(&unhex(raw, "the P-256 leg")?)?)
-        .is_err()
-    {
+    let k = batch_split(count);
+    let (top, rest) = path.split_last()?;
+    if index < k {
+        Some(node_hash(&batch_fold(index, k, leaf, rest)?, top))
+    } else {
+        Some(node_hash(top, &batch_fold(index - k, count - k, leaf, rest)?))
+    }
+}
+
+fn digest_array(v: &Value, what: &str) -> SdkResult<[u8; 32]> {
+    byte_array(v, what)?
+        .try_into()
+        .map_err(|_| SdkError::InvalidParameter(format!("{what} is not 32 bytes")))
+}
+
+/// The bytes the identity key signs over a batch root: the identity's keys,
+/// the signing time, the batch size and the root.
+fn batch_root_message(
+    identity: &OpenShellIdentity,
+    signed_at_ms: u64,
+    count: u32,
+    root: &[u8; 32],
+) -> SdkResult<Vec<u8>> {
+    let mut m = Vec::new();
+    let ml_dsa = unhex(&identity.ml_dsa, "the identity's ML-DSA-65 key")?;
+    m.extend_from_slice(&(ml_dsa.len() as u32).to_le_bytes());
+    m.extend_from_slice(&ml_dsa);
+    match &identity.slh_dsa {
+        Some(h) => {
+            let slh = unhex(h, "the identity's SLH-DSA key")?;
+            m.push(1);
+            m.extend_from_slice(&(slh.len() as u32).to_le_bytes());
+            m.extend_from_slice(&slh);
+        }
+        None => m.push(0),
+    }
+    m.extend_from_slice(&signed_at_ms.to_le_bytes());
+    m.extend_from_slice(&count.to_le_bytes());
+    m.extend_from_slice(root);
+    Ok(m)
+}
+
+/// Whether the identity's account signature `sig` (`{"ml_dsa", "slh_dsa"?}`)
+/// verifies over `message` under the batch-root context: the ML-DSA-65 leg
+/// always, the SLH-DSA leg when the identity has an SLH-DSA key (it is then
+/// mandatory) and refused when it has none.
+fn verify_root_signature(
+    identity: &OpenShellIdentity,
+    message: &[u8],
+    sig: &Value,
+) -> SdkResult<bool> {
+    let m_prime = message_representative(BATCH_ROOT_CONTEXT, message);
+    let ml_dsa_key = unhex(&identity.ml_dsa, "the identity's ML-DSA-65 key")?;
+    let ml_dsa_sig = match sig["ml_dsa"].as_str() {
+        Some(h) => unhex(h, "the ML-DSA-65 signature")?,
+        None => return refuse("the batch root carries no ML-DSA-65 signature"),
+    };
+    if !ml_dsa_verify(&ml_dsa_key, LABEL_MLDSA65, &m_prime, &ml_dsa_sig) {
         return Ok(false);
     }
-    let pq = match sig["pq"].as_str() {
-        Some(h) => Some(unhex(h, "the ML-DSA-65 leg")?),
+    let slh_sig = match sig["slh_dsa"].as_str() {
+        Some(h) => Some(unhex(h, "the SLH-DSA signature")?),
         None => None,
     };
-    let enrolled = match &identity.pq {
-        Some(h) => Some(unhex(h, "the identity's ML-DSA-65 key")?),
+    let slh_key = match &identity.slh_dsa {
+        Some(h) => Some(unhex(h, "the identity's SLH-DSA key")?),
         None => None,
     };
-    match (pq, enrolled) {
-        (Some(_), None) => refuse("ML-DSA-65 leg present for an identity with no ML-DSA-65 key"),
+    match (slh_sig, slh_key) {
+        (Some(_), None) => refuse("SLH-DSA leg present for an identity with no SLH-DSA key"),
         (None, Some(_)) => Ok(false),
-        (Some(pq), Some(vk)) => Ok(ml_dsa_verify(&vk, COMPOSITE_LABEL_MLDSA65_P256, &m, &pq)),
+        (Some(sig), Some(key)) => Ok(slh_dsa_verify(&key, LABEL_SLH_DSA, &m_prime, &sig)),
         (None, None) => Ok(true),
     }
 }
 
-fn ed25519_verify(key: &[u8], message: &[u8], sig: &[u8]) -> bool {
-    let (Ok(key), Ok(sig)) = (<[u8; 32]>::try_from(key), <[u8; 64]>::try_from(sig)) else {
-        return false;
-    };
-    let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(&key) else {
-        return false;
-    };
-    key.verify_strict(message, &ed25519_dalek::Signature::from_bytes(&sig))
-        .is_ok()
-}
+/// Batch root signatures already verified in this run, so the entries of one
+/// batch cost one check of the root.
+type VerifiedRoots = HashSet<[u8; 32]>;
 
-fn verify_session_key(key: &Value, message: &[u8], sig: &Value) -> SdkResult<bool> {
-    let k = byte_array(&key["bytes"], "the session key")?;
-    let s = byte_array(&sig["bytes"], "the session signature")?;
-    Ok(match (key["key_type"].as_str(), sig["key_type"].as_str()) {
-        (Some("Ed25519"), Some("Ed25519")) => ed25519_verify(&k, message, &s),
-        (Some("Ed25519MlDsa65"), Some("Ed25519MlDsa65")) => {
-            k.len() == 32 + ML_DSA_65_VK_LEN
-                && s.len() > 64
-                && ed25519_verify(&k[..32], message, &s[..64])
-                && ml_dsa_verify(&k[32..], HYBRID_SESSION_CONTEXT, message, &s[64..])
+fn verify_signature_cached(
+    body: &[u8],
+    signature: &[u8],
+    at_ms: u64,
+    identity: &OpenShellIdentity,
+    verified: &mut VerifiedRoots,
+) -> SdkResult<()> {
+    let not_verified = || SdkError::InvalidParameter("the signature does not verify".into());
+    let s: Value = serde_json::from_slice(signature).map_err(|_| {
+        SdkError::InvalidParameter("the signature is not a batched record signature".into())
+    })?;
+    let batched = &s["batched"];
+    let (proof, root) = (&batched["proof"], &batched["root"]);
+    let (Some(index), Some(count), Some(signed_at_ms), Some(root_count)) = (
+        proof["index"].as_u64(),
+        proof["count"].as_u64(),
+        root["signed_at_ms"].as_u64(),
+        root["count"].as_u64(),
+    ) else {
+        return refuse("the signature is not a batched record signature");
+    };
+    let path: Vec<[u8; 32]> = proof["path"]
+        .as_array()
+        .ok_or_else(|| SdkError::InvalidParameter("the batch proof has no path".into()))?
+        .iter()
+        .map(|p| digest_array(p, "a batch proof step"))
+        .collect::<SdkResult<_>>()?;
+    let root_digest = digest_array(&root["root"], "the batch root")?;
+    if count == 0 || index >= count || path.len() > MAX_PROOF_PATH {
+        return Err(not_verified());
+    }
+    if batch_fold(index, count, batch_leaf(body), &path) != Some(root_digest) || count != root_count
+    {
+        return Err(not_verified());
+    }
+    if signed_at_ms > at_ms.saturating_add(BATCH_SKEW_MS) {
+        return refuse("the signature does not verify: the batch was signed in the future");
+    }
+    let message = batch_root_message(identity, signed_at_ms, root_count as u32, &root_digest)?;
+    let cache_key: [u8; 32] = {
+        let mut h = Sha256::new();
+        h.update(&message);
+        h.update(root["signature"].to_string().as_bytes());
+        h.finalize().into()
+    };
+    if !verified.contains(&cache_key) {
+        if !verify_root_signature(identity, &message, &root["signature"])? {
+            return Err(not_verified());
         }
-        _ => false,
-    })
+        verified.insert(cache_key);
+    }
+    Ok(())
 }
 
-/// Check one session signature over `body` made at `at_ms`: the identity
-/// certified the session key, the certificate was valid at `at_ms`, the
-/// session key signed `body`, and a record made once hybrid records are in
-/// force carries a hybrid session key. Returns whether the session key is
-/// hybrid.
+/// Check one record signature over `body` made at `at_ms`: `body` is in the
+/// batch the identity signed (ML-DSA-65, and SLH-DSA when the identity has
+/// that key), and the batch was signed no later than `at_ms` plus a minute.
 pub fn verify_openshell_signature(
     body: &[u8],
     signature: &[u8],
     at_ms: u64,
     identity: &OpenShellIdentity,
-    hybrid_records_from_ms: Option<u64>,
-) -> SdkResult<bool> {
-    let s: Value = serde_json::from_slice(signature).map_err(|_| {
-        SdkError::InvalidParameter("the signature is not a session signature".into())
-    })?;
-    let cert = &s["certificate"];
-    let key = &cert["session_key"];
-    let tag = match key["key_type"].as_str() {
-        Some("Ed25519") => 0u8,
-        Some("Ed25519MlDsa65") => 2u8,
-        _ => return refuse("a session key must be Ed25519 or Ed25519 with ML-DSA-65"),
-    };
-    let hybrid = tag == 2;
-    if hybrid_records_from_ms.is_some_and(|from| at_ms >= from) && !hybrid {
-        return refuse(format!(
-            "a record made at {at_ms} ms needs a hybrid session signature"
-        ));
-    }
-    let Some(not_after) = cert["not_after_ms"].as_u64() else {
-        return refuse("the certificate names no expiry");
-    };
-    if at_ms > not_after {
-        return refuse(format!(
-            "the session certificate expired at {not_after} ms, before {at_ms} ms"
-        ));
-    }
-    let p256 = unhex(&identity.p256, "the identity's P-256 key")?;
-    let mut m = Vec::new();
-    put(&mut m, &p256);
-    match &identity.pq {
-        Some(pq) => {
-            m.push(1);
-            put(&mut m, &unhex(pq, "the identity's ML-DSA-65 key")?);
-        }
-        None => m.push(0),
-    }
-    m.push(tag);
-    put(&mut m, &byte_array(&key["bytes"], "the session key")?);
-    m.extend_from_slice(&not_after.to_le_bytes());
-    if !verify_composite(identity, &m, &cert["signature"])? {
-        return refuse("the session certificate does not verify under the identity");
-    }
-    if !verify_session_key(key, body, &s["signature"])? {
-        return refuse("the session signature does not verify");
-    }
-    Ok(hybrid)
+) -> SdkResult<()> {
+    verify_signature_cached(body, signature, at_ms, identity, &mut VerifiedRoots::new())
 }
 
 fn leaf_hash(body: &[u8], signature: &[u8]) -> [u8; 32] {
@@ -595,7 +640,7 @@ fn strip(s: &str) -> String {
     s.strip_prefix("0x").unwrap_or(s).to_lowercase()
 }
 
-fn record(e: &Value, i: usize, leaf: String, hybrid: bool) -> SdkResult<OpenShellRecord> {
+fn record(e: &Value, i: usize, leaf: String) -> SdkResult<OpenShellRecord> {
     let text = |k: &str| {
         e[k].as_str()
             .map(str::to_string)
@@ -618,7 +663,6 @@ fn record(e: &Value, i: usize, leaf: String, hybrid: bool) -> SdkResult<OpenShel
         image: e["image"].as_str().map(str::to_string),
         call: e.get("call").cloned(),
         leaf,
-        hybrid,
     })
 }
 
@@ -644,20 +688,15 @@ pub fn verify_openshell_session(
     let mut prev = [0u8; 32];
     let mut peaks: Vec<(u32, [u8; 32])> = Vec::new();
     let mut out = Vec::new();
+    let mut verified_roots = VerifiedRoots::new();
     for (i, entry) in entries.iter().enumerate() {
         let body = unhex(&entry.body, "an entry body")?;
         let signature = unhex(&entry.signature, "an entry signature")?;
         let e = decode(&body, i)?;
         let at_ms = e["at_ms"].as_u64().unwrap_or(u64::MAX);
-        let hybrid = verify_openshell_signature(
-            &body,
-            &signature,
-            at_ms,
-            &opts.identity,
-            opts.hybrid_records_from_ms,
-        )
-        .map_err(|err| SdkError::InvalidParameter(format!("entry {i}: {err}")))?;
-        let r = record(&e, i, String::new(), hybrid)?;
+        verify_signature_cached(&body, &signature, at_ms, &opts.identity, &mut verified_roots)
+            .map_err(|err| SdkError::InvalidParameter(format!("entry {i}: {err}")))?;
+        let r = record(&e, i, String::new())?;
         if r.seq != i as u64 {
             return refuse(format!("entry {i} is numbered {}", r.seq));
         }
@@ -709,7 +748,6 @@ pub fn verify_openshell_session(
 pub fn verify_openshell_receipt(
     header: &str,
     identity: &OpenShellIdentity,
-    hybrid_records_from_ms: Option<u64>,
 ) -> SdkResult<OpenShellRecord> {
     let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(header.trim().trim_end_matches('='))
@@ -719,9 +757,8 @@ pub fn verify_openshell_receipt(
     let signature = unhex(&entry.signature, "the receipt signature")?;
     let e = decode(&body, 0)?;
     let at_ms = e["at_ms"].as_u64().unwrap_or(u64::MAX);
-    let hybrid =
-        verify_openshell_signature(&body, &signature, at_ms, identity, hybrid_records_from_ms)?;
-    record(&e, 0, hex::encode(leaf_hash(&body, &signature)), hybrid)
+    verify_openshell_signature(&body, &signature, at_ms, identity)?;
+    record(&e, 0, hex::encode(leaf_hash(&body, &signature)))
 }
 
 /// A payment the agent made, or was refused, in a session.

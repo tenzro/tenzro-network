@@ -19,7 +19,7 @@ use std::sync::Arc;
 use base64::Engine as _;
 use parking_lot::Mutex;
 use serde_json::Value as Json;
-use tenzro_crypto::composite::HybridSigner;
+use tenzro_crypto::account_signature::AccountSigner;
 use tenzro_payments::ap2::{self, Ap2Presentation, MandateKeys, ProposedPayment};
 use tenzro_payments::terms_gate::TermsGate;
 use tenzro_payments::types::{PaymentChallenge, PaymentCredential};
@@ -108,7 +108,7 @@ pub struct Payer {
     terms: Arc<dyn TermsGate>,
     mandate_keys: Arc<dyn MandateKeys>,
     mandates: Arc<dyn Mandates>,
-    signer: Arc<dyn HybridSigner>,
+    signer: Arc<dyn AccountSigner>,
     records: Arc<RecordLog>,
     pending: Mutex<HashMap<Target, Pending>>,
     rail: Mutex<HashMap<Target, String>>,
@@ -225,7 +225,7 @@ impl Payer {
         terms: Arc<dyn TermsGate>,
         mandate_keys: Arc<dyn MandateKeys>,
         mandates: Arc<dyn Mandates>,
-        signer: Arc<dyn HybridSigner>,
+        signer: Arc<dyn AccountSigner>,
         records: Arc<RecordLog>,
     ) -> Self {
         Self {
@@ -499,7 +499,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::authority::StateAuthority;
     use crate::credential_driver::tests::{MACHINE, ROOT, agent, terms};
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
     use tenzro_payments::traits::PaymentGateway;
     use tenzro_payments::x402::X402PaymentServer;
 
@@ -511,9 +511,9 @@ pub(crate) mod tests {
         Payer,
         Arc<StateAuthority>,
         Arc<RecordLog>,
-        Arc<TestHybridSigner>,
+        Arc<TestAccountSigner>,
     ) {
-        let id = Arc::new(TestHybridSigner::hybrid(21));
+        let id = Arc::new(TestAccountSigner::new(21));
         let authority = StateAuthority::new(MACHINE, id.public_key().clone(), 1337);
         let mut t = terms(&["pay", "fetch"]);
         t.delegation_scope.max_transaction_value = Some(cap.to_string());

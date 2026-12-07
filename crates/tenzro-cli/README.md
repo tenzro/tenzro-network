@@ -70,7 +70,7 @@ All commands use real JSON-RPC calls via reqwest. No artificial delays.
 tenzro setup
 
 # Create a self-contained network: generates the validator keyset
-# (Ed25519 + ML-DSA-65) from this machine's hardware, assembles a schema-v3 genesis.toml,
+# (ML-DSA-65 and SLH-DSA-SHAKE-192s, plus the Ed25519 node transport key) from this machine's hardware, assembles a schema-v3 genesis.toml,
 # writes a service unit, and prints the start command plus the exact
 # join command for each peer
 tenzro setup --path local --network-name lab --yes
@@ -230,16 +230,16 @@ tenzro wallet send <to-address> <amount> --asset TNZO --confirm-address <to-addr
 
 ```
 
-#### Self-Custody (client-side hybrid signing)
+#### Self-Custody (client-side signing)
 
-The node never signs for the account. Its Ed25519 and ML-DSA-65 keys are derived
+The node never signs for the account. The account's ML-DSA-65 key is derived
 from this machine's TPM or Secure Enclave under a client key namespace
 (`--key-namespace`, default `client`), used for one signature and wiped; nothing is
-stored. The account address commits to both public keys. `wallet send`
+stored. The account address derives from the ML-DSA-65 key. `wallet send`
 builds the canonical `Transaction::hash()` preimage (nonce and
-chain id fetched from the node, PQ verifying key included), signs both legs locally,
-and submits via `tenzro_sendRawTransaction`; the node verifies both signatures and that
-they derive the `from` account. A machine with neither a TPM nor a Secure Enclave
+chain id fetched from the node), signs it locally with ML-DSA-65 (FIPS 204,
+context-bound), and submits via `tenzro_sendRawTransaction`; the node verifies the
+signature and that the key derives the `from` account. A machine with neither a TPM nor a Secure Enclave
 is refused.
 
 ```bash
@@ -562,7 +562,7 @@ tenzro identity register --identity-type human --name "Alice"
 # The controller signs the request with its hardware key (--key-namespace);
 # the node refuses a machine registration its controller did not sign.
 tenzro identity register --identity-type machine --name kiosk \
-  --controller <did> --public-key <machine x||y hex> --capabilities inference
+  --controller <did> --public-key <machine ML-DSA-65 key hex> --capabilities inference
 # A controller whose key is a passkey prepares the request, signs its
 # params_hash on the passkey device, then sends it:
 tenzro identity register-machine --controller <did> --public-key <hex> \
@@ -1050,7 +1050,7 @@ tenzro zk verify --bundle <file>
 
 ```bash
 # RFC 9381 ECVRF-EDWARDS25519-SHA512-TAI
-# 80-byte proofs, 64-byte outputs, Ed25519-key-compatible
+# 80-byte proofs, 64-byte outputs, Ed25519-curve keys (fixed by RFC 9381)
 
 # Verify a VRF proof (tenzro_verifyVrfProof)
 tenzro vrf verify --pubkey 0x... --proof 0x... --alpha 0xdeadbeef
@@ -1194,7 +1194,7 @@ tenzro-node --roles validator --data-dir ~/.tenzro/validator
 tenzro validator keys --stake 10000
 tenzro validator register-machine
 tenzro validator register --node-account \
-  --ml-dsa-public-key <hex> --p256-public-key <hex> --node-key <hex> \
+  --ml-dsa-public-key <hex> --slh-dsa-public-key <hex> --slh-dsa-proof <hex> --node-key <hex> \
   --proof-of-possession <hex> --node-key-proof <hex> --vrf-key <hex> --vrf-key-proof <hex> \
   --withdrawal-address <hex> --self-stake 10000
 # The registration is a Candidate, PendingActive at the next epoch boundary

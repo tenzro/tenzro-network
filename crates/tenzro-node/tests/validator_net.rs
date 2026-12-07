@@ -17,14 +17,17 @@ use parking_lot::Mutex;
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 
+mod genesis_validator;
+
 use tenzro_consensus::session::SessionKey;
 use tenzro_consensus::validator::ValidatorInfo;
 use tenzro_consensus::{
     Certificate, ConsensusConfig, EpochManager, EpochStart, PublishedCertificate, TimeRules,
     ValidatorSigner,
 };
-use tenzro_device_key::HardwareSigner;
-use tenzro_iroh::{BootIdentity, IdentityTransport, IrohBackedResolver, RelayRoleConfig};
+use tenzro_iroh::{
+    BootIdentity, IdentityTransport, IrohBackedResolver, MachineKey, RelayRoleConfig,
+};
 use tenzro_storage::traits::BlockStore;
 use tenzro_storage::{BlockStoreImpl, KvStore, RocksDbStore};
 use tenzro_types::primitives::{Address, BlockHeight, Hash};
@@ -36,28 +39,15 @@ use tenzro_node::metrics::MetricsCollector;
 
 const CHAIN_ID: u64 = 1337;
 
-/// A software stand-in for a machine's TPM key.
-struct TestSigner(p256::ecdsa::SigningKey);
+/// A software stand-in for a machine's ML-DSA-65 key.
+struct TestSigner(tenzro_crypto::pq::MlDsaSigningKey);
 
-impl HardwareSigner for TestSigner {
-    fn backend(&self) -> tenzro_device_key::HardwareBackend {
-        tenzro_device_key::HardwareBackend::Tpm
+impl MachineKey for TestSigner {
+    fn public_key(&self) -> tenzro_iroh::IrohResult<Vec<u8>> {
+        Ok(self.0.verifying_key_bytes().to_vec())
     }
-    fn label(&self) -> &str {
-        "test"
-    }
-    fn public_key_sec1(&self) -> tenzro_device_key::Result<[u8; 65]> {
-        let mut out = [0u8; 65];
-        out.copy_from_slice(self.0.verifying_key().to_sec1_point(false).as_bytes());
-        Ok(out)
-    }
-    fn sign_prehash(
-        &self,
-        digest: &[u8; 32],
-    ) -> tenzro_device_key::Result<tenzro_device_key::DeviceSignature> {
-        use p256::ecdsa::signature::hazmat::PrehashSigner;
-        let sig: p256::ecdsa::Signature = self.0.sign_prehash(digest).unwrap();
-        Ok(sig.to_bytes().into())
+    fn sign(&self, context: &'static [u8], message: &[u8]) -> tenzro_iroh::IrohResult<Vec<u8>> {
+        Ok(self.0.sign(context, message))
     }
 }
 
@@ -78,7 +68,7 @@ fn backpressure(why: &str) -> Option<&'static str> {
 }
 
 fn test_signer(seed: u8) -> TestSigner {
-    TestSigner(p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap())
+    TestSigner(tenzro_crypto::pq::MlDsaSigningKey::from_seed(&[seed; 32]).unwrap())
 }
 
 /// The governed parameters the launch genesis sets apart from the
@@ -167,13 +157,13 @@ fn time_rules() -> TimeRules {
 /// What a validator keeps across a restart: its keys and its storage.
 struct Machine {
     validator: Arc<SessionKey>,
-    machine: &'static dyn HardwareSigner,
+    machine: &'static dyn MachineKey,
     did: String,
     storage: Arc<RocksDbStore>,
     dir: TempDir,
     /// The key of the validator's ledger account, when it records the
     /// signers of the checkpoints it is designated for, as a node does.
-    account: Option<Arc<tenzro_crypto::composite::testing::TestHybridSigner>>,
+    account: Option<Arc<tenzro_crypto::account_signature::testing::TestAccountSigner>>,
 }
 
 /// How the validators' ledger accounts take part.
@@ -207,7 +197,7 @@ impl ValidatorSigner for StallingSigner {
         &self,
         domain: &[u8],
         message: &[u8],
-    ) -> tenzro_consensus::error::Result<tenzro_consensus::CompositeSignature> {
+    ) -> tenzro_consensus::error::Result<tenzro_consensus::ValidatorSignature> {
         let stalled = self.until.lock().is_some_and(|at| Instant::now() < at);
         if stalled {
             std::thread::sleep(Duration::from_millis(500));
@@ -349,7 +339,7 @@ impl Net {
         let mut relays = Vec::new();
         let mut boot: Vec<BootIdentity> = Vec::new();
         for r in 0..relay_count {
-            let relay_key: &'static dyn HardwareSigner =
+            let relay_key: &'static dyn MachineKey =
                 Box::leak(Box::new(test_signer(200 + r as u8)));
             let relay_did = did_of(relay_key);
             let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -378,13 +368,13 @@ impl Net {
         let mut genesis_validators = Vec::new();
         for i in 0..n {
             let validator = Arc::new(SessionKey::generate().expect("validator key"));
-            let machine: &'static dyn HardwareSigner =
+            let machine: &'static dyn MachineKey =
                 Box::leak(Box::new(test_signer(i as u8 + 1)));
             let did = did_of(machine);
             let dir = tempfile::tempdir().unwrap();
             let storage = Arc::new(RocksDbStore::open_default(dir.path().join("db")).unwrap());
             let account = (own != Accounts::Silent).then(|| {
-                Arc::new(tenzro_crypto::composite::testing::TestHybridSigner::hybrid(
+                Arc::new(tenzro_crypto::account_signature::testing::TestAccountSigner::new(
                     0x80 + i as u8,
                 ))
             });
@@ -607,7 +597,7 @@ impl Net {
             let recorder = m
                 .account
                 .clone()
-                .map(|a| a as Arc<dyn tenzro_crypto::composite::HybridSigner>);
+                .map(|a| a as Arc<dyn tenzro_crypto::account_signature::AccountSigner>);
             let recorder = recorder.map(|signer| {
                 tenzro_node::checkpoint_recorder::CheckpointRecorder::new(
                     publisher.clone(),
@@ -865,53 +855,7 @@ fn bonded_at_genesis(
     address: Address,
     i: u8,
 ) -> tenzro_node::config::GenesisValidator {
-    use tenzro_crypto::signatures::{Ed25519SignerImpl, Signer as _};
-    let key = ValidatorSigner::public_key(validator).clone();
-    let node = Ed25519SignerImpl::generate().expect("node key");
-    let node_key: [u8; 32] = node
-        .public_key()
-        .as_bytes()
-        .try_into()
-        .expect("Ed25519 key");
-    let proof = tenzro_consensus::validator_key::prove_registration(
-        validator,
-        address.as_bytes(),
-        &node_key,
-    )
-    .expect("registration proof");
-    let node_key_proof = node
-        .sign(
-            &tenzro_consensus::validator_key::node_key_registration_message(
-                address.as_bytes(),
-                &key,
-                &node_key,
-            ),
-        )
-        .expect("node key proof");
-    let vrf = tenzro_crypto::vrf::VrfSecretKey([0x60 + i; 32]);
-    let vrf_key = tenzro_crypto::vrf::VrfProver::public_key(&vrf).0;
-    let vrf_key_proof = tenzro_crypto::vrf::VrfProver::prove(
-        &vrf,
-        &tenzro_consensus::validator_key::vrf_key_registration_alpha(
-            address.as_bytes(),
-            &key,
-            &node_key,
-            &vrf_key,
-        ),
-    )
-    .expect("VRF key proof");
-    tenzro_node::config::GenesisValidator {
-        address: hex::encode(address.as_bytes()),
-        ml_dsa_public_key: hex::encode(&key.ml_dsa),
-        p256_public_key: hex::encode(&key.p256),
-        node_key: hex::encode(node_key),
-        proof_of_possession: hex::encode(proof),
-        node_key_proof: hex::encode(node_key_proof.as_bytes()),
-        vrf_key: hex::encode(vrf_key),
-        vrf_key_proof: hex::encode(vrf_key_proof.as_bytes()),
-        stake: 1_000_000,
-        relay: None,
-    }
+    genesis_validator::entry(validator, address.0, 0x60 + i, 1_000_000)
 }
 
 /// The relay machine's endpoint, serving its discovery store. A node with
@@ -1029,8 +973,8 @@ impl Net {
     }
 }
 
-fn did_of(key: &dyn HardwareSigner) -> String {
-    tenzro_types::did_derivation::machine_did(&key.public_key_sec1().expect("public key"))
+fn did_of(key: &dyn MachineKey) -> String {
+    tenzro_types::did_derivation::machine_did(&key.public_key().expect("public key"))
 }
 
 fn unique() -> u64 {
@@ -1261,7 +1205,7 @@ async fn every_transfer_executes_under_load_on(
     stall: Option<(Duration, Duration)>,
 ) -> Net {
     use tenzro_consensus::mempool::AccountStateReader;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
     const N: usize = 4;
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -1270,7 +1214,7 @@ async fn every_transfer_executes_under_load_on(
         )
         .with_test_writer()
         .try_init();
-    let signers: Vec<TestHybridSigner> = (1..=senders).map(TestHybridSigner::hybrid).collect();
+    let signers: Vec<TestAccountSigner> = (1..=senders).map(TestAccountSigner::new).collect();
     let addresses: Vec<Address> = signers.iter().map(|s| s.address()).collect();
     let mut net = Net::start_configured(
         N,
@@ -1339,9 +1283,9 @@ async fn every_transfer_executes_under_load_on(
                     .build()
                     .expect("load runtime")
                     .block_on(async move {
-                        let signers: Vec<TestHybridSigner> = seeds
+                        let signers: Vec<TestAccountSigner> = seeds
                             .iter()
-                            .map(|(_, seed)| TestHybridSigner::hybrid(*seed))
+                            .map(|(_, seed)| TestAccountSigner::new(*seed))
                             .collect();
                         let mut nonces = vec![1u64; signers.len()];
                         // Each sender's accepted transfers by nonce, from 1.
@@ -1699,8 +1643,8 @@ fn a_validator_stopped_mid_epoch_rejoins_the_same_epoch() {
             idle_round_interval_ms: 100,
             ..TimeRules::default()
         };
-        use tenzro_crypto::composite::testing::TestHybridSigner;
-        let signers: Vec<TestHybridSigner> = (1..=40u8).map(TestHybridSigner::hybrid).collect();
+        use tenzro_crypto::account_signature::testing::TestAccountSigner;
+        let signers: Vec<TestAccountSigner> = (1..=40u8).map(TestAccountSigner::new).collect();
         let addresses: Vec<Address> = signers.iter().map(|s| s.address()).collect();
         let mut net = Net::start_with(N, addresses, rules).await;
         // Checkpoints come with blocks: keep funded transfers flowing into every
@@ -2055,7 +1999,7 @@ fn feed_transfers(
 ) -> tokio::task::JoinHandle<()> {
     use tenzro_consensus::mempool::AccountStateReader;
     tokio::spawn(async move {
-        let signer = tenzro_crypto::composite::testing::TestHybridSigner::hybrid(1);
+        let signer = tenzro_crypto::account_signature::testing::TestAccountSigner::new(1);
         let reader = tenzro_node::lane_resolver::NodeAccountStateReader::new(storage);
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         loop {
@@ -2070,64 +2014,45 @@ fn feed_transfers(
 }
 
 fn signed_transfer(
-    signer: &tenzro_crypto::composite::testing::TestHybridSigner,
+    signer: &tenzro_crypto::account_signature::testing::TestAccountSigner,
     nonce: u64,
     amount: u128,
 ) -> tenzro_types::transaction::SignedTransaction {
-    use tenzro_crypto::composite::{HybridSigner, SignatureContext};
-    use tenzro_types::account_signature::{AccountKeysOp, pq_enrollment_message};
+    use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
     use tenzro_types::primitives::{ChainId, Nonce};
     use tenzro_types::transaction::{SignedTransaction, Transaction, TransactionType};
-    let tx_type = if nonce == 0 {
-        let key = signer.public_key().pq.clone().expect("a hybrid signer");
-        let message = pq_enrollment_message(&signer.public_key().account_slot(), &key);
-        let possession = signer
-            .sign(SignatureContext::PqKeyEnrollment, &message)
-            .unwrap()
-            .pq
-            .unwrap();
-        TransactionType::AccountKeys {
-            op: AccountKeysOp::EnrollPqKey {
-                ml_dsa_public_key: key,
-                possession,
-            },
-        }
-    } else {
-        TransactionType::Transfer { amount }
-    };
     let tx = Transaction::new(
         ChainId::from(CHAIN_ID),
         signer.address(),
         Address::new([0xee; 32]),
         Nonce::from(nonce),
-        tx_type,
-        // The enrolment costs more gas than a transfer.
-        if nonce == 0 { 200_000 } else { 21_000 },
+        TransactionType::Transfer { amount },
+        21_000,
         10_000_000_000,
     );
     let sig = signer
         .sign(SignatureContext::Transaction, tx.hash().as_bytes())
         .unwrap();
-    SignedTransaction::new(tx, signer.public_key().p256.clone(), sig)
+    SignedTransaction::new(tx, signer.public_key().ml_dsa.clone(), sig)
 }
 
 /// A registration submitted as a transaction, ordered into a block and
-/// executed by every validator, leaves the controller's ML-DSA-65 key enrolled
+/// executed by every validator, leaves the controller's SLH-DSA key enrolled
 /// in each one's chain state: the path a node's identity registration takes
 /// before a later approval by that controller needs both legs.
 #[test]
 fn a_registration_in_a_block_enrols_the_controllers_key_on_every_validator() {
     network_test(async {
         use tenzro_consensus::mempool::AccountStateReader;
-        use tenzro_crypto::composite::testing::TestHybridSigner;
-        use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+        use tenzro_crypto::account_signature::testing::TestAccountSigner;
+        use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
         use tenzro_types::primitives::{ChainId, Nonce};
         use tenzro_types::transaction::{SignedTransaction, Transaction, TransactionType};
         const N: usize = 4;
-        let sender = TestHybridSigner::hybrid(1);
-        let controller = TestHybridSigner::hybrid(7);
-        let controller_p256 = controller.public_key().p256.clone();
-        let expected_pq = TestHybridSigner::hybrid_pq_key(&controller_p256).expect("a hybrid key");
+        let sender = TestAccountSigner::new(1);
+        let controller = TestAccountSigner::with_slh_dsa(7);
+        let controller_key = controller.public_key().ml_dsa.clone();
+        let expected_slh_dsa = controller.public_key().slh_dsa.clone().expect("an SLH-DSA key");
         let net = Net::start_with(N, vec![sender.address()], time_rules()).await;
         net.wait_for(
             "the network certifies an epoch",
@@ -2143,10 +2068,10 @@ fn a_registration_in_a_block_enrols_the_controllers_key_on_every_validator() {
                 net.node(i).consensus.submit_transaction(tx.clone()).ok();
             }
         };
-        // The sender's first transaction enrols its own key.
+        // The sender's first transaction.
         submit(&signed_transfer(&sender, 0, 0));
         net.wait_for(
-            "the sender's key is enrolled",
+            "the sender's first transaction executes",
             Duration::from_secs(120),
             |_| reader.account_nonce(&sender.address()) > 0,
         )
@@ -2155,22 +2080,18 @@ fn a_registration_in_a_block_enrols_the_controllers_key_on_every_validator() {
         let mut payload = tenzro_types::identity::RegisterIdentityPayload {
             did: format!(
                 "did:tenzro:human:{}",
-                tenzro_types::did_derivation::human_id(&controller_p256)
+                tenzro_types::did_derivation::human_id(&controller_key)
             ),
             identity_type: "human".to_string(),
             display_name: "Controller".to_string(),
-            controller_pubkey: controller_p256.clone(),
-            key_type: "P256".to_string(),
+            controller_pubkey: controller_key.clone(),
+            key_type: "ML-DSA-65".to_string(),
             wallet_id: "wallet-1".to_string(),
             wallet_address: Address::new([0x77; 32]),
-            pq_verifying_key: controller.public_key().pq.clone().expect("a hybrid key"),
+            slh_dsa_verifying_key: expected_slh_dsa.clone(),
             metadata: Default::default(),
             proof: tenzro_types::identity::RegistrationProof::Hardware {
-                signature: tenzro_types::account_signature::CompositeSignature::classical(
-                    tenzro_types::account_signature::ClassicalProof::Raw {
-                        signature: Vec::new(),
-                    },
-                ),
+                signature: tenzro_crypto::account_signature::AccountSignature::new(Vec::new()),
             },
         };
         let statement = tenzro_types::identity::registration_statement(&payload);
@@ -2192,7 +2113,7 @@ fn a_registration_in_a_block_enrols_the_controllers_key_on_every_validator() {
                 key_type: payload.key_type,
                 wallet_id: payload.wallet_id,
                 wallet_address: payload.wallet_address,
-                pq_verifying_key: payload.pq_verifying_key,
+                slh_dsa_verifying_key: payload.slh_dsa_verifying_key,
                 metadata: payload.metadata,
                 proof: payload.proof,
             },
@@ -2204,7 +2125,7 @@ fn a_registration_in_a_block_enrols_the_controllers_key_on_every_validator() {
             .unwrap();
         submit(&SignedTransaction::new(
             tx,
-            sender.public_key().p256.clone(),
+            sender.public_key().ml_dsa.clone(),
             sig,
         ));
         net.wait_for(
@@ -2223,8 +2144,9 @@ fn a_registration_in_a_block_enrols_the_controllers_key_on_every_validator() {
                     let state = tenzro_vm::StateAdapter::with_storage(
                         n.machines[i].storage.clone() as Arc<dyn KvStore>,
                     );
-                    tenzro_vm::account_keys::enrolled_pq_key(&state, &controller_p256).as_deref()
-                        == Some(expected_pq.as_slice())
+                    tenzro_vm::account_keys::enrolled_slh_dsa_key(&state, &controller_key)
+                        .as_deref()
+                        == Some(expected_slh_dsa.as_slice())
                 })
             },
         )
@@ -2241,13 +2163,13 @@ async fn refused_once_then_earlier_ones_execute(
     amount: u128,
 ) -> (
     Net,
-    tenzro_crypto::composite::testing::TestHybridSigner,
+    tenzro_crypto::account_signature::testing::TestAccountSigner,
     tenzro_types::primitives::Hash,
     u64,
 ) {
     use tenzro_consensus::mempool::AccountStateReader;
     const N: usize = 4;
-    let signer = tenzro_crypto::composite::testing::TestHybridSigner::hybrid(1);
+    let signer = tenzro_crypto::account_signature::testing::TestAccountSigner::new(1);
     let net = Net::start_with(N, vec![signer.address()], time_rules()).await;
     net.wait_for(
         "the network certifies an epoch",
@@ -2442,7 +2364,7 @@ fn validators_with_nothing_to_spend_advance_and_record_their_checkpoints() {
         // A signers record is made only for a checkpoint that certifies
         // real work, so a funded account feeds the chain its transfers: the
         // validators' records of those checkpoints are the rest of the blocks.
-        let feeder_account = tenzro_crypto::composite::testing::TestHybridSigner::hybrid(1);
+        let feeder_account = tenzro_crypto::account_signature::testing::TestAccountSigner::new(1);
         let net = Net::start_full(
             N,
             vec![feeder_account.address()],
@@ -2479,36 +2401,13 @@ fn validators_with_nothing_to_spend_advance_and_record_their_checkpoints() {
             net.stats.refusals.lock()
         );
         assert!(net.stats.submitted.load(Ordering::Acquire) >= 1);
-        for m in &net.machines {
-            let state = tenzro_vm::StateAdapter::with_storage(m.storage.clone());
-            let account = m.account.as_ref().unwrap().address();
-            // The account paid for its key enrolment (nonce 0) and nothing
-            // after it: the records pay no fee.
-            // One member records each checkpoint, so only some accounts
-            // have records; every one has its enrolment.
-            assert!(
-                state.get_nonce(account.as_bytes()) >= 1,
-                "no enrolment executed"
-            );
-            assert!(
-                tenzro_vm::account_keys::enrolled_pq_key(
-                    &state,
-                    &tenzro_crypto::composite::HybridSigner::public_key(
-                        m.account.as_ref().unwrap().as_ref()
-                    )
-                    .p256
-                )
-                .is_some(),
-                "the account enrolled no ML-DSA-65 key"
-            );
-        }
         feeder.abort();
         {
             let state = tenzro_vm::StateAdapter::with_storage(net.machines[0].storage.clone());
             assert!(
                 net.machines
                     .iter()
-                    .any(|m| state.get_nonce(m.account.as_ref().unwrap().address().as_bytes()) > 1),
+                    .any(|m| state.get_nonce(m.account.as_ref().unwrap().address().as_bytes()) > 0),
                 "no record executed"
             );
         }
@@ -2749,7 +2648,7 @@ async fn records_on_chain(
 fn an_idle_committee_stops_producing_blocks_and_records_each_checkpoint_once() {
     network_test(async {
         use tenzro_consensus::mempool::AccountStateReader;
-        use tenzro_crypto::composite::testing::TestHybridSigner;
+        use tenzro_crypto::account_signature::testing::TestAccountSigner;
         const N: usize = 4;
         let _ = tracing_subscriber::fmt()
             .with_env_filter(
@@ -2758,7 +2657,7 @@ fn an_idle_committee_stops_producing_blocks_and_records_each_checkpoint_once() {
             )
             .with_test_writer()
             .try_init();
-        let sender = TestHybridSigner::hybrid(1);
+        let sender = TestAccountSigner::new(1);
         // The fallback step is the production one, so the test measures the
         // protocol at its real margin.
         let net = Net::start_recording(
@@ -2990,8 +2889,10 @@ async fn recorded_signers(net: &Net, i: usize, tip: u64) -> Vec<(u64, u64, Vec<u
         .collect()
 }
 
-/// Four validators and no traffic from anyone: the only transactions are the
-/// validators' own key enrolments. Their records are held and leave in a
+/// Four validators and one transfer from an account outside them: the only
+/// work is that transfer. A validator's key is ML-DSA-65 and needs no
+/// enrolment, so without the transfer the chain makes no block at all. The
+/// records of the transfer's checkpoints are held and leave in a
 /// block of their own: at the flush point of the epoch, or at once when the
 /// enrolments were certified after it or too late for their own epoch. A
 /// block of records is not work, so its checkpoint is not recorded, nothing
@@ -3013,10 +2914,11 @@ fn a_net_with_no_traffic_makes_no_blocks_after_one_flush_block() {
             )
             .with_test_writer()
             .try_init();
+        let sender = tenzro_crypto::account_signature::testing::TestAccountSigner::new(0x70);
         let net = Net::start_recording(
             N,
             0,
-            Vec::new(),
+            vec![sender.address()],
             time_rules(),
             Accounts::RecordBonded,
             Default::default(),
@@ -3024,15 +2926,19 @@ fn a_net_with_no_traffic_makes_no_blocks_after_one_flush_block() {
         )
         .await;
         let up: Vec<usize> = (0..N).collect();
-        // Past the first two epochs, so the enrolments and the flush for
-        // them have been and gone, then quiet for two and a half epochs.
+        let first = signed_transfer(&sender, 0, 1);
+        for i in 0..N {
+            net.node(i).consensus.submit_transaction(first.clone()).ok();
+        }
+        // Past the first two epochs, so the transfer and the flush for its
+        // records have been and gone, then quiet for two and a half epochs.
         net.wait_for("two epochs certify", Duration::from_secs(120), |n| {
             (0..N).all(|i| n.certified(i).0 >= 2)
         })
         .await;
         wait_quiet(&net, &up, Duration::from_secs(25), Duration::from_secs(240)).await;
         let tip = net.height(0);
-        assert!(tip >= 1, "the validators' enrolments made blocks");
+        assert!(tip >= 1, "the transfer made a block");
         // What each block held and who sent it, so a failure below says
         // which records made a block of their own.
         let block_store = BlockStoreImpl::new(net.machines[0].storage.clone()).unwrap();
@@ -3127,6 +3033,13 @@ fn a_net_with_no_traffic_makes_no_blocks_after_one_flush_block() {
             net.stats.held.load(Ordering::Relaxed) >= 1,
             "nothing was held"
         );
+        // The chain stays quiet: no block follows the flush block.
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert!(
+            up.iter().all(|i| net.height(*i) == tip),
+            "the chain kept making blocks after it went quiet: tip {tip}, now {}",
+            net.height(0)
+        );
         // Every record on chain is the first of its checkpoint.
         let records = recorded_signers(&net, 0, tip).await;
         let mut seen = std::collections::HashSet::new();
@@ -3144,11 +3057,11 @@ fn a_net_with_no_traffic_makes_no_blocks_after_one_flush_block() {
 /// executes; it is ordered and fills a block all the same, as a validator's
 /// beacon round does.
 fn signed_beacon(
-    signer: &tenzro_crypto::composite::testing::TestHybridSigner,
+    signer: &tenzro_crypto::account_signature::testing::TestAccountSigner,
     nonce: u64,
     round: u64,
 ) -> tenzro_types::transaction::SignedTransaction {
-    use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+    use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
     use tenzro_types::primitives::{ChainId, Nonce};
     use tenzro_types::transaction::{SignedTransaction, Transaction, TransactionType};
     let tx = Transaction::new(
@@ -3166,7 +3079,7 @@ fn signed_beacon(
     let sig = signer
         .sign(SignatureContext::Transaction, tx.hash().as_bytes())
         .unwrap();
-    SignedTransaction::new(tx, signer.public_key().p256.clone(), sig)
+    SignedTransaction::new(tx, signer.public_key().ml_dsa.clone(), sig)
 }
 
 /// A net whose only activity is beacon contributions records nothing: a
@@ -3177,7 +3090,7 @@ fn signed_beacon(
 fn beacon_contributions_alone_make_no_records_and_no_record_blocks() {
     network_test(async {
         use tenzro_consensus::mempool::AccountStateReader;
-        use tenzro_crypto::composite::testing::TestHybridSigner;
+        use tenzro_crypto::account_signature::testing::TestAccountSigner;
         const N: usize = 4;
         const CONTRIBUTIONS: u64 = 12;
         let _ = tracing_subscriber::fmt()
@@ -3187,7 +3100,7 @@ fn beacon_contributions_alone_make_no_records_and_no_record_blocks() {
             )
             .with_test_writer()
             .try_init();
-        let contributor = TestHybridSigner::hybrid(1);
+        let contributor = TestAccountSigner::new(1);
         let net = Net::start_recording(
             N,
             0,
@@ -3292,7 +3205,7 @@ fn beacon_contributions_alone_make_no_records_and_no_record_blocks() {
 fn one_real_transaction_is_recorded_once_and_credits_its_signers() {
     network_test(async {
         use tenzro_consensus::mempool::AccountStateReader;
-        use tenzro_crypto::composite::testing::TestHybridSigner;
+        use tenzro_crypto::account_signature::testing::TestAccountSigner;
         const N: usize = 4;
         let _ = tracing_subscriber::fmt()
             .with_env_filter(
@@ -3301,7 +3214,7 @@ fn one_real_transaction_is_recorded_once_and_credits_its_signers() {
             )
             .with_test_writer()
             .try_init();
-        let sender = TestHybridSigner::hybrid(1);
+        let sender = TestAccountSigner::new(1);
         let net = Net::start_recording(
             N,
             0,
@@ -3474,7 +3387,7 @@ fn one_real_transaction_is_recorded_once_and_credits_its_signers() {
 fn a_validator_that_was_down_is_not_credited_and_the_others_are() {
     network_test(async {
         use tenzro_consensus::mempool::AccountStateReader;
-        use tenzro_crypto::composite::testing::TestHybridSigner;
+        use tenzro_crypto::account_signature::testing::TestAccountSigner;
         const N: usize = 4;
         const DOWN: usize = 3;
         let _ = tracing_subscriber::fmt()
@@ -3484,7 +3397,7 @@ fn a_validator_that_was_down_is_not_credited_and_the_others_are() {
             )
             .with_test_writer()
             .try_init();
-        let sender = TestHybridSigner::hybrid(1);
+        let sender = TestAccountSigner::new(1);
         let rules = TimeRules {
             checkpoint_interval_ms: 500,
             epoch_checkpoints: 40,
@@ -3578,7 +3491,7 @@ fn a_validator_that_was_down_is_not_credited_and_the_others_are() {
 fn refused_validator_records_never_hold_up_the_chain() {
     network_test(async {
         use tenzro_consensus::mempool::AccountStateReader;
-        use tenzro_crypto::composite::testing::TestHybridSigner;
+        use tenzro_crypto::account_signature::testing::TestAccountSigner;
         use tenzro_vm::traits::VmState as _;
         const N: usize = 4;
         let _ = tracing_subscriber::fmt()
@@ -3588,7 +3501,7 @@ fn refused_validator_records_never_hold_up_the_chain() {
             )
             .with_test_writer()
             .try_init();
-        let sender = TestHybridSigner::hybrid(1);
+        let sender = TestAccountSigner::new(1);
         let net = Net::start_full(
             N,
             vec![sender.address()],
@@ -3695,7 +3608,7 @@ fn a_chain_halted_below_quorum_resumes_under_a_recovery_manifest() {
     network_test(async {
         // An idle network orders no block, so one funded account feeds it
         // a transfer whenever its last one has executed.
-        let feeder_account = tenzro_crypto::composite::testing::TestHybridSigner::hybrid(1);
+        let feeder_account = tenzro_crypto::account_signature::testing::TestAccountSigner::new(1);
         let mut net = Net::start_configured(
             4,
             2,
@@ -3808,7 +3721,7 @@ fn a_chain_halted_below_quorum_resumes_under_a_recovery_manifest() {
                         address: v.address,
                         stake: v.stake,
                         ml_dsa_public_key: v.public_key.ml_dsa.clone(),
-                        p256_public_key: v.public_key.p256.clone(),
+
                         node_key: v.node_key,
                         live: true,
                     }
@@ -3964,13 +3877,13 @@ fn measure_inclusion_latency_when_the_assigned_validator_never_hears() {
 
 fn measure_inclusion(gossip_to_peers: bool) {
     network_test(async {
-        use tenzro_crypto::composite::HybridSigner;
+        use tenzro_crypto::account_signature::AccountSigner;
         const N: usize = 3;
         const SENDERS: usize = 9;
         const ROUNDS: usize = 8;
         let accounts: Vec<_> = (0..SENDERS)
             .map(|i| {
-                Arc::new(tenzro_crypto::composite::testing::TestHybridSigner::hybrid(
+                Arc::new(tenzro_crypto::account_signature::testing::TestAccountSigner::new(
                     0x50 + i as u8,
                 ))
             })
@@ -3997,7 +3910,7 @@ fn measure_inclusion(gossip_to_peers: bool) {
             .map(|a| {
                 tenzro_node::payment_rails::LedgerSubmitter::new(
                     net.node(0).consensus.clone(),
-                    a.clone() as Arc<dyn HybridSigner>,
+                    a.clone() as Arc<dyn AccountSigner>,
                     Address::new(a.public_key().account_slot()),
                     storage.clone(),
                     CHAIN_ID,
@@ -4008,24 +3921,13 @@ fn measure_inclusion(gossip_to_peers: bool) {
             .collect();
         let to = Address::new([0xee; 32]);
         let transfer = || tenzro_types::transaction::TransactionType::Transfer { amount: 1 };
-        // Enrol every key first: the first submissions are told to retry.
+        // Every account's first transaction executes before the rounds begin.
         for sub in &submitters {
             let deadline = Instant::now() + Duration::from_secs(240);
-            loop {
-                match sub.submit(to, transfer()).await {
-                    Ok(h) => {
-                        while sub.receipt(&h).is_none() {
-                            assert!(Instant::now() < deadline, "enrolment never executed");
-                            tokio::time::sleep(Duration::from_millis(250)).await;
-                        }
-                        break;
-                    }
-                    Err(e) if e == tenzro_node::payment_rails::PQ_ENROLMENT_PENDING => {
-                        assert!(Instant::now() < deadline, "the key was never enrolled");
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                    }
-                    Err(e) => panic!("submission failed: {e}"),
-                }
+            let h = sub.submit(to, transfer()).await.expect("admitted");
+            while sub.receipt(&h).is_none() {
+                assert!(Instant::now() < deadline, "the first transaction never executed");
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
         }
         let mut by_assigned: Vec<Vec<u128>> = vec![Vec::new(); N];
@@ -4088,16 +3990,16 @@ fn measure_inclusion(gossip_to_peers: bool) {
 }
 
 /// A node that is not a validator signs its settlements from an account
-/// whose ML-DSA-65 key is not enrolled: the ledger submitter enrols it first,
-/// once however many submissions arrive meanwhile, tells each of those to
-/// retry, and then the settlement transaction executes.
+/// whose ML-DSA-65 key names it and nothing is enrolled: the ledger
+/// submitter admits its first settlement at once, and the transaction
+/// executes.
 #[test]
-fn a_non_validator_node_account_enrols_its_key_and_then_its_settlement_executes() {
+fn a_non_validator_node_account_settles_from_its_first_transaction() {
     network_test(async {
         use tenzro_consensus::mempool::AccountStateReader;
-        use tenzro_crypto::composite::HybridSigner;
+        use tenzro_crypto::account_signature::AccountSigner;
         const N: usize = 4;
-        let account = Arc::new(tenzro_crypto::composite::testing::TestHybridSigner::hybrid(
+        let account = Arc::new(tenzro_crypto::account_signature::testing::TestAccountSigner::new(
             0x42,
         ));
         let net = Net::start_with(N, vec![account.address()], time_rules()).await;
@@ -4108,17 +4010,11 @@ fn a_non_validator_node_account_enrols_its_key_and_then_its_settlement_executes(
         )
         .await;
         let storage: Arc<dyn KvStore> = net.machines[0].storage.clone();
-        let state = tenzro_vm::StateAdapter::with_storage(storage.clone());
-        let p256 = account.public_key().p256.clone();
-        assert!(
-            tenzro_vm::account_keys::enrolled_pq_key(&state, &p256).is_none(),
-            "the account starts with no key enrolled"
-        );
         let gossip: tenzro_node::payment_rails::GossipSlot = Arc::default();
         *gossip.lock() = Some(net.node(0).events.clone());
         let submitter = tenzro_node::payment_rails::LedgerSubmitter::new(
             net.node(0).consensus.clone(),
-            account.clone() as Arc<dyn HybridSigner>,
+            account.clone() as Arc<dyn AccountSigner>,
             Address::new(account.public_key().account_slot()),
             storage.clone(),
             CHAIN_ID,
@@ -4128,34 +4024,13 @@ fn a_non_validator_node_account_enrols_its_key_and_then_its_settlement_executes(
         let to = Address::new([0xee; 32]);
         let transfer = || tenzro_types::transaction::TransactionType::Transfer { amount: 1 };
 
-        // Before the key is on chain nothing is admitted from the account:
-        // each submission is told to retry, and the one enrolment is
-        // submitted once.
-        for _ in 0..3 {
-            let refused = submitter.submit(to, transfer()).await;
-            assert_eq!(
-                refused.unwrap_err(),
-                tenzro_node::payment_rails::PQ_ENROLMENT_PENDING
-            );
-        }
-        // The caller retries until the enrolment has executed, as the
-        // settlement rail's callers do, and then the transaction executes.
+        // Nothing is enrolled: the first submission is admitted.
         let reader = tenzro_node::lane_resolver::NodeAccountStateReader::new(storage.clone());
         let deadline = Instant::now() + Duration::from_secs(150);
-        let tx_hash = loop {
-            match submitter.submit(to, transfer()).await {
-                Ok(hash) => break hash,
-                Err(e) if e == tenzro_node::payment_rails::PQ_ENROLMENT_PENDING => {
-                    assert!(Instant::now() < deadline, "the key was never enrolled");
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-                Err(e) => panic!("submission failed: {e}"),
-            }
-        };
-        assert!(
-            tenzro_vm::account_keys::enrolled_pq_key(&state, &p256).is_some(),
-            "the transaction was admitted before the key was enrolled"
-        );
+        let tx_hash = submitter
+            .submit(to, transfer())
+            .await
+            .expect("an account needs no enrolment");
         let executed = loop {
             if let Some(receipt) = submitter.receipt(&tx_hash) {
                 break receipt;
@@ -4167,21 +4042,19 @@ fn a_non_validator_node_account_enrols_its_key_and_then_its_settlement_executes(
             tokio::time::sleep(Duration::from_millis(500)).await;
         };
         assert!(executed.success, "the settlement transaction reverted");
-        // Nonce 0 is the one enrolment, nonce 1 the settlement: the key was
-        // enrolled once, not once per submission.
-        assert_eq!(reader.account_nonce(&account.address()), 2);
+        assert_eq!(reader.account_nonce(&account.address()), 1);
         // A transaction bound to its nonce is admitted only at that nonce.
-        assert_eq!(submitter.next_nonce(), 2);
+        assert_eq!(submitter.next_nonce(), 1);
         let stale = submitter
-            .submit_at_nonce(to, transfer(), 100_000, 1)
+            .submit_at_nonce(to, transfer(), 100_000, 0)
             .await
             .unwrap_err();
-        assert!(stale.contains("moved to 2"), "{stale}");
+        assert!(stale.contains("moved to 1"), "{stale}");
         submitter
-            .submit_at_nonce(to, transfer(), 100_000, 2)
+            .submit_at_nonce(to, transfer(), 100_000, 1)
             .await
             .expect("admitted at the nonce it was built for");
-        assert_eq!(submitter.next_nonce(), 3);
+        assert_eq!(submitter.next_nonce(), 2);
     });
 }
 
@@ -4240,11 +4113,11 @@ fn the_store_stays_within_its_byte_budgets_and_an_idle_chain_adds_nothing() {
     const COMPACT_CERTIFICATE_BUDGET: u64 = 1024 * 1024;
     network_test(async {
         use tenzro_consensus::mempool::AccountStateReader;
-        use tenzro_crypto::composite::testing::TestHybridSigner;
+        use tenzro_crypto::account_signature::testing::TestAccountSigner;
         use tenzro_storage::resources::{self, EPOCH_BLOCKS};
         const N: usize = 4;
         const TRANSFERS: u64 = 40;
-        let sender = TestHybridSigner::hybrid(1);
+        let sender = TestAccountSigner::new(1);
         let net = Net::start_full(N, vec![sender.address()], time_rules(), Accounts::Silent).await;
         let store = net.machines[0].storage.clone();
         let reader = tenzro_node::lane_resolver::NodeAccountStateReader::new(
@@ -4501,7 +4374,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
 
 fn snapshot_join(at_epoch_open: bool) {
     network_test(async {
-        let feeder_account = tenzro_crypto::composite::testing::TestHybridSigner::hybrid(1);
+        let feeder_account = tenzro_crypto::account_signature::testing::TestAccountSigner::new(1);
         let tail_blocks: u64 = std::env::var("F29_TAIL_BLOCKS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -4870,7 +4743,7 @@ fn a_registered_follower_away_past_the_onboarding_window_comes_back_and_catches_
             )
             .with_test_writer()
             .try_init();
-        let feeder_account = tenzro_crypto::composite::testing::TestHybridSigner::hybrid(1);
+        let feeder_account = tenzro_crypto::account_signature::testing::TestAccountSigner::new(1);
         let mut net = Net::start_configured(
             N,
             1,
@@ -4968,7 +4841,7 @@ fn a_registered_follower_away_past_the_onboarding_window_comes_back_and_catches_
 fn validators_keep_consensus_and_peers_when_the_primary_relay_stops() {
     network_test(async {
         // Blocks are made from transactions: a funded account feeds them.
-        let feeder_account = tenzro_crypto::composite::testing::TestHybridSigner::hybrid(1);
+        let feeder_account = tenzro_crypto::account_signature::testing::TestAccountSigner::new(1);
         let mut net = Net::start_relayed(
             4,
             0,
@@ -5025,7 +4898,7 @@ fn validators_keep_consensus_and_peers_when_the_primary_relay_stops() {
 fn a_validator_whose_tpm_stalls_for_30_seconds_does_not_stop_the_others_and_recovers() {
     network_test(async {
         // Blocks are made from transactions: a funded account feeds them.
-        let feeder_account = tenzro_crypto::composite::testing::TestHybridSigner::hybrid(1);
+        let feeder_account = tenzro_crypto::account_signature::testing::TestAccountSigner::new(1);
         let net = Net::start_with(4, vec![feeder_account.address()], time_rules()).await;
         let feeder = feed_transfers(
             (0..4).map(|i| net.node(i).consensus.clone()).collect(),

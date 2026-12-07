@@ -22,7 +22,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tenzro_crypto::CompositePublicKey;
+use tenzro_crypto::AccountPublicKey;
 use tenzro_crypto::batch::RecordSignature;
 use tenzro_types::agent_audit::{ActionKind, ActionOutcome, AuditEntry, SignedAuditEntry};
 use tenzro_types::evidence_pack::{EvidencePack, ProvenRecord};
@@ -43,36 +43,32 @@ pub struct RegisteredKeyFields {
     pub did: String,
     pub controller_pubkey: Vec<u8>,
     pub key_type: String,
-    #[serde(default)]
-    pub pq_verifying_key: Vec<u8>,
 }
 
-/// The hardware identity key `did` registered: its P-256 point and, when
-/// enrolled, its ML-DSA-65 key. Only hardware P-256 keys sign records.
+/// Key type an identity registration names an ML-DSA-65 key by.
+pub const KEY_TYPE_ML_DSA_65: &str = "ML-DSA-65";
+
+/// The identity key `did` registered: its ML-DSA-65 key. Only ML-DSA-65
+/// keys sign records.
 pub fn registered_key(
     did: &str,
     controller_pubkey: &[u8],
     key_type: &str,
-    pq_verifying_key: &[u8],
-) -> Result<CompositePublicKey, String> {
-    if !matches!(key_type.to_ascii_lowercase().as_str(), "p256" | "p-256") {
+) -> Result<AccountPublicKey, String> {
+    if !key_type.eq_ignore_ascii_case(KEY_TYPE_ML_DSA_65) {
         return Err(format!(
-            "{did}'s key type {key_type} is not a hardware P-256 key"
+            "{did}'s key type {key_type} is not an ML-DSA-65 key"
         ));
     }
-    let p256 = match controller_pubkey {
-        [0x04, xy @ ..] if xy.len() == 64 => xy.to_vec(),
-        xy => xy.to_vec(),
-    };
-    let pq = (!pq_verifying_key.is_empty()).then(|| pq_verifying_key.to_vec());
-    CompositePublicKey::new(p256, pq).map_err(|_| format!("{did}'s key is not a P-256 point"))
+    AccountPublicKey::new(controller_pubkey.to_vec(), None)
+        .map_err(|_| format!("{did}'s key is not an ML-DSA-65 key"))
 }
 
 /// Check that `key` signed `entry` when it says it was recorded, and return
 /// the entry.
 pub fn verify_tool_call(
     entry: &SignedAuditEntry,
-    key: &CompositePublicKey,
+    key: &AccountPublicKey,
 ) -> Result<AuditEntry, String> {
     let e = entry.entry()?;
     let signature: RecordSignature = serde_json::from_slice(&entry.signature).map_err(|_| {
@@ -82,7 +78,7 @@ pub fn verify_tool_call(
         )
     })?;
     signature
-        .verify_record_at(key, &entry.body, e.at_ms)
+        .verify(key, &entry.body, e.at_ms)
         .map_err(|err| format!("entry {} of {}: {err}", e.seq, e.agent))?;
     Ok(e)
 }
@@ -91,7 +87,7 @@ pub fn verify_tool_call(
 fn node_keys(
     pack: &EvidencePack,
     root: &[u8; 32],
-) -> Result<HashMap<String, CompositePublicKey>, String> {
+) -> Result<HashMap<String, AccountPublicKey>, String> {
     let mut keys = HashMap::new();
     for r in pack.mandate.iter().filter(|r| r.kind == NODE_IDENTITY_KIND) {
         if r.slot != tenzro_types::identity::identity_slot(&r.subject) {
@@ -112,12 +108,7 @@ fn node_keys(
         }
         keys.insert(
             r.subject.clone(),
-            registered_key(
-                &record.did,
-                &record.controller_pubkey,
-                &record.key_type,
-                &record.pq_verifying_key,
-            )?,
+            registered_key(&record.did, &record.controller_pubkey, &record.key_type)?,
         );
     }
     Ok(keys)
@@ -441,15 +432,13 @@ pub(crate) mod fixture {
     pub const SESSION: [u8; 32] = [5; 32];
 
     pub fn node_signer() -> ImmediateRecordSigner {
-        let id: Arc<dyn tenzro_crypto::composite::HybridSigner> =
-            Arc::new(tenzro_crypto::testing::TestHybridSigner::p256_only(21));
+        let id: Arc<dyn tenzro_crypto::account_signature::AccountSigner> =
+            Arc::new(tenzro_crypto::testing::TestAccountSigner::new(21));
         ImmediateRecordSigner::new(id)
     }
 
     pub fn node_did(s: &ImmediateRecordSigner) -> String {
-        let mut sec1 = vec![0x04];
-        sec1.extend_from_slice(&s.identity().p256);
-        tenzro_types::did_derivation::machine_did(&sec1)
+        tenzro_types::did_derivation::machine_did(&s.identity().ml_dsa)
     }
 
     pub fn tool_call(
@@ -553,8 +542,7 @@ pub(crate) mod fixture {
             })
             .collect();
 
-        let mut key = vec![0x04];
-        key.extend_from_slice(&s.identity().p256);
+        let key = s.identity().ml_dsa.clone();
         let identity_slot = tenzro_types::identity::identity_slot(&did);
         let slots = [
             (
@@ -569,7 +557,7 @@ pub(crate) mod fixture {
                 identity_slot.clone(),
                 serde_json::json!({
                     "did": did, "identity_type": "machine", "display_name": "node",
-                    "controller_pubkey": key, "key_type": "p256",
+                    "controller_pubkey": key, "key_type": "ML-DSA-65",
                 }),
             ),
             (
@@ -691,8 +679,8 @@ mod tests {
         let (pack, root) = fixture::pack();
         let profile = build_profile(&pack);
         let other = {
-            let id: std::sync::Arc<dyn tenzro_crypto::composite::HybridSigner> =
-                std::sync::Arc::new(tenzro_crypto::testing::TestHybridSigner::p256_only(22));
+            let id: std::sync::Arc<dyn tenzro_crypto::account_signature::AccountSigner> =
+                std::sync::Arc::new(tenzro_crypto::testing::TestAccountSigner::new(22));
             tenzro_crypto::batch::ImmediateRecordSigner::new(id)
         };
         let mut forged = pack.clone();
@@ -752,9 +740,9 @@ mod tests {
     #[test]
     fn a_batch_signed_tool_call_verifies_and_a_changed_one_does_not() {
         use tenzro_crypto::batch::{BatchParams, BatchService, RecordSignature};
-        use tenzro_crypto::testing::TestHybridSigner;
+        use tenzro_crypto::testing::TestAccountSigner;
         let svc = BatchService::new(
-            std::sync::Arc::new(TestHybridSigner::hybrid(22)),
+            std::sync::Arc::new(TestAccountSigner::new(22)),
             BatchParams {
                 max_batch: 8,
                 flush_interval_ms: 1_000,

@@ -436,7 +436,7 @@ impl AgentAuditVerifyCmd {
             .verify()
             .map_err(|e| anyhow!("proof does not verify: {e}"))?;
 
-        let identity = tenzro_crypto::composite::CompositePublicKey::new(
+        let identity = tenzro_crypto::account_signature::AccountPublicKey::new(
             hex::decode(self.signer.trim_start_matches("0x"))?,
             self.signer_pq
                 .as_deref()

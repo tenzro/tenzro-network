@@ -720,11 +720,11 @@ fn a_committee_migrates_to_a_second_signature_scheme_and_earlier_checkpoints_sti
     use crate::validator_key::{SignatureScheme, ValidatorSigner};
     let (c0, s) = committee(4);
     let next: Vec<SoftwareTestSigner> = (0..4)
-        .map(|i| SoftwareTestSigner::from_seed_with_scheme(9_000 + i, SignatureScheme::MlDsa87P384))
+        .map(|i| SoftwareTestSigner::from_seed_with_scheme(9_000 + i, SignatureScheme::MlDsa87))
         .collect();
     let mut members = c0.members().to_vec();
     for (m, k) in members.iter_mut().zip(&next) {
-        assert_eq!(k.public_key().scheme(), SignatureScheme::MlDsa87P384);
+        assert_eq!(k.public_key().scheme(), SignatureScheme::MlDsa87);
         m.public_key = k.public_key().clone();
     }
     let c1 = Committee::from_members(1, members).unwrap();

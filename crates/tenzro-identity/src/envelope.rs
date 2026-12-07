@@ -13,12 +13,12 @@
 //! ```
 //!
 //! The signer commits to a deterministic, domain-separated **canonical
-//! preimage** (see [`canonical_preimage`]) with its hardware P-256 key (a
-//! passkey, TPM or Secure Enclave), and with its hardware ML-DSA-65 key where
-//! one is enrolled. Verification resolves the DID through an
-//! [`IdentityRegistry`], pulls the registered P-256 key and enrolled
-//! ML-DSA-65 key, checks the composite signature, timestamp freshness
-//! (bounded skew), and a non-empty nonce.
+//! preimage** (see [`canonical_preimage`]) with its ML-DSA-65 key.
+//! Verification resolves the DID through an [`IdentityRegistry`], takes the
+//! identity's ML-DSA-65 key, checks the signature, timestamp freshness
+//! (bounded skew), and a non-empty nonce. No classical signature authorises
+//! an envelope: a DID whose method names only a classical key (`did:ethr`, a
+//! P-256 or Ed25519 `did:key`) has no key an envelope verifies against.
 //!
 //! Unlike the A2A wrapper, this layer does NOT bind the public key to the
 //! identity's `wallet_address` — it trusts the registry's verification method
@@ -27,9 +27,7 @@
 
 use crate::registry::IdentityRegistry;
 use sha2::{Digest, Sha256};
-use tenzro_crypto::composite::{
-    CompositePublicKey, CompositeSignature, PqPolicy, SignatureContext, verify_composite,
-};
+use tenzro_crypto::account_signature::{AccountPublicKey, AccountSignature, SignatureContext};
 
 /// Domain-separation tag for the canonical preimage. Bumping the `:v1`
 /// suffix invalidates every previously-signed envelope, so it doubles as a
@@ -62,9 +60,7 @@ pub struct TenzroDidEnvelope {
     /// 16 random bytes for replay defense.
     pub nonce: [u8; 16],
     /// Signature over [`canonical_preimage`]: the JSON encoding of a
-    /// [`CompositeSignature`] under [`SignatureContext::DidEnvelope`] (TDIP,
-    /// `did:key` and `did:web` signers), or a 65-byte recoverable secp256k1
-    /// signature (`did:ethr` signers).
+    /// [`AccountSignature`] under [`SignatureContext::DidEnvelope`].
     pub signature: Vec<u8>,
 }
 
@@ -154,7 +150,7 @@ impl TenzroDidEnvelope {
 pub enum EnvelopeError {
     /// The DID could not be resolved through the registry.
     UnknownDid(String),
-    /// The resolved identity has no usable P-256 verification key.
+    /// The DID names no ML-DSA-65 verification key.
     NoVerificationKey(String),
     /// `timestamp` is outside the `±MAX_SKEW_MS` window. `skew_ms` is the
     /// absolute difference from local wall-clock at verification time.
@@ -175,7 +171,7 @@ impl std::fmt::Display for EnvelopeError {
         match self {
             Self::UnknownDid(did) => write!(f, "unknown DID: {did}"),
             Self::NoVerificationKey(did) => {
-                write!(f, "no P-256 verification key for DID: {did}")
+                write!(f, "no ML-DSA-65 verification key for DID: {did}")
             }
             Self::StaleOrFuture { skew_ms } => {
                 write!(
@@ -285,49 +281,23 @@ pub fn canonical_preimage(env: &TenzroDidEnvelope) -> Vec<u8> {
     buf
 }
 
-/// Resolve the P-256 verification key (`x || y`) from a `did:key:zDn…`
-/// identifier (the multicodec `0x1200` P-256 form, compressed point,
-/// base58btc multibase). Any trailing `#fragment` is ignored. Returns `None`
-/// for a non-`did:key` string, a non-base58btc body, or a key of another
-/// type.
+/// Multicodec `mldsa-65-pub` (`0x1211`) as an unsigned varint.
+const MULTICODEC_ML_DSA_65: [u8; 2] = [0x91, 0x24];
+
+/// Resolve the ML-DSA-65 verifying key from a `did:key` identifier: the
+/// multicodec `mldsa-65-pub` form, base58btc multibase. Any trailing
+/// `#fragment` is ignored. Returns `None` for a non-`did:key` string, a
+/// non-base58btc body, or a key of another type.
 ///
 /// `did:key` signers carry their key in the identifier itself, so they can be
 /// verified with no registry lookup.
-pub fn resolve_did_key_p256(did: &str) -> Option<Vec<u8>> {
+pub fn resolve_did_key_ml_dsa(did: &str) -> Option<Vec<u8>> {
     let body = did.strip_prefix("did:key:")?;
     let body = body.split('#').next().unwrap_or(body);
     let z = body.strip_prefix('z')?; // 'z' = base58btc multibase prefix
     let bytes = bs58::decode(z).into_vec().ok()?;
-    // multicodec p256-pub = varint(0x1200) = [0x80, 0x24], then the 33-byte
-    // compressed point.
-    if bytes.len() == 35 && bytes[0] == 0x80 && bytes[1] == 0x24 {
-        p256_xy(&bytes[2..])
-    } else {
-        None
-    }
-}
-
-/// `x || y` of a P-256 key given as `x || y`, or as an uncompressed or
-/// compressed SEC1 point; `None` when it is not a point on the curve.
-fn p256_xy(key: &[u8]) -> Option<Vec<u8>> {
-    let verifier = if key.len() == 64 {
-        tenzro_crypto::p256::P256Verifier::from_public_key_bytes(key)
-    } else {
-        tenzro_crypto::p256::P256Verifier::from_sec1_bytes(key)
-    };
-    verifier.ok().map(|v| v.public_key_bytes().to_vec())
-}
-
-/// The composite key a TDIP identity signs with: its registered P-256 key and,
-/// when enrolled, its ML-DSA-65 key.
-pub fn identity_key(identity: &crate::TenzroIdentity) -> Option<CompositePublicKey> {
-    let p256 = identity
-        .public_keys
-        .iter()
-        .filter(|pk| pk.key_type == "P-256")
-        .find_map(|pk| p256_xy(&pk.public_key))?;
-    let pq = (!identity.pq_verifying_key.is_empty()).then(|| identity.pq_verifying_key.clone());
-    CompositePublicKey::new(p256, pq).ok()
+    let key = bytes.strip_prefix(&MULTICODEC_ML_DSA_65)?;
+    (key.len() == tenzro_crypto::pq::ML_DSA_65_VK_LEN).then(|| key.to_vec())
 }
 
 /// Nonce and freshness: an all-zero nonce carries no replay entropy, and the
@@ -352,11 +322,9 @@ fn check_fresh(env: &TenzroDidEnvelope) -> Result<(), EnvelopeError> {
 /// Steps:
 /// 1. Reject an empty (all-zero) nonce.
 /// 2. Enforce timestamp freshness within `±MAX_SKEW_MS` of local wall-clock.
-/// 3. Resolve `env.did`: a `did:key` carries its P-256 key, a `did:ethr`
-///    signature recovers its key, any other DID resolves through the registry
-///    to its P-256 key and enrolled ML-DSA-65 key.
-/// 4. Verify the composite signature over [`canonical_preimage`]; once an
-///    ML-DSA-65 key is enrolled, its leg is required.
+/// 3. Resolve `env.did`: a `did:key` carries its ML-DSA-65 key, any other DID
+///    resolves through the registry to the identity's ML-DSA-65 key.
+/// 4. Verify the ML-DSA-65 signature over [`canonical_preimage`].
 pub fn verify_envelope(
     env: &TenzroDidEnvelope,
     registry: &IdentityRegistry,
@@ -364,153 +332,84 @@ pub fn verify_envelope(
     check_fresh(env)?;
 
     if env.did.starts_with("did:key:") {
-        let xy = resolve_did_key_p256(&env.did)
+        let key = resolve_did_key_ml_dsa(&env.did)
+            .and_then(|key| AccountPublicKey::new(key, None).ok())
             .ok_or_else(|| EnvelopeError::NoVerificationKey(env.did.clone()))?;
-        let key = CompositePublicKey::new(xy, None)
-            .map_err(|_| EnvelopeError::NoVerificationKey(env.did.clone()))?;
         return check_envelope_sig(env, &key);
-    }
-
-    // did:ethr signers use a recoverable secp256k1 signature; the key is
-    // recovered from the signature and bound to the address in the DID, so no
-    // registry lookup is needed.
-    if env.did.starts_with("did:ethr:") {
-        return check_envelope_sig_ethr(env);
     }
 
     let identity = registry
         .resolve(&env.did)
         .map_err(|_| EnvelopeError::UnknownDid(env.did.clone()))?;
-    let key =
-        identity_key(&identity).ok_or_else(|| EnvelopeError::NoVerificationKey(env.did.clone()))?;
+    let key = identity
+        .account_key()
+        .ok_or_else(|| EnvelopeError::NoVerificationKey(env.did.clone()))?;
     check_envelope_sig(env, &key)
 }
 
 /// Signature-only check: verify `env.signature` (a JSON-encoded
-/// [`CompositeSignature`]) over the canonical preimage with `key`. Nonce and
+/// [`AccountSignature`]) over the canonical preimage with `key`. Nonce and
 /// freshness are the caller's job.
 fn check_envelope_sig(
     env: &TenzroDidEnvelope,
-    key: &CompositePublicKey,
+    key: &AccountPublicKey,
 ) -> Result<(), EnvelopeError> {
-    let sig: CompositeSignature =
+    let sig: AccountSignature =
         serde_json::from_slice(&env.signature).map_err(|_| EnvelopeError::InvalidSignature)?;
-    verify_composite(
+    crate::identity::verify_identity_signature(
         key,
         SignatureContext::DidEnvelope,
         &canonical_preimage(env),
         &sig,
-        PqPolicy::WhenPresent,
     )
     .map(|_| ())
     .map_err(|_| EnvelopeError::InvalidSignature)
 }
 
-/// Verify an envelope against an explicitly supplied P-256 key (`x || y`),
-/// for DIDs resolved outside the registry (e.g. `did:web`, fetched over HTTPS
-/// by the node). Checks nonce, freshness and signature; never touches the
-/// registry.
+/// Verify an envelope against an explicitly supplied ML-DSA-65 key, for DIDs
+/// resolved outside the registry (e.g. `did:web`, fetched over HTTPS by the
+/// node). Checks nonce, freshness and signature; never touches the registry.
 pub fn verify_envelope_with_key(
     env: &TenzroDidEnvelope,
-    p256_xy: &[u8],
+    ml_dsa_key: &[u8],
 ) -> Result<(), EnvelopeError> {
     check_fresh(env)?;
-    let key = CompositePublicKey::new(p256_xy.to_vec(), None)
+    let key = AccountPublicKey::new(ml_dsa_key.to_vec(), None)
         .map_err(|_| EnvelopeError::NoVerificationKey(env.did.clone()))?;
     check_envelope_sig(env, &key)
 }
 
-/// Extract the first usable P-256 verification key (`x || y`) from a W3C DID
-/// document JSON (the `did:web` resolution target). Supports
-/// `publicKeyMultibase` (z-base58btc multicodec, as in did:key) and
-/// `publicKeyJwk` (`kty` EC, `crv` P-256). Returns `None` if no P-256 method
-/// is present.
-pub fn p256_from_did_document(doc: &serde_json::Value) -> Option<Vec<u8>> {
+/// Extract the first ML-DSA-65 verifying key from a W3C DID document JSON
+/// (the `did:web` resolution target). Supports `publicKeyMultibase`
+/// (z-base58btc multicodec, as in did:key) and `publicKeyJwk` (`kty` AKP,
+/// `alg` ML-DSA-65, the key in `pub`). Returns `None` if the document has no
+/// ML-DSA-65 method; its classical methods are not read.
+pub fn ml_dsa_from_did_document(doc: &serde_json::Value) -> Option<Vec<u8>> {
     use base64::Engine as _;
     let vms = doc.get("verificationMethod")?.as_array()?;
     for vm in vms {
         if let Some(mb) = vm.get("publicKeyMultibase").and_then(|v| v.as_str())
-            && let Some(k) = resolve_did_key_p256(&format!("did:key:{mb}"))
+            && let Some(k) = resolve_did_key_ml_dsa(&format!("did:key:{mb}"))
         {
             return Some(k);
         }
         if let Some(jwk) = vm.get("publicKeyJwk")
-            && jwk.get("kty").and_then(|v| v.as_str()) == Some("EC")
-            && jwk.get("crv").and_then(|v| v.as_str()) == Some("P-256")
+            && jwk.get("kty").and_then(|v| v.as_str()) == Some("AKP")
+            && jwk.get("alg").and_then(|v| v.as_str()) == Some("ML-DSA-65")
+            && let Some(k) = jwk
+                .get("pub")
+                .and_then(|v| v.as_str())
+                .and_then(|c| {
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .decode(c)
+                        .ok()
+                })
+                .filter(|k| k.len() == tenzro_crypto::pq::ML_DSA_65_VK_LEN)
         {
-            let coord = |name: &str| {
-                jwk.get(name)
-                    .and_then(|v| v.as_str())
-                    .and_then(|c| {
-                        base64::engine::general_purpose::URL_SAFE_NO_PAD
-                            .decode(c)
-                            .ok()
-                    })
-                    .filter(|c| c.len() == 32)
-            };
-            if let (Some(x), Some(y)) = (coord("x"), coord("y"))
-                && let Some(k) = p256_xy(&[x, y].concat())
-            {
-                return Some(k);
-            }
+            return Some(k);
         }
     }
     None
-}
-
-/// Parse the 20-byte Ethereum address from a `did:ethr` identifier:
-/// `did:ethr:0x<40hex>` or `did:ethr:<chain>:0x<40hex>` (fragment ignored).
-fn ethr_address(did: &str) -> Option<Vec<u8>> {
-    let rest = did.strip_prefix("did:ethr:")?;
-    let rest = rest.split('#').next().unwrap_or(rest);
-    let last = rest.rsplit(':').next()?;
-    let h = last
-        .strip_prefix("0x")
-        .or_else(|| last.strip_prefix("0X"))
-        .unwrap_or(last);
-    let bytes = hex::decode(h).ok()?;
-    (bytes.len() == 20).then_some(bytes)
-}
-
-/// Verify a `did:ethr` envelope's recoverable secp256k1 signature + address
-/// binding (nonce/freshness are the caller's job). The signature is 65 bytes
-/// `r ‖ s ‖ v` (v ∈ {0,1} or {27,28}) over `keccak256(canonical_preimage)`;
-/// the pubkey is recovered and its Ethereum address compared to the DID's.
-fn check_envelope_sig_ethr(env: &TenzroDidEnvelope) -> Result<(), EnvelopeError> {
-    use k256::ecdsa::{RecoveryId, Signature as K256Sig, VerifyingKey};
-    use sha3::{Digest, Keccak256};
-
-    let want =
-        ethr_address(&env.did).ok_or_else(|| EnvelopeError::NoVerificationKey(env.did.clone()))?;
-    if env.signature.len() != 65 {
-        return Err(EnvelopeError::InvalidSignature);
-    }
-    let v = env.signature[64];
-    let y_parity = if v >= 27 { v - 27 } else { v };
-    let recovery_id =
-        RecoveryId::try_from(y_parity).map_err(|_| EnvelopeError::InvalidSignature)?;
-    let mut sig_bytes = [0u8; 64];
-    sig_bytes.copy_from_slice(&env.signature[..64]);
-    let sig =
-        K256Sig::from_bytes(&sig_bytes.into()).map_err(|_| EnvelopeError::InvalidSignature)?;
-    let prehash = Keccak256::digest(canonical_preimage(env));
-    let vk = VerifyingKey::recover_from_prehash(&prehash, &sig, recovery_id)
-        .map_err(|_| EnvelopeError::InvalidSignature)?;
-    let encoded = vk.to_sec1_point(false);
-    let addr = Keccak256::digest(&encoded.as_bytes()[1..]);
-    if &addr[12..32] == want.as_slice() {
-        Ok(())
-    } else {
-        Err(EnvelopeError::InvalidSignature)
-    }
-}
-
-/// Verify every check on a `did:ethr` envelope (nonce + freshness + recoverable
-/// secp256k1 signature + address binding). The key is recovered from the
-/// signature, so no registry entry is needed.
-pub fn verify_envelope_ethr(env: &TenzroDidEnvelope) -> Result<(), EnvelopeError> {
-    check_fresh(env)?;
-    check_envelope_sig_ethr(env)
 }
 
 #[cfg(test)]
@@ -547,22 +446,21 @@ mod request_binding_tests {
 mod tests {
     use super::*;
     use crate::registry::IdentityRegistry;
-    use tenzro_crypto::composite::HybridSigner as _;
-    use tenzro_crypto::testing::TestHybridSigner;
+    use tenzro_crypto::account_signature::AccountSigner as _;
+    use tenzro_crypto::testing::TestAccountSigner;
 
-    /// `signer`'s envelope signature over `env`.
-    fn sign(signer: &TestHybridSigner, env: &TenzroDidEnvelope) -> Vec<u8> {
-        let sig = signer
-            .sign(SignatureContext::DidEnvelope, &canonical_preimage(env))
-            .unwrap();
+    /// `signer`'s envelope signature over `env`: its ML-DSA-65 signature.
+    fn sign(signer: &TestAccountSigner, env: &TenzroDidEnvelope) -> Vec<u8> {
+        let sig = AccountSignature::new(
+            signer.sign_ml_dsa(SignatureContext::DidEnvelope, &canonical_preimage(env)),
+        );
         serde_json::to_vec(&sig).unwrap()
     }
 
-    /// The `did:key` of `signer`'s P-256 key: z + base58btc(0x8024 || compressed point).
-    fn did_key(signer: &TestHybridSigner) -> String {
-        let xy = &signer.public_key().p256;
-        let mut mc = vec![0x80, 0x24, 0x02 | (xy[63] & 1)];
-        mc.extend_from_slice(&xy[..32]);
+    /// The `did:key` of `signer`'s ML-DSA-65 key: z + base58btc(0x9124 || key).
+    fn did_key(signer: &TestAccountSigner) -> String {
+        let mut mc = MULTICODEC_ML_DSA_65.to_vec();
+        mc.extend_from_slice(&signer.public_key().ml_dsa);
         format!("did:key:z{}", bs58::encode(mc).into_string())
     }
 
@@ -606,9 +504,8 @@ mod tests {
         );
     }
 
-    /// Register a human identity carrying `pk` as its P-256 key and return
-    /// its DID string.
-    async fn register_with_key(registry: &IdentityRegistry, pk: Vec<u8>) -> String {
+    /// Register a human identity whose key is `pk` and return its DID string.
+    async fn register_with_key(registry: &IdentityRegistry, pk: AccountPublicKey) -> String {
         registry
             .register_human_via_binder(b"test-credential".to_vec(), pk, "Tester".to_string())
             .await
@@ -621,8 +518,8 @@ mod tests {
     #[tokio::test]
     async fn verify_round_trip_ok() {
         let registry = IdentityRegistry::new();
-        let signer = TestHybridSigner::p256_only(42);
-        let did = register_with_key(&registry, signer.public_key().p256.clone()).await;
+        let signer = TestAccountSigner::with_slh_dsa(42);
+        let did = register_with_key(&registry, signer.public_key().clone()).await;
 
         let mut env = TenzroDidEnvelope {
             did,
@@ -635,8 +532,32 @@ mod tests {
         env.signature = sign(&signer, &env);
         assert_eq!(verify_envelope(&env, &registry), Ok(()));
 
+        // The identity is a root, so it has an SLH-DSA key: an envelope
+        // carrying that leg too verifies, and none needs it.
+        let both = signer
+            .sign(SignatureContext::DidEnvelope, &canonical_preimage(&env))
+            .unwrap();
+        assert!(both.slh_dsa.is_some());
+        let mut with_both = env.clone();
+        with_both.signature = serde_json::to_vec(&both).unwrap();
+        assert_eq!(verify_envelope(&with_both, &registry), Ok(()));
+
         // Another key's signature does not verify for this DID.
-        env.signature = sign(&TestHybridSigner::p256_only(43), &env);
+        env.signature = sign(&TestAccountSigner::new(43), &env);
+        assert_eq!(
+            verify_envelope(&env, &registry),
+            Err(EnvelopeError::InvalidSignature)
+        );
+
+        // A P-256 signature by the signer's device key is no envelope
+        // signature, raw or in place of the ML-DSA-65 one.
+        let p256 = signer.sign_external(&canonical_preimage(&env)).unwrap();
+        env.signature = p256.clone();
+        assert_eq!(
+            verify_envelope(&env, &registry),
+            Err(EnvelopeError::InvalidSignature)
+        );
+        env.signature = serde_json::to_vec(&AccountSignature::new(p256)).unwrap();
         assert_eq!(
             verify_envelope(&env, &registry),
             Err(EnvelopeError::InvalidSignature)
@@ -646,8 +567,8 @@ mod tests {
     #[tokio::test]
     async fn verify_rejects_tampered_method() {
         let registry = IdentityRegistry::new();
-        let signer = TestHybridSigner::p256_only(7);
-        let did = register_with_key(&registry, signer.public_key().p256.clone()).await;
+        let signer = TestAccountSigner::with_slh_dsa(7);
+        let did = register_with_key(&registry, signer.public_key().clone()).await;
 
         let mut env = TenzroDidEnvelope {
             did,
@@ -668,8 +589,8 @@ mod tests {
     #[tokio::test]
     async fn verify_rejects_stale_and_empty_nonce() {
         let registry = IdentityRegistry::new();
-        let signer = TestHybridSigner::p256_only(3);
-        let did = register_with_key(&registry, signer.public_key().p256.clone()).await;
+        let signer = TestAccountSigner::with_slh_dsa(3);
+        let did = register_with_key(&registry, signer.public_key().clone()).await;
 
         // Stale timestamp.
         let mut env = TenzroDidEnvelope {
@@ -719,27 +640,37 @@ mod tests {
     }
 
     #[test]
-    fn did_key_p256_resolves_its_key() {
-        let signer = TestHybridSigner::p256_only(21);
+    fn did_key_ml_dsa_resolves_its_key() {
+        let signer = TestAccountSigner::new(21);
         let did = did_key(&signer);
-        assert!(did.starts_with("did:key:zDn"), "{did}");
-        let key = resolve_did_key_p256(&did).expect("should resolve");
-        assert_eq!(key, signer.public_key().p256);
+        let key = resolve_did_key_ml_dsa(&did).expect("should resolve");
+        assert_eq!(key, signer.public_key().ml_dsa);
         // A trailing #fragment is ignored.
-        assert_eq!(resolve_did_key_p256(&format!("{did}#key-1")), Some(key));
-        // Non-did:key and Ed25519 did:key inputs return None.
-        assert!(resolve_did_key_p256("did:tenzro:human:abc").is_none());
-        assert!(resolve_did_key_p256("did:key:zNotBase58!!").is_none());
+        assert_eq!(resolve_did_key_ml_dsa(&format!("{did}#key-1")), Some(key));
+        // Non-did:key inputs and did:key forms of classical keys (Ed25519,
+        // P-256) name no ML-DSA-65 key.
+        assert!(resolve_did_key_ml_dsa("did:tenzro:human:abc").is_none());
+        assert!(resolve_did_key_ml_dsa("did:key:zNotBase58!!").is_none());
         assert!(
-            resolve_did_key_p256("did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK")
+            resolve_did_key_ml_dsa("did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK")
                 .is_none()
         );
+        let xy = signer.external_public_key();
+        let mut p256 = vec![0x80, 0x24, 0x02 | (xy[63] & 1)];
+        p256.extend_from_slice(&xy[..32]);
+        let p256_did = format!("did:key:z{}", bs58::encode(p256).into_string());
+        assert!(resolve_did_key_ml_dsa(&p256_did).is_none());
+        // A truncated ML-DSA-65 key is no key.
+        let mut short = MULTICODEC_ML_DSA_65.to_vec();
+        short.extend_from_slice(&signer.public_key().ml_dsa[..1951]);
+        let short_did = format!("did:key:z{}", bs58::encode(short).into_string());
+        assert!(resolve_did_key_ml_dsa(&short_did).is_none());
     }
 
     #[test]
     fn verify_envelope_accepts_did_key_signer_without_registry() {
         let registry = IdentityRegistry::new(); // unused on the did:key path
-        let signer = TestHybridSigner::p256_only(55);
+        let signer = TestAccountSigner::new(55);
         let mut env = TenzroDidEnvelope {
             did: did_key(&signer),
             method: "tools/call".to_string(),
@@ -783,12 +714,12 @@ mod tests {
     }
 
     #[test]
-    fn did_document_p256_extraction_and_external_verify() {
+    fn did_document_ml_dsa_extraction_and_external_verify() {
         use base64::Engine as _;
-        let signer = TestHybridSigner::p256_only(77);
-        let xy = signer.public_key().p256.clone();
+        let signer = TestAccountSigner::new(77);
+        let key = signer.public_key().ml_dsa.clone();
 
-        // did.json with a publicKeyMultibase (did:key form) P-256 method.
+        // did.json with a publicKeyMultibase (did:key form) ML-DSA-65 method.
         let mb = did_key(&signer).trim_start_matches("did:key:").to_string();
         let doc = serde_json::json!({
             "id": "did:web:example.com",
@@ -799,20 +730,30 @@ mod tests {
                 "publicKeyMultibase": mb,
             }]
         });
-        assert_eq!(p256_from_did_document(&doc), Some(xy.clone()));
+        assert_eq!(ml_dsa_from_did_document(&doc), Some(key.clone()));
 
-        // publicKeyJwk form also works.
+        // publicKeyJwk form also works, and a P-256 method ahead of it is
+        // passed over.
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let xy = signer.external_public_key();
+        let p256_jwk = serde_json::json!({
+            "type": "JsonWebKey2020",
+            "publicKeyJwk": {"kty": "EC", "crv": "P-256", "x": b64.encode(&xy[..32]), "y": b64.encode(&xy[32..])},
+        });
         let doc2 = serde_json::json!({
-            "verificationMethod": [{
+            "verificationMethod": [p256_jwk, {
                 "type": "JsonWebKey2020",
-                "publicKeyJwk": {"kty": "EC", "crv": "P-256", "x": b64.encode(&xy[..32]), "y": b64.encode(&xy[32..])},
+                "publicKeyJwk": {"kty": "AKP", "alg": "ML-DSA-65", "pub": b64.encode(&key)},
             }]
         });
-        assert_eq!(p256_from_did_document(&doc2), Some(xy.clone()));
+        assert_eq!(ml_dsa_from_did_document(&doc2), Some(key.clone()));
 
-        // No P-256 method -> None.
-        assert!(p256_from_did_document(&serde_json::json!({})).is_none());
+        // A document with only a classical method names no key.
+        assert!(
+            ml_dsa_from_did_document(&serde_json::json!({"verificationMethod": [p256_jwk]}))
+                .is_none()
+        );
+        assert!(ml_dsa_from_did_document(&serde_json::json!({})).is_none());
 
         // Sign an envelope and verify against the externally-resolved key.
         let mut env = TenzroDidEnvelope {
@@ -824,17 +765,24 @@ mod tests {
             signature: vec![],
         };
         env.signature = sign(&signer, &env);
-        assert_eq!(verify_envelope_with_key(&env, &xy), Ok(()));
+        assert_eq!(verify_envelope_with_key(&env, &key), Ok(()));
 
-        // Wrong key -> InvalidSignature.
+        // Wrong key -> InvalidSignature; the P-256 key is no key at all.
         assert_eq!(
-            verify_envelope_with_key(&env, &TestHybridSigner::p256_only(78).public_key().p256),
+            verify_envelope_with_key(&env, &TestAccountSigner::new(78).public_key().ml_dsa),
             Err(EnvelopeError::InvalidSignature)
         );
+        assert!(matches!(
+            verify_envelope_with_key(&env, xy),
+            Err(EnvelopeError::NoVerificationKey(_))
+        ));
     }
 
+    /// A `did:ethr` signer has only a secp256k1 key: its recoverable
+    /// signature over the envelope, valid for its address, authorises
+    /// nothing.
     #[test]
-    fn did_ethr_secp256k1_recover_and_verify() {
+    fn a_did_ethr_secp256k1_signature_is_refused() {
         use k256::ecdsa::{SigningKey, VerifyingKey};
         use sha3::{Digest, Keccak256};
 
@@ -845,7 +793,7 @@ mod tests {
         let did = format!("did:ethr:0x{}", hex::encode(addr));
 
         let mut env = TenzroDidEnvelope {
-            did,
+            did: did.clone(),
             method: "payments/execute".to_string(),
             params_hash: params_hash(b"{}"),
             timestamp: now_ms(),
@@ -857,30 +805,15 @@ mod tests {
         let mut s = sig.to_bytes().to_vec();
         s.push(rid.to_byte());
         env.signature = s;
-        assert_eq!(verify_envelope_ethr(&env), Ok(()));
-
-        // Routes through verify_envelope too (registry unused for did:ethr).
-        let registry = IdentityRegistry::new();
-        assert_eq!(verify_envelope(&env, &registry), Ok(()));
-
-        // A different address in the DID (re-signed so the sig itself is valid)
-        // fails the address binding.
-        let mut bad = env.clone();
-        bad.did = "did:ethr:0x0000000000000000000000000000000000000001".to_string();
-        let ph = Keccak256::digest(canonical_preimage(&bad));
-        let (sig2, rid2) = sk.sign_prehash_recoverable(&ph);
-        let mut s2 = sig2.to_bytes().to_vec();
-        s2.push(rid2.to_byte());
-        bad.signature = s2;
         assert_eq!(
-            verify_envelope_ethr(&bad),
-            Err(EnvelopeError::InvalidSignature)
+            verify_envelope(&env, &IdentityRegistry::new()),
+            Err(EnvelopeError::UnknownDid(did))
         );
     }
 
     /// The shared envelope vector the SDKs check themselves against: the
-    /// request binding, `params_hash`, preimage, composite message
-    /// representative and header value of a controller's envelope over a
+    /// request binding, `params_hash`, preimage, message representative and
+    /// header value of a controller's envelope over a
     /// machine registration all match this crate, and the signature in it is
     /// the controller's.
     #[test]
@@ -914,7 +847,7 @@ mod tests {
         };
         assert_eq!(canonical_preimage(&env), bytes("preimage"));
         assert_eq!(
-            tenzro_crypto::composite::message_representative(
+            tenzro_crypto::account_signature::message_representative(
                 SignatureContext::DidEnvelope,
                 &canonical_preimage(&env)
             ),
@@ -926,24 +859,26 @@ mod tests {
             env
         );
 
-        let key = CompositePublicKey::new(bytes("controller_public_key"), None).unwrap();
-        let sig: CompositeSignature = serde_json::from_value(f["signature"].clone()).unwrap();
-        verify_composite(
+        let key = AccountPublicKey::new(bytes("controller_public_key"), None).unwrap();
+        assert_eq!(
+            text("did"),
+            crate::TenzroDid::from_human_key(&key.ml_dsa).to_string()
+        );
+        let sig: AccountSignature = serde_json::from_value(f["signature"].clone()).unwrap();
+        crate::identity::verify_identity_signature(
             &key,
             SignatureContext::DidEnvelope,
             &canonical_preimage(&env),
             &sig,
-            PqPolicy::WhenPresent,
         )
         .expect("the controller's signature");
         env.method = "tenzro_registerIdentity".to_string();
         assert!(
-            verify_composite(
+            crate::identity::verify_identity_signature(
                 &key,
                 SignatureContext::DidEnvelope,
                 &canonical_preimage(&env),
                 &sig,
-                PqPolicy::WhenPresent,
             )
             .is_err(),
             "the signature binds the method"

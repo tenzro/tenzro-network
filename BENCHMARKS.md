@@ -89,7 +89,7 @@ These are pure-function paths on every inference request (router consults pricin
 
 ## tenzro-crypto — Signing + verification + hashing + AEAD
 
-Hot paths consumed by every consensus vote (Ed25519), every transaction hash (Keccak-256), every TEE wrap (AES-256-GCM).
+Hot paths consumed by every foreign-chain signature check (Ed25519 and secp256k1 are external formats; they are not consensus authority), every transaction hash (Keccak-256), every TEE wrap (AES-256-GCM).
 
 | Function | Mean |
 |---|---|
@@ -116,7 +116,7 @@ Consensus latency and throughput are measured by the network emulator runs in `c
 
 ## tenzro-payments — MPP + x402 protocol primitives
 
-`mpp_credential_verification` is the HTTP-402 happy path — Ed25519 verification over the canonical preimage.
+`mpp_credential_verification` is the HTTP-402 happy path — Ed25519 verification over the canonical preimage (the figure predates the ML-DSA-65 payment authorization and has not been re-measured).
 
 | Function | Mean |
 |---|---|

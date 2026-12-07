@@ -47,6 +47,8 @@ pub enum Engine {
     Onnx(&'static str),
     /// A hosted engine in a runtime host the node supervises.
     Hosted(Backend),
+    /// The Praecise engine's ds4 backend (Amazon Ergo), in the node process.
+    Ds4,
     /// The Praecise diffusion engine (media generation), in the node process.
     Diffusion,
     /// A Praecise engine task served outside the language-model scheduler (reranking,
@@ -60,6 +62,7 @@ impl std::fmt::Display for Engine {
             Self::Praecise => f.write_str(Backend::LlamaCpp.as_str()),
             Self::Onnx(kind) => write!(f, "onnx/{kind}"),
             Self::Hosted(backend) => f.write_str(backend.as_str()),
+            Self::Ds4 => f.write_str(Backend::Ds4.as_str()),
             Self::Diffusion => f.write_str("diffusion"),
             Self::PraeciseTask(task) => write!(f, "praecise/{task}"),
         }
@@ -84,7 +87,7 @@ impl Engine {
             // keeps it from crowding the language models on the device.
             Self::PraeciseTask(task) => Some((format!("praecise/{task}"), 1, settings.queue_depth)),
             // Each host process serves one request at a time.
-            Self::Praecise | Self::Hosted(_) => None,
+            Self::Praecise | Self::Hosted(_) | Self::Ds4 => None,
         }
     }
 }
@@ -108,7 +111,7 @@ impl Budget for NodeMemory {
             .map_err(|denied| praecise_host::Error::OverBudget {
                 model_id: model_id.to_string(),
                 needed: denied.requested_bytes,
-                free: denied.tier_available_bytes,
+                free: denied.binding_available_bytes(),
             })?;
         if let Err(denied) =
             crate::ground::global().admits(model_id, crate::ground::Axis::Memory, bytes)
@@ -256,6 +259,21 @@ impl ModelHost {
         let bytes = crate::memory_budget::MemoryBudget::with_headroom(file_bytes).max(1);
         self.engines
             .claim(model_id, &engine.to_string(), bytes)
+            .map_err(engine_error)
+    }
+
+    /// Claim `model_id` for the in-process `engine` and reserve exactly
+    /// `bytes` in the node's ledger, for an engine that sizes its own memory
+    /// (ds4's plan). Refused, and the reservation given back, as for
+    /// [`claim_with_memory`](Self::claim_with_memory).
+    pub fn claim_reserving(
+        &self,
+        model_id: &str,
+        engine: Engine,
+        bytes: u64,
+    ) -> Result<Claim<'_>> {
+        self.engines
+            .claim(model_id, &engine.to_string(), bytes.max(1))
             .map_err(engine_error)
     }
 

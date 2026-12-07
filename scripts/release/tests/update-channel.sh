@@ -1,8 +1,8 @@
 #!/bin/bash
 # Tests of scripts/release/update-channel.py against `tenzro update` itself: a release of stand-in archives is
-# written to a channel, signed with keys made for the run (openssl signs the .tosign files the way cosign
-# sign-blob does: ECDSA P-256 over SHA-256 of the file, DER, base64), sealed, and read by the tenzro binaries
-# given. Every binary must accept the channel; the first is the tree's own and is also tested on the build
+# written to a channel, signed with keys made for the run by the first tenzro given (`tenzro release ml-dsa`
+# and `tenzro release slh-dsa`: a release document takes both signatures, a timestamp ML-DSA-65 alone), and
+# read by the tenzro binaries given. Every binary must accept the channel; the first is the tree's own and is also tested on the build
 # kinds; any further one (a released tenzro) must still find its CPU update in it.
 #   scripts/release/tests/update-channel.sh <tenzro> [<released tenzro> ...]
 set -u
@@ -16,16 +16,24 @@ no() { failn=$((failn+1)); echo "FAIL  $1"; [ -n "${2:-}" ] && echo "$2" | sed '
 case "$(uname -m)" in x86_64) A=x86_64 ;; aarch64) A=aarch64 ;; *) echo "SKIP: $(uname -m)"; exit 0 ;; esac
 NATIVE="$A-linux"
 
-# keys of the run: one for targets, one for timestamp, and the trusted keys file of the clients
-for k in targets timestamp; do
-    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$W/$k.key" 2>/dev/null
-    openssl pkey -in "$W/$k.key" -pubout -out "$W/$k.pub" 2>/dev/null
-done
-sec1() { openssl pkey -pubin -in "$1" -outform DER 2>/dev/null | tail -c 65 | od -An -tx1 | tr -d ' \n'; }
-printf '{"targets":["%s"],"timestamp":["%s"]}\n' "$(sec1 "$W/targets.pub")" "$(sec1 "$W/timestamp.pub")" > "$W/trusted.json"
-sign() { # sign DOC KEY: the cosign-style signature of CHANNEL/DOC.tosign, then seal
-    openssl dgst -sha256 -sign "$W/$2.key" "$W/channel/$1.tosign" | openssl base64 -A > "$W/$1.sig"
-    python3 -I "$PUB" seal --channel "$W/channel" --doc "$1" --public-key "$W/$2.pub" --signature "$W/$1.sig" >/dev/null
+# keys of the run: a release holder's ML-DSA-65 and SLH-DSA keys, the timestamp role's ML-DSA-65 key, and the
+# trusted keys file of the clients
+TZ=$1
+ml_key() { # ml_key NAME: makes NAME.key, prints its public key as a trusted keys file lists it
+    "$TZ" release ml-dsa keygen --out "$W/$1.key" | grep -oE '[0-9a-f]{3904}' | head -1
+}
+slh_key() { # slh_key NAME: the same for an SLH-DSA key
+    "$TZ" release slh-dsa keygen --out "$W/$1.key" | grep -oE '[0-9a-f]{96}' | head -1
+}
+T_ML=$(ml_key targets-ml-dsa); T_SLH=$(slh_key targets-slh-dsa); TS_ML=$(ml_key timestamp)
+printf '{"targets_ml_dsa":["%s"],"targets_slh_dsa":["%s"],"timestamp_ml_dsa":["%s"]}\n' "$T_ML" "$T_SLH" "$TS_ML" > "$W/trusted.json"
+sign() { # sign DOC HOLDER [FILE]: the holder's ML-DSA-65 and SLH-DSA signatures on the document (CHANNEL/DOC.json)
+    "$TZ" release ml-dsa sign --key "$W/$2-ml-dsa.key" --doc "$1" "${3:-$W/channel/$1.json}" >/dev/null &&
+        "$TZ" release slh-dsa sign --key "$W/$2-slh-dsa.key" --doc "$1" "${3:-$W/channel/$1.json}" >/dev/null
+}
+stamp() { # stamp VERSION: a new timestamp for the channel's targets.json, signed by the timestamp key
+    python3 -I "$PUB" timestamp --channel "$W/channel" --version "$1" >/dev/null &&
+        "$TZ" release ml-dsa sign --key "$W/timestamp.key" --doc timestamp "$W/channel/timestamp.json" >/dev/null
 }
 
 # the release: stand-in binaries that answer like tenzro and tenzro-node, packed as the release builds pack them
@@ -65,19 +73,17 @@ for p in "$NATIVE" "$NATIVE-cuda" "$NATIVE-vulkan" "$A-windows" "$A-macos"; do
     [ -d "$W/channel/0.2.2/$p" ] || no "no folder for platform $p"
 done
 [ -f "$W/channel/0.2.2/$A-windows/tenzro-node.exe" ] && ok "a Windows binary keeps its .exe name in the channel" || no "Windows binary path"
-sign targets targets
-[ -f "$W/channel/libraries.tosign" ] && sign libraries targets
-[ -f "$W/channel/libraries.json" ] && ok "the CUDA and Windows libraries are in a libraries document" || no "no libraries document"
-python3 -I "$PUB" timestamp --channel "$W/channel" --version 11 >/dev/null
-sign timestamp timestamp
-[ -f "$W/channel/targets.json" ] && [ -f "$W/channel/timestamp.json" ] && [ ! -e "$W/channel/targets.tosign" ] \
-    && ok "sealed: targets.json and timestamp.json, no bytes to sign left behind" || no "sealing"
+grep -q '"signatures":\[\]' "$W/channel/targets.json" && ok "the channel tool writes targets.json unsigned" || no "targets.json is not unsigned"
+if python3 -I "$PUB" timestamp --channel "$W/channel" --version 11 >/dev/null 2>&1 || [ -e "$W/channel/timestamp.json" ]; then
+    no "a timestamp was made for an unsigned targets document"
+else ok "no timestamp is made for a targets document without its signatures"; fi
+sign targets targets || no "signing targets.json"
+[ -f "$W/channel/libraries.json" ] && sign libraries targets \
+    && ok "the CUDA and Windows libraries are in a libraries document" || no "no libraries document"
+stamp 11
+[ -f "$W/channel/targets.json" ] && [ -f "$W/channel/timestamp.json" ] \
+    && ok "signed: targets.json and timestamp.json" || no "signing"
 
-# a signature by another key is refused before anything is published
-python3 -I "$PUB" targets --dist "$W/dist" --channel "$W/channel2" --release 0.2.2 --version 4 --class C0 --description x >/dev/null
-openssl dgst -sha256 -sign "$W/timestamp.key" "$W/channel2/targets.tosign" | openssl base64 -A > "$W/wrong.sig"
-if python3 -I "$PUB" seal --channel "$W/channel2" --doc targets --public-key "$W/targets.pub" --signature "$W/wrong.sig" >/dev/null 2>&1 \
-    || [ -e "$W/channel2/targets.json" ]; then no "a signature by another key was sealed"; else ok "a signature by another key is refused"; fi
 # a release is written once
 if python3 -I "$PUB" targets --dist "$W/dist" --channel "$W/channel" --release 0.2.2 --version 5 --class C0 --description x >/dev/null 2>&1; then
     no "a release folder was written twice"; else ok "a release folder is written once"; fi
@@ -151,5 +157,50 @@ for old in "$@"; do
     echo "$OUT" | grep -q "C0 update available: 0.2.2" && [ "$NODE" = cpu ] \
         && ok "a released tenzro ($old) still takes its update from the channel" || no "released client $old (node=$NODE)" "$OUT"
 done
+
+# two key holders: a trusted keys file that asks for two release signatures of each scheme takes the channel
+# only once the second holder has added theirs; the timestamp is made again, since it pins targets.json
+S_ML=$(ml_key second-ml-dsa); S_SLH=$(slh_key second-slh-dsa)
+printf '{"targets_ml_dsa":["%s","%s"],"targets_ml_dsa_threshold":2,"targets_slh_dsa":["%s","%s"],"targets_slh_dsa_threshold":2,"timestamp_ml_dsa":["%s"]}\n' \
+    "$T_ML" "$S_ML" "$T_SLH" "$S_SLH" "$TS_ML" > "$W/trusted-2of2.json"
+two() { # two LABEL: check and apply by this tree's tenzro with the two-signature keys file
+    d="$W/c-$1"; install_at "$d/inst" "tenzro-node-linux-$A-cpu-0123456789ab"
+    args=(--channel "$W/channel" --trusted-keys "$W/trusted-2of2.json" --data-dir "$d/data" --install-dir "$d/inst")
+    OUT=$("$NEW" update check "${args[@]}" 2>&1; echo "---"; "$NEW" update apply "${args[@]}" 2>&1)
+    NODE=$(cat "$d/inst/current/bin/tenzro-node" 2>/dev/null | sed -n 's/.*echo "build: \([a-z]*\)".*/\1/p')
+}
+two one-signature
+echo "$OUT" | grep -q "1 valid ML-DSA-65 signature(s) by distinct keys this machine trusts, and its trusted keys file asks for 2" && [ -z "$NODE" ] \
+    && ok "a keys file asking for two release signatures refuses a channel that carries one" \
+    || no "2-of-2, one signature" "$OUT"
+sign targets second; sign libraries second
+sign targets second 2>/dev/null \
+    && no "a key signed the same document twice" || ok "a second signature by the same key is refused"
+stamp 12
+two two-signatures
+echo "$OUT" | grep -q "C0 update available: 0.2.2" && [ "$NODE" = cpu ] \
+    && ok "the same keys file takes the channel once the second holder has signed" \
+    || no "2-of-2, two signatures" "$OUT"
+
+# a change of trusted keys: a machine holding the one-holder file follows 2.root.json, signed by that holder's
+# keys and by the keys it brings in, and keeps it; one signed by the incoming keys alone is refused
+sed 's/^{/{"version":2,/' "$W/trusted-2of2.json" > "$W/next-keys.json"
+rotate() { # rotate LABEL: check by this tree's tenzro, starting from a copy of the one-holder file
+    d="$W/c-$1"; install_at "$d/inst" "tenzro-node-linux-$A-cpu-0123456789ab"; cp "$W/trusted.json" "$d/keys.json"
+    OUT=$("$NEW" update check --channel "$W/channel" --trusted-keys "$d/keys.json" --data-dir "$d/data" \
+        --install-dir "$d/inst" 2>&1)
+}
+python3 -I "$PUB" root --channel "$W/channel" --keys "$W/next-keys.json" >/dev/null
+sign root second "$W/channel/2.root.json"
+rotate root-one-signature
+echo "$OUT" | grep -q "change of trusted keys 2.root.json" \
+    && ! grep -q targets_ml_dsa_threshold "$W/c-root-one-signature/keys.json" \
+    && ok "a change of trusted keys the current release keys did not sign is refused and not kept" \
+    || no "root, incoming keys only" "$OUT"
+sign root targets "$W/channel/2.root.json"
+rotate root-both
+echo "$OUT" | grep -q "C0 update available: 0.2.2" && grep -q '"targets_ml_dsa_threshold":2' "$W/c-root-both/keys.json" \
+    && ok "a change of trusted keys signed by the current keys and the incoming ones is followed and kept" \
+    || no "root, both" "$OUT"
 echo "$pass passed, $failn failed"
 exit "$failn"

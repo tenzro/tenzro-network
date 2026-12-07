@@ -1,11 +1,10 @@
 //! Compact checkpoint certificates.
 //!
-//! A checkpoint certificate carries one composite session signature per
-//! signer. Its compact form keeps the ECDSA halves and replaces the quorum's
-//! ML-DSA halves with one STARK over the committee's session keys (see
-//! [`tenzro_cert_stark`]). The session keys of a compact certificate are of
-//! one scheme, ML-DSA-65 with P-256 or ML-DSA-87 with P-384, and the encoded
-//! proof names it.
+//! A checkpoint certificate carries one ML-DSA session signature per signer.
+//! Its compact form replaces the quorum's signatures with one STARK over the
+//! committee's session keys (see [`tenzro_cert_stark`]); the proof is all
+//! that stands for them. The session keys of a compact certificate are of
+//! one scheme, ML-DSA-65 or ML-DSA-87, and the encoded proof names it.
 //!
 //! The proof has one slot per committee member, in index order. A slot holds
 //! the ML-DSA key of a session certificate of that member from the epoch's
@@ -22,9 +21,7 @@ use tenzro_cert_stark::{CompactProof, Epoch as ProofSetup, Scheme as ProofScheme
 
 use tenzro_finality::checkpoint::{CHECKPOINT_VOTE_DOMAIN, CertificateContext, Checkpoint};
 use tenzro_finality::committee::{SeatSet, ValidatorIndex};
-use tenzro_finality::key::{
-    SignatureScheme, ValidatorPublicKey, message_representative_for, verify_ecdsa_for,
-};
+use tenzro_finality::key::{SignatureScheme, message_representative_for};
 use tenzro_finality::session::SessionBook;
 use tenzro_finality::{Digest, FinalityError, Result};
 
@@ -36,20 +33,17 @@ pub struct CompactCertificate {
     /// Per committee member: the session certificate whose key fills its
     /// slot of the proof, if any.
     pub slots: Vec<Option<Digest>>,
-    /// Per committee member: the ECDSA half of its session signature over
-    /// the checkpoint (P-256 or P-384, by the scheme), if it signed.
-    pub p256: Vec<Option<Vec<u8>>>,
     /// The scheme, the per-slot claims and the STARK
     /// ([`tenzro_cert_stark::CompactProof::encode`]); its first byte names
-    /// the scheme of the slot keys.
+    /// the scheme of the slot keys. A slot with a claim is a signer.
     pub proof: Vec<u8>,
 }
 
-/// The proof system's name for the ML-DSA leg of `scheme`.
+/// The proof system's name for `scheme`.
 fn proof_scheme(scheme: SignatureScheme) -> ProofScheme {
     match scheme {
-        SignatureScheme::MlDsa65P256 => ProofScheme::MlDsa65,
-        SignatureScheme::MlDsa87P384 => ProofScheme::MlDsa87,
+        SignatureScheme::MlDsa65 => ProofScheme::MlDsa65,
+        SignatureScheme::MlDsa87 => ProofScheme::MlDsa87,
     }
 }
 
@@ -60,15 +54,6 @@ pub fn message_prime(checkpoint: &Checkpoint, scheme: SignatureScheme) -> Vec<u8
         message_representative_for(scheme, CHECKPOINT_VOTE_DOMAIN, &checkpoint.digest())
             .expect("vote domain fits a context");
     tenzro_cert_stark::message_prime(&representative, scheme.label()).expect("context fits")
-}
-
-/// Whether `ecdsa` is the ECDSA half of `key`'s session signature over
-/// `checkpoint_digest`: P-256 or P-384, by the key's scheme.
-fn ecdsa_leg_verifies(key: &ValidatorPublicKey, checkpoint_digest: &Digest, ecdsa: &[u8]) -> bool {
-    let scheme = key.scheme();
-    ecdsa.len() == scheme.ecdsa_signature_len()
-        && message_representative_for(scheme, CHECKPOINT_VOTE_DOMAIN, checkpoint_digest)
-            .is_some_and(|rep| verify_ecdsa_for(scheme, &key.p256, &rep, ecdsa))
 }
 
 /// Proof set-ups by their slot keys, the most recent few. Setting up is the
@@ -176,10 +161,9 @@ impl CompactCertificate {
     /// Checks the compact certificate: chain, genesis and epoch match; every
     /// slot's session certificate is in the epoch's bundle and certifies the
     /// member of that slot; the slot keys are of the scheme the proof names;
-    /// the members with a claim carry a quorum of seats; each of them has an
-    /// ECDSA signature over the checkpoint by its session key; and the STARK
-    /// proves an ML-DSA signature by each of those session keys over the
-    /// checkpoint.
+    /// the members with a claim carry a quorum of seats; and the STARK
+    /// proves an ML-DSA signature by each of those members' session keys
+    /// over the checkpoint.
     pub fn verify(&self, ctx: &CertificateContext<'_>, setups: &ProofSetups) -> Result<()> {
         let bad = |why: &str| Err(FinalityError::InvalidCertificate(why.to_string()));
         let cp = &self.checkpoint;
@@ -193,7 +177,7 @@ impl CompactCertificate {
             return bad("checkpoint's height range or state height is malformed");
         }
         let size = ctx.committee.size();
-        if self.slots.len() != size || self.p256.len() != size {
+        if self.slots.len() != size {
             return bad("compact certificate does not have one slot per member");
         }
         let Some(proof) = CompactProof::decode(&self.proof) else {
@@ -216,18 +200,13 @@ impl CompactCertificate {
         if proof_scheme(scheme) != proof.scheme() {
             return bad("the proof names another scheme than its slot keys");
         }
-        let digest = cp.digest();
         let mut seats = SeatSet::new();
         for (i, claim) in claimed.iter().enumerate() {
             if !claim {
                 continue;
             }
-            let (Some(session), Some(sig)) = (&self.slots[i], &self.p256[i]) else {
-                return bad("a signer's slot lacks its session certificate or ECDSA signature");
-            };
-            let (_, cert) = ctx.sessions.get(session).expect("checked by slot_keys");
-            if !ecdsa_leg_verifies(&cert.session_key, &digest, sig) {
-                return bad("an ECDSA signature does not verify under its signer's session key");
+            if self.slots[i].is_none() {
+                return bad("a signer's slot lacks its session certificate");
             }
             seats.insert(
                 i as ValidatorIndex,
@@ -237,14 +216,6 @@ impl CompactCertificate {
         if seats.weight() < ctx.committee.quorum() {
             return bad("signers carry less than a quorum of seats");
         }
-        if self
-            .p256
-            .iter()
-            .zip(&claimed)
-            .any(|(p, c)| p.is_some() && !c)
-        {
-            return bad("an ECDSA signature without a claim");
-        }
         let setup = setups.get(scheme, &keys)?;
         if !setup.verify(&message_prime(cp, scheme), &proof) {
             return bad("the STARK does not prove the signers' ML-DSA signatures");
@@ -252,11 +223,19 @@ impl CompactCertificate {
         Ok(())
     }
 
-    /// The members whose signatures the certificate proves.
+    /// The members whose signatures the certificate's proof claims: none
+    /// when the proof does not decode.
     pub fn signers(&self) -> Vec<ValidatorIndex> {
-        (0..self.p256.len())
-            .filter(|i| self.p256[*i].is_some())
-            .map(|i| i as ValidatorIndex)
-            .collect()
+        CompactProof::decode(&self.proof)
+            .map(|proof| {
+                proof
+                    .claimed()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, claim)| **claim)
+                    .map(|(i, _)| i as ValidatorIndex)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }

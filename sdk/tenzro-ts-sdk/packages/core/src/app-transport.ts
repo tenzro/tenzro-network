@@ -34,7 +34,7 @@ export interface CertificatePublication {
   signed_at: number;
   /** Key id of the signing key: the one the node's access tokens name. */
   kid: string;
-  /** ECDSA P-256 signature (`r || s`, base64url) over the publication. */
+  /** ES256 signature (`r || s`, base64url) over the publication: the node's access-token key, a JWS key of an external format. */
   signature: string;
 }
 

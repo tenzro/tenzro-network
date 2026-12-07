@@ -25,7 +25,6 @@ blake3 = { workspace = true }
 # A committee with software keys and a small committed state, for the tests
 # of crates built on this one. Never enabled by a release build.
 ml-dsa = { workspace = true, optional = true }
-p256 = { workspace = true, optional = true }
 
 # The elliptic-curve crates (through getrandom) and the core types (through
 # uuid) reach the system's random source, which on wasm32 must be the
@@ -38,11 +37,10 @@ uuid = { workspace = true, features = ["js"] }
 default = ["compact"]
 # Compact certificates: one STARK over a quorum's ML-DSA-65 signatures.
 compact = ["dep:tenzro-cert-stark"]
-test-support = ["dep:ml-dsa", "dep:p256"]
+test-support = ["dep:ml-dsa"]
 
 [dev-dependencies]
 ml-dsa = { workspace = true }
-p256 = { workspace = true }
 # The `follow` example reaches a node over HTTP.
 reqwest = { workspace = true }
 tokio = { workspace = true }

@@ -14,7 +14,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tenzro_device_key::HardwareHybridSigner;
+use tenzro_device_key::HardwareAccountSigner;
 use tenzro_mailbox::{DepositRequest, MailboxClient, Terms, mailboxes_in, size_class_for};
 use tenzro_sdk::rpc::RpcClient;
 
@@ -86,9 +86,9 @@ impl Checks {
 }
 
 /// The recipient node's identity key, the one its machine DID derives from.
-fn recipient_signer(namespace: &str) -> Result<HardwareHybridSigner> {
+fn recipient_signer(namespace: &str) -> Result<HardwareAccountSigner> {
     tenzro_device_key::set_label_namespace(namespace)?;
-    Ok(HardwareHybridSigner::open_or_create(
+    Ok(HardwareAccountSigner::open_or_create(
         tenzro_types::did_derivation::MACHINE_KEY_LABEL,
     )?)
 }
@@ -146,7 +146,7 @@ async fn main() -> Result<()> {
             count,
             out,
         } => {
-            let payer = HardwareHybridSigner::open_or_create(&format!("client/{payer_namespace}"))?;
+            let payer = HardwareAccountSigner::open_or_create(&format!("client/{payer_namespace}"))?;
             let escrow_id: [u8; 32] = hex::decode(escrow.trim_start_matches("0x"))?
                 .try_into()
                 .map_err(|_| anyhow!("an escrow id is 32 bytes"))?;

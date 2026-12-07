@@ -1,9 +1,12 @@
-//! WebAuthn / FIDO2 signature verification primitives.
+//! WebAuthn / FIDO2 assertion verification: a passkey as a sign-in factor.
 //!
-//! This module bridges the WebAuthn assertion format produced by platform
-//! authenticators (Apple Secure Enclave, Android StrongBox, Windows Hello /
-//! Pluton, TPM 2.0, YubiKey FIDO2) to the raw P-256 verifier in
-//! [`crate::p256`] and the on-chain `0x100` precompile.
+//! A passkey signs with P-256 only, so it is never Tenzro authority: no
+//! transaction, identity or record is authorised by an assertion. It is the
+//! person's login and unlock device: an assertion proves user presence to a
+//! service, and the authenticator's PRF output derives or unwraps the
+//! person's ML-DSA-65 seed. This module checks the assertion format produced
+//! by platform authenticators against the raw P-256 verifier in
+//! [`crate::p256`].
 //!
 //! # The signed payload
 //!

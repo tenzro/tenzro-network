@@ -1,8 +1,9 @@
 //! A delegated agent's terms and the check every one of its actions passes.
 //!
-//! A human controller approves the terms once with a passkey. Within them the
+//! A controller approves the terms once with its ML-DSA-65 key (a person
+//! unlocks theirs with a passkey). Within them the
 //! agent acts with no further approval; outside them it cannot act at all.
-//! The same check runs on the serving node if s.envelope.len() > 4096efore it signs an action and in
+//! The same check runs on the serving node before it signs an action and in
 //! the VM when the action executes, and the VM's verdict is the one that
 //! counts.
 
@@ -10,14 +11,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Domain of the terms hash.
-const TERMS_DOMAIN: &[u8] = b"tenzro/delegate-agent/terms";
+const TERMS_DOMAIN: &[u8] = b"tenzro/delegate-agent/terms/v2";
 
 /// Domain of a custody challenge digest. The chain id follows it, so an
 /// approval signed on one network is refused on every other.
-pub const CUSTODY_DOMAIN: &[u8] = b"tenzro/custody-challenge/v2";
+pub const CUSTODY_DOMAIN: &[u8] = b"tenzro/custody-challenge/v3";
 
 /// Domain of an agent action a serving node signs.
-const ACTION_DOMAIN: &[u8] = b"tenzro/agent-action/v1";
+const ACTION_DOMAIN: &[u8] = b"tenzro/agent-action/v2";
 
 /// Custody operation tag for creating an agent.
 pub const OP_DELEGATE_AGENT: &[u8] = b"delegate_agent";
@@ -96,16 +97,16 @@ pub struct TermsScope {
     #[serde(default)]
     pub allowed_hours_utc: Option<[u8; 2]>,
     /// An action moving more than this, micro-units of account, needs the
-    /// controller's passkey
+    /// controller's
     /// approval of that one action. Absent means none does.
     #[serde(default)]
     pub step_up_above: Option<String>,
-    /// The first payment to a counterparty needs the controller's passkey
+    /// The first payment to a counterparty needs the controller's
     /// approval of that one action.
     #[serde(default)]
     pub step_up_new_counterparty: bool,
     /// An action whose arguments derive from untrusted input needs the
-    /// controller's passkey approval when it moves more than this, micro-units
+    /// controller's approval when it moves more than this, micro-units
     /// of account, or
     /// pays a counterparty the agent has not paid before. Absent means any
     /// value it moves.
@@ -371,9 +372,9 @@ pub struct ServingNode {
     pub machine_did: String,
     /// The identity that operates the node.
     pub operator_did: String,
-    /// The node's key for this agent: P-256 `x || y`, hex.
+    /// The node's key for this agent: ML-DSA-65, 1952 bytes, hex.
     #[serde(default)]
-    pub dpop_public_key: String,
+    pub node_public_key: String,
     /// RFC 7638 thumbprint of that key, base64url.
     #[serde(default)]
     pub dpop_jkt: String,
@@ -479,8 +480,8 @@ impl BrokeredCredential {
 /// and the nodes that serve it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTerms {
-    /// The root: a human (passkey) or an autonomous machine (TPM or Secure
-    /// Enclave key) DID.
+    /// The root: a human or an autonomous machine DID, each derived from
+    /// its ML-DSA-65 key.
     pub controller_did: String,
     /// The agent's name, unique under the controller.
     pub agent_name: String,
@@ -630,7 +631,7 @@ impl AgentTerms {
         for n in &self.serving_nodes {
             put(&mut h, n.machine_did.as_bytes());
             put(&mut h, n.operator_did.as_bytes());
-            put(&mut h, n.dpop_public_key.as_bytes());
+            put(&mut h, n.node_public_key.as_bytes());
             put(&mut h, n.dpop_jkt.as_bytes());
             put(&mut h, n.key_certification.as_bytes());
         }
@@ -772,13 +773,15 @@ impl AgentTerms {
     }
 }
 
-/// What an agent's authority is rooted in: a person's passkey or a
-/// machine's TPM or Secure Enclave key.
+/// What an agent's authority is rooted in: a person's ML-DSA-65 key (which
+/// their passkey unlocks) or a machine's ML-DSA-65 key (held in or sealed to
+/// its TPM or Secure Enclave).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RootKind {
-    /// A human identity, `did:tenzro:human:{id}`, derived from its passkey.
-    Passkey,
+    /// A human identity, `did:tenzro:human:{id}`, derived from the person's
+    /// ML-DSA-65 key.
+    Human,
     /// An autonomous machine identity, `did:tenzro:machine:{id}`, derived from
     /// its hardware key and registered on chain.
     Machine,
@@ -791,7 +794,7 @@ impl RootKind {
     pub fn of(controller_did: &str) -> Option<Self> {
         let rest = controller_did.strip_prefix("did:tenzro:")?;
         let (kind, id) = if let Some(id) = rest.strip_prefix("human:") {
-            (Self::Passkey, id)
+            (Self::Human, id)
         } else {
             let id = rest.strip_prefix("machine:")?;
             (Self::Machine, id)
@@ -834,7 +837,7 @@ pub fn agent_wallet(agent_did: &str) -> [u8; 32] {
     wallet
 }
 
-/// The digest a passkey signs to authorize one custody change on the network
+/// The digest a root's key signs to authorize one custody change on the network
 /// `chain_id`.
 pub fn custody_challenge_digest(
     chain_id: u64,
@@ -859,44 +862,38 @@ pub fn custody_challenge_digest(
 /// The root's approval of one custody operation (terms, a step-up, a
 /// governance change), carried on chain so every validator re-checks it: the
 /// key the root's DID derives from signed the custody challenge for exactly
-/// that operation. A passkey signs it as a WebAuthn assertion; a machine's
-/// TPM or Secure Enclave key signs it in raw form, with the ML-DSA-65 leg
-/// once the machine has one enrolled. Both legs sign the composite
-/// representative of the challenge digest under the account-owner context.
+/// that operation. The signature is ML-DSA-65 over the challenge digest under
+/// the account-owner context, with the SLH-DSA leg when the root has enrolled
+/// an SLH-DSA key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTermsApproval {
     /// The account the challenge named.
     pub account: Vec<u8>,
     /// The challenge nonce.
     pub nonce: [u8; 16],
-    /// The root's P-256 key, `x || y`.
+    /// The root's ML-DSA-65 key, 1952 bytes.
     pub root_public_key: Vec<u8>,
     /// The root's signature.
-    pub signature: crate::account_signature::CompositeSignature,
+    pub signature: crate::account_signature::AccountSignature,
 }
 
 impl AgentTermsApproval {
     /// Refuse an approval whose parts exceed what any root produces.
     pub fn check_bounds(&self) -> Result<(), &'static str> {
-        use crate::account_signature::ClassicalProof;
-        if self.account.len() > 64 || self.root_public_key.len() != 64 {
+        if self.account.len() > 64
+            || self.root_public_key.len() != crate::account_signature::ML_DSA_65_PUBLIC_KEY_LEN
+        {
             return Err(
-                "a root approval names an account of at most 64 bytes and a 64-byte P-256 key",
+                "a root approval names an account of at most 64 bytes and a 1952-byte ML-DSA-65 key",
             );
         }
-        let classical = match &self.signature.classical {
-            ClassicalProof::Raw { signature } => signature.len() <= 72,
-            ClassicalProof::WebAuthn {
-                authenticator_data,
-                client_data_json,
-                signature,
-            } => {
-                authenticator_data.len() <= 1024
-                    && client_data_json.len() <= 4096
-                    && signature.len() <= 72
-            }
-        };
-        if !classical || self.signature.pq.as_ref().is_some_and(|pq| pq.len() > 4096) {
+        if self.signature.ml_dsa.len() > 3309
+            || self
+                .signature
+                .slh_dsa
+                .as_ref()
+                .is_some_and(|s| s.len() > 16224)
+        {
             return Err("a root approval exceeds its size bounds");
         }
         Ok(())
@@ -1005,7 +1002,7 @@ pub struct AgentAction {
     /// node sets it and signs it.
     #[serde(default)]
     pub tainted: bool,
-    /// The controller's passkey approval of this one action
+    /// The controller's approval of this one action
     /// ([`OP_AGENT_STEP_UP`] over [`AgentAction::digest`]), when the terms
     /// hold it for step-up. Not part of the digest it signs.
     #[serde(default)]
@@ -2051,7 +2048,7 @@ mod root_ballot_vector {
             custody_challenge_digest(13380, &[0x11; 32], OP_ROOT_BALLOT, &target, &[5; 16]);
         assert_eq!(
             hex::encode(digest),
-            "cb7ff4bed1bbc009122add80adb1a59663fa621e7234251e9017c53f8bbb0192"
+            "abd80d4f82e156035c7fb34ff7eb4709bceaa3df026d5f354900bcbaad11d4f1"
         );
         assert_ne!(
             custody_challenge_digest(1337, &[0x11; 32], OP_ROOT_BALLOT, &target, &[5; 16]),

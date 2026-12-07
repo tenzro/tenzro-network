@@ -10,9 +10,9 @@ pseudorandom output from an input message along with a proof that the output
 was computed correctly. Anyone with the matching public key can verify the
 proof. Without the secret key, the output is unpredictable.
 
-Tenzro's VRF is byte-compatible with Ed25519 validator identity keys, which
-means every validator can already generate VRF proofs without provisioning a
-new key.
+Tenzro's VRF (RFC 9381, Edwards25519) uses a dedicated VRF key per validator, derived
+from its hardware apart from its node key and registered with a proof. The key format is
+Ed25519-compatible; it is not an authority key.
 
 ## Use cases
 
@@ -67,7 +67,7 @@ pub fn proof_to_hash(proof: &[u8; 80]) -> [u8; 64]
 **Key features:**
 - Low-order-key rejection (per RFC 9381 §5.4.1.1)
 - Canonical-scalar rejection (rejects non-canonical scalars)
-- Ed25519-key-compatible (reuses validator keys)
+- Ed25519-format VRF key, registered per validator
 - 80-byte proofs, 64-byte deterministic outputs
 
 ## Precompile (0x1007)
@@ -140,7 +140,7 @@ mint nonces) this is fine.
 | Feature | Chainlink VRF v2.5 | Tenzro VRF |
 |---------|--------------------|-----------|
 | Ciphersuite | secp256k1 (Schnorr-style) | Edwards25519 (RFC 9381) |
-| Key source | Chainlink coordinator | Any Ed25519 keypair |
+| Key source | Chainlink coordinator | The validator's registered VRF key |
 | Verification latency | Cross-chain callback | Single-tx on Tenzro |
 | Cost (Ethereum L1) | ~0.25 LINK + gas | n/a |
 | Cost (Tenzro) | n/a | 50k + 3/byte gas |

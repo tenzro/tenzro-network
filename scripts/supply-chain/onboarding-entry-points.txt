@@ -18,6 +18,7 @@ node-flag --accept-non-commercial applied after the start gate; starts, register
 node-flag --admin applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --allow-inbound applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --allow-uid applied after the start gate; starts, registers, stakes or serves nothing before it
+node-flag --assertion a flag of `tpm grant-install`: the file holding the operator passkey's assertion; a grant is installed only when that assertion verifies
 node-flag --authenticator-data applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --boot-nodes isolated mode (empty value) dials no one; applied after the start gate
 node-flag --busy-retries applied after the start gate; starts, registers, stakes or serves nothing before it
@@ -30,8 +31,10 @@ node-flag --config config file; deny_unknown_fields, holds no identity or hardwa
 node-flag --consensus-key-scheme applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --credential-id applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --data-dir applied after the start gate; starts, registers, stakes or serves nothing before it
+node-flag --derived a flag of `tpm enrol-client` and `tpm clients add`: also lets the enrolled client use keys derived from the provider's root (validator, VRF, sealing, access-token); it edits the provider's own file, and the client still needs the operator passkey's grant to use any key
 node-flag --dest applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --dev developer chain: parsed after the start gate, same refusal on a machine with no hardware key; started by `tenzro dev`, which refuses first
+node-flag --dir a path: the directory `volume measure` measures, or the device-key directory a `tpm keys-*` command reads or writes; it starts no node and the blobs open only inside this machine's TPM or Secure Enclave
 node-flag --discard a flag of `registry-undo`: removes the unreadable undo records from this machine's own stopped store; see the subcommand for what that can leave behind. It starts no node and signs nothing
 node-flag --external-mcp-addr applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --external-rpc-addr applied after the start gate; starts, registers, stakes or serves nothing before it
@@ -41,6 +44,7 @@ node-flag --fund developer-chain genesis funding; only with --dev, after the sta
 node-flag --genesis genesis file; applied after the start gate
 node-flag --genesis-hash applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --handover-program applied after the start gate; starts, registers, stakes or serves nothing before it
+node-flag --iroh-bind-port the UDP port the iroh endpoint binds, read while the config is assembled; it sets a port and nothing else, and the hardware identity check runs before anything binds it
 node-flag --json applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --key-holder applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --kyc-asset applied after the start gate; starts, registers, stakes or serves nothing before it
@@ -53,28 +57,36 @@ node-flag --mcp-addr applied after the start gate; starts, registers, stakes or 
 node-flag --no-state-sync applied after the start gate: the node does not restore a snapshot by default and executes blocks itself, from its own chain tip when it has one and from genesis otherwise; a snapshot peer named with --state-sync-from is still used. It registers and serves nothing before the gate
 node-flag --not-after-ms applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --on-demand-ceiling-gb applied after the start gate; starts, registers, stakes or serves nothing before it
+node-flag --one-device a flag of `tpm clients add`: accept a single passkey for a new label; it lowers the operator's recovery cover, not the passkey requirement, and edits the provider's own file
 node-flag --out applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --page applied after the start gate; starts, registers, stakes or serves nothing before it
+node-flag --passkey-public-key a flag of the passkey commands (`tpm grant-request`, `tpm enrol-client`, `tpm clients remove`): names a passkey by its public key; public data only, nothing is granted by naming it
 node-flag --preset applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --proof applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --proof-from applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --provider applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --rate-mb applied after the start gate; starts, registers, stakes or serves nothing before it
+node-flag --reads a flag of `volume measure`: how many random chunk reads to time; the measurement only proposes storage classes, the network believes what its probes measure
 node-flag --recovery-check applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --recovery-confirm applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --recovery-digest applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --recovery-manifest applied after the start gate; starts, registers, stakes or serves nothing before it
+node-flag --registration a flag of `tpm clients add`: the passkey registrations the passkeys gave when they were created; public keys and attestations, enrolled only in the provider's own file
 node-flag --relay-listen applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --relay-udp-port applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --relay-url applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --release-publisher applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --remove-admin applied after the start gate; starts, registers, stakes or serves nothing before it
+node-flag --replace-store applied after the start gate: moves the chain-state directory aside (nothing is deleted) so the node restores from peers; it changes no identity, wallet, role, stake or grant
 node-flag --request-timeout-secs applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --reserve-gb applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --resident-ceiling-gb applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --roles which roles to serve; applied after the start gate
+node-flag --roots a flag of `tpm check`: PEM files of TPM manufacturer roots to grade the endorsement against; changes the report, admits nothing
+node-flag --rp-id a flag of `tpm enrol` and `tpm enrol-client`: the relying-party id of the operator's passkey; public data, and a grant still needs that passkey's assertion
 node-flag --rpc-addr applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --rpc-url applied after the start gate; starts, registers, stakes or serves nothing before it
+node-flag --sample-mib a flag of `volume measure`: the scratch file size in MiB; the measurement only proposes storage classes
 node-flag --show applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --signature applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --snapshot applied after the start gate; starts, registers, stakes or serves nothing before it
@@ -88,47 +100,69 @@ node-flag --territory-mode applied after the start gate; starts, registers, stak
 node-flag --tier applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --token-ttl-secs applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --tpm-key-holder the delegated-TPM root: the node signs through another machine's TPM under an operator passkey grant; start fails without a valid grant
+node-flag --tpm-key-holder-wait how long a delegated node waits for the key holder's grant before the start gate; it waits only, the grant still needs the operator passkey's assertion and the gate still runs after it
 node-flag --tpm-label the key label of the delegated-TPM root; needs --tpm-key-holder
 node-flag --trusted-proxy applied after the start gate; starts, registers, stakes or serves nothing before it
+node-flag --uplink-mbps a flag of `volume measure`: this machine's stated uplink in megabits per second; the measurement only proposes storage classes
 node-flag --valid-hours applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --validator-self-stake self-registration as a validator; applied after the start gate, signs with the hardware keys
+node-flag --version a flag of `identity-key`: which key version to derive from this machine's TPM or Secure Enclave root; nothing is written
 node-flag --web-addr applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --worker-threads applied after the start gate; starts, registers, stakes or serves nothing before it
 node-flag --yes a flag of `registry-undo`: confirms the removal that --discard asks for; without --discard it does nothing
 
 # --- tenzro-node subcommands ---
 node-sub access administers who may use a node; the node checks the caller
+node-sub add `tpm clients add`: enrols operator passkeys for a key label in the provider's own file; public keys only, starts no node, signs nothing
 node-sub backup copies the local store; starts or registers nothing
+node-sub check `tpm check`: attests this machine's TPM as admission does and prints a report; read-only, admits nothing
 node-sub clear credentials clear; removes a credential
+node-sub clients `tpm clients`: list, add or remove the operator passkeys the provider serves; edits the provider's own file, signs nothing
 node-sub credentials stores upstream credentials in the data directory
+node-sub delete-handle `tpm delete-handle`: deletes one stale identity key of this node's own after the operator types the handle; the storage root, the attestation key and the running identity are refused
 node-sub doctor reachability report; read-only except --allow-inbound, a host firewall rule
+node-sub enrol `tpm enrol`: asks the key holder to enrol this machine at the provider for a label; the grant that follows needs the operator passkey's assertion
+node-sub enrol-client `tpm enrol-client`: enrols one more machine's operator passkey with the provider file; public keys only, signs nothing
 node-sub graceful-exit RPC client of a running node (a node past the start gate)
 node-sub grant-install installs a grant only with the operator passkey's assertion
 node-sub grant-request prints the challenge an operator passkey must sign; nothing is granted
+node-sub handles `tpm handles`: lists the persistent TPM handles this node made; read-only
 node-sub hardware reports what this binary can use on this machine; read-only
+node-sub identity-key derives the node's identity key at a version from this machine's TPM or Secure Enclave root and prints its public part; refuses on a machine with none, writes nothing
 node-sub init prints this machine's validator entry from its hardware keys (from_local_hardware); refuses on a machine with none
 node-sub key-holder carries a delegated node's signing requests to the provider; signs nothing itself
+node-sub keys-backup `tpm keys-backup`: writes the device-key blobs into one backup file and reads it back; the blobs open only inside this machine's TPM or Secure Enclave, so the file is ciphertext elsewhere
+node-sub keys-restore `tpm keys-restore`: puts back blobs the device-key directory lacks, refusing one that is there with other content; they open only inside this machine's hardware
+node-sub keys-verify `tpm keys-verify`: compares a backup file with the device-key directory; read-only
+node-sub list `tpm clients list`: the enrolled clients; read-only
+node-sub measure `volume measure`: times reads on a volume and prints the storage classes it qualifies for; starts nothing, the network believes what its probes measure
 node-sub prover-inputs prints inputs for a prover run; read-only
 node-sub provision creates the three persistent TPM keys; the hardware root itself
 node-sub registry-undo runs with the node stopped, before any start gate, and starts no node and holds no key: it lists the validator registry's undo records in this machine's own store and, with --discard --yes, removes the unreadable ones (with --force the readable ones too). The undo records are what put the registry back at the next start when a block's registry change never committed, so removing them can leave such a change, a registration included, in this machine's registry. That is this machine's view only: no other node reads it, blocks are imported only under a certificate the committee on chain signed, and a validator whose registry differs from the chain's signs checkpoints no quorum joins. It is not a way to act without a hardware-rooted identity; the node still passes the start gate before it uses the store
 node-sub remote-check asks the provider to sign through the key holder; read-only proof
+node-sub remove `tpm clients remove`: removes an operator passkey from the provider's own file; signs nothing
 node-sub restore verifies and restores a store snapshot; starts or registers nothing
 node-sub serve a provider serving its own TPM to delegated nodes; needs that TPM
 node-sub set credentials set; stores a credential
 node-sub status credentials status or tpm status; read-only
 node-sub tpm TPM subcommands; each listed on its own
 node-sub validator-entry prints this machine's genesis entry from its hardware keys; refuses on a machine with none
+node-sub volume `volume`: a volume this machine offers for storage; its one action, `measure`, is read-only
 
 # --- environment variables read by non-test code ---
 env TENZRO_AGENT_TOKEN a token the SDK presents; issued by the node
 env TENZRO_ALLOW_VOICE_CLONING speech policy; not identity
+env TENZRO_APP_ID the bundle id of the app that carries the node: its device-key blobs sit in a directory of their own; a path choice, the key still has to open in the TPM or Secure Enclave
 env TENZRO_BATCH_DRAFT_N tuning or path setting; does not touch identity, wallet, role, stake or grant
 env TENZRO_BATCH_SPECULATION tuning or path setting; does not touch identity, wallet, role, stake or grant
 env TENZRO_BEARER_JWT a token the CLI/SDK presents; issued by the node after a passkey or hardware proof
 env TENZRO_BOOT_NODES boot identities appended to --boot-nodes; applied after the start gate
+env TENZRO_CONTROL_OPEN the section the Control app opens on; display only
+env TENZRO_CONTROL_SOCKET where the CLI and the Control app find the local helper's socket: a path on this machine, no key material; the helper acts only for a machine that passed the start gate
 env TENZRO_DATA_DIR data directory; the setup identity step no longer depends on it (SCOPED_IDENTITY_NEEDS_RPC)
 env TENZRO_DEBUG_ONBOARDING prints the CLI's status lookups to stderr; changes no decision
 env TENZRO_DEVICE_KEY_DIR where TPM-wrapped key blobs live; the key still has to open in the TPM or Secure Enclave
+env TENZRO_DEVICE_PAGE_URL the page where devices are bound and removed. The CLI relays public keys and signatures only, and the node checks the registration against its own relying-party id before it creates anything, so another page gets nothing a hand-made request would not
 env TENZRO_DPOP_PROOF a proof presented with that token
 env TENZRO_GPU_LAYERS tuning or path setting; does not touch identity, wallet, role, stake or grant
 env TENZRO_GROUND_MARGIN_GB tuning or path setting; does not touch identity, wallet, role, stake or grant
@@ -138,6 +172,7 @@ env TENZRO_JOIN_LINK the link the CLI's join message shows; wording only
 env TENZRO_JOIN_STATUS_STUB a fixed application status for the CLI's join message in place of the website's answer. The status only words the message; whether a stake command goes through is decided by the balance on chain, and the chain refuses an unfunded stake
 env TENZRO_JOIN_STATUS_URL where the CLI reads the application status from; see TENZRO_JOIN_STATUS_STUB for what the status can and cannot do
 env TENZRO_KV_CACHE_TYPE tuning or path setting; does not touch identity, wallet, role, stake or grant
+env TENZRO_MAILBOX_DIR the directory the mailbox service keeps its messages and records in (--data-dir); a path setting, it does not touch identity, wallet, role, stake or grant
 env TENZRO_MAX_CONTEXT tuning or path setting; does not touch identity, wallet, role, stake or grant
 env TENZRO_MCP_AUTH tiered or full; can only raise the MCP edge to full authentication
 env TENZRO_MODELS_DIR tuning or path setting; does not touch identity, wallet, role, stake or grant
@@ -159,6 +194,7 @@ env TENZRO_SWIFTC build-time Swift compiler path for the Secure Enclave shim
 env TENZRO_TIER tuning or path setting; does not touch identity, wallet, role, stake or grant
 env TENZRO_TOOL_GRAMMAR tuning or path setting; does not touch identity, wallet, role, stake or grant
 env TENZRO_TPM_KEY_HOLDER --tpm-key-holder; the delegated-TPM root, see the flag
+env TENZRO_TPM_KEY_HOLDER_WAIT --tpm-key-holder-wait; how long a delegated node waits for the key holder's grant. It waits only: the grant still needs the operator passkey's assertion
 env TENZRO_TPM_LABEL --tpm-label; see the flag
 env TENZRO_UPDATE_CHANNEL where releases and notices are read from. A release is installed, and a notice shown, only when the release keys this machine trusts signed it, wherever it was read from
 env TENZRO_UPDATE_NOTICES whether the CLI shows the update banner

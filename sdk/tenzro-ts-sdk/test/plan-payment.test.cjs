@@ -5,20 +5,18 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const sdk = require("../dist/index.js");
 
-const P256_PK = new Uint8Array(64).fill(7);
-const P256_SIG = new Uint8Array(64).fill(1);
-const PQ_SIG = new Uint8Array(3309).fill(2);
+const ML_DSA_PK = new Uint8Array(1952).fill(7);
+const ML_DSA_SIG = new Uint8Array(3309).fill(1);
 
-// A hardware signer stand-in: the P-256 key names the account, and both
-// composite legs come back from one call.
+// A hardware signer stand-in: the ML-DSA-65 key names the account and signs.
 function fakeSigner() {
   const calls = [];
   return {
     calls,
-    p256PublicKey: () => P256_PK,
-    signComposite: async (m) => {
+    mlDsaPublicKey: () => ML_DSA_PK,
+    signAccount: async (m) => {
       calls.push(m);
-      return [P256_SIG, PQ_SIG];
+      return { mlDsa: ML_DSA_SIG };
     },
   };
 }
@@ -95,11 +93,8 @@ test("signPlanPayment wraps the signed open transaction and submits nothing", as
   assert.deepEqual(tx.transaction.tx_type, { SettlementPlan: { op: { open: plan } } });
   assert.equal(tx.transaction.chain_id, 0x539);
   assert.equal(tx.transaction.nonce, 3);
-  assert.equal(tx.public_key, Buffer.from(P256_PK).toString("hex"));
-  assert.deepEqual(tx.signature, {
-    classical: { form: "raw", signature: Buffer.from(P256_SIG).toString("hex") },
-    pq: Buffer.from(PQ_SIG).toString("hex"),
-  });
+  assert.equal(tx.public_key, Buffer.from(ML_DSA_PK).toString("hex"));
+  assert.deepEqual(tx.signature, { ml_dsa: Buffer.from(ML_DSA_SIG).toString("hex") });
   assert.equal(signer.calls.length, 1);
 
   assert.deepEqual(JSON.parse(Buffer.from(header, "base64").toString("utf8")), payload);

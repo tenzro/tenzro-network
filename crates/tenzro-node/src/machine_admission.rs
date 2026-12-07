@@ -56,7 +56,7 @@ pub(crate) async fn register_autonomous(
         .ok_or_else(|| refused("Identity registry not initialized"))?;
 
     let signer = Arc::new(
-        tenzro_device_key::HardwareHybridSigner::open_or_create(MACHINE_WALLET_KEY_LABEL).map_err(
+        tenzro_device_key::HardwareAccountSigner::open_or_create(MACHINE_WALLET_KEY_LABEL).map_err(
             |e| {
                 refused(format!(
                     "This machine cannot bind a wallet to its own hardware key: {e}"
@@ -64,16 +64,16 @@ pub(crate) async fn register_autonomous(
             },
         )?,
     );
-    let machine_p256 = {
-        use tenzro_crypto::HybridSigner as _;
-        signer.public_key().p256.clone()
+    let machine_key = {
+        use tenzro_crypto::AccountSigner as _;
+        signer.public_key().ml_dsa.clone()
     };
-    if params.get("public_key").is_some() && public_key_bytes != machine_p256 {
+    if params.get("public_key").is_some() && public_key_bytes != machine_key {
         return Err(JsonRpcError {
             code: -32602,
-            message: "An autonomous machine identity binds to this machine's own hardware \
-                      P-256 key (TPM or Secure Enclave). Remove `public_key`, or supply \
-                      that key's public half (x || y)."
+            message: "An autonomous machine identity binds to this machine's own ML-DSA-65 \
+                      key (held in or sealed to its TPM or Secure Enclave). Remove \
+                      `public_key`, or supply that key."
                 .to_string(),
             data: None,
         });
@@ -93,8 +93,7 @@ pub(crate) async fn register_autonomous(
     let binding = tenzro_identity::WalletBinding {
         wallet_id: wallet.wallet_id.to_string(),
         address: tenzro_types::primitives::Address::new(addr_bytes),
-        public_key: wallet.public_key.p256.clone(),
-        pq_verifying_key: wallet.public_key.pq.clone().unwrap_or_default(),
+        public_key: wallet.public_key.clone(),
     };
 
     if let Some(bound) = crate::rpc::chain_state_of(node)
@@ -102,7 +101,7 @@ pub(crate) async fn register_autonomous(
     {
         return Err(refused(already_bound(&bound)));
     }
-    let (did_string, mut attestation) = attest(&binding.public_key).await?;
+    let (did_string, mut attestation) = attest(&binding.public_key.ml_dsa).await?;
     let roots_pem = crate::rpc::chain_state_of(node)
         .map(|chain| tenzro_vm::native::read_endorsement_roots(&chain))
         .unwrap_or_default();
@@ -133,19 +132,15 @@ pub(crate) async fn register_autonomous(
         &pending.identity,
         identity_type,
         tenzro_types::identity::RegistrationProof::TpmQuote {
-            signature: tenzro_types::account_signature::CompositeSignature::classical(
-                tenzro_types::account_signature::ClassicalProof::Raw {
-                    signature: Vec::new(),
-                },
-            ),
+            signature: tenzro_crypto::AccountSignature::new(Vec::new()),
         },
     );
     let statement = tenzro_types::identity::registration_statement(&unsigned);
     let signature = {
-        use tenzro_crypto::HybridSigner as _;
+        use tenzro_crypto::AccountSigner as _;
         signer
             .sign(
-                tenzro_crypto::composite::SignatureContext::IdentityRegistration,
+                tenzro_crypto::account_signature::SignatureContext::IdentityRegistration,
                 &statement,
             )
             .map_err(|e| refused(format!("signing the machine registration: {e}")))?

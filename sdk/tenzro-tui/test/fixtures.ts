@@ -48,7 +48,6 @@ export function healthy(): Snapshot {
       {
         address: "5BZQKYYVG7TC43oWX2ktBktWCkzp8M5KYqNRXvXPefLs",
         ml_dsa_pubkey: "",
-        p256_pubkey: "",
         node_key: "",
         withdrawal_address: "",
         self_stake: "1000000000000000000000000",

@@ -1,5 +1,9 @@
 //! Hardware proof that a signing key lives in a TPM.
 //!
+//! A certification is attestation evidence in the TPM's own format, signed
+//! by the attestation key's ECDSA P-256. It says where a key lives; it is
+//! never a Tenzro authority signature.
+//!
 //! `TPM2_Certify` has the TPM's restricted attestation key sign a
 //! `TPMS_ATTEST` naming the certified key. A restricted key refuses to sign
 //! anything that starts with `TPM_GENERATED_VALUE`, so a verifying

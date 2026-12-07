@@ -2,11 +2,11 @@ import type { RpcClient } from "./rpc";
 import { readQuantity } from "./rpc";
 import { parseExact } from "./exact-json";
 import {
-  HybridSigner,
+  AccountSigner,
   TRANSACTION_SIGNATURE_CONTEXT,
   accountAddress,
-  compositeMessageRepresentative,
-  compositeSignatureJson,
+  accountSignatureJson,
+  messageRepresentative,
 } from "./wallet";
 
 /**
@@ -16,7 +16,7 @@ import {
  * A {@link TypedTransaction} names its kind and carries the variant's
  * fields as JSON. {@link TypedTxClient.send} fills in the envelope, asks the
  * node for the signing payload, checks that the payload is the transaction it
- * asked for, signs the digest with the caller's hybrid key and submits it.
+ * asked for, signs the digest with the caller's ML-DSA-65 key and submits it.
  * The node never signs: it only encodes, and an encoding that does not match
  * what the caller built is refused before anything is signed.
  */
@@ -121,9 +121,9 @@ export interface TypedTransaction {
   /** Hex recipient field of the envelope; the system address when unset. */
   to?: string;
   /**
-   * Hex sender account (20 or 32 bytes): a passkey account whose keystore on
-   * chain links the signer's passkey, such as the account every device of a
-   * wallet acts for. By default the account the signer's P-256 key names.
+   * Hex sender account (20 or 32 bytes): an account whose keystore on chain
+   * holds the signer's ML-DSA-65 key, such as the account every device of a
+   * wallet acts for. By default the account the signer's key names.
    */
   from?: string;
   gasLimit?: number;
@@ -185,10 +185,10 @@ export interface SignedTransactionJson {
     valid_until: number;
     memo: null;
   };
-  /** The signer's P-256 key `x || y`, hex. */
+  /** The signer's ML-DSA-65 key (1952 bytes), hex. */
   public_key: string;
-  /** The composite signature: the P-256 leg (raw or a passkey's WebAuthn form), plus the ML-DSA-65 leg when enrolled. */
-  signature: ReturnType<typeof compositeSignatureJson>;
+  /** The account signature: the ML-DSA-65 signature, plus the SLH-DSA leg when the key has one. */
+  signature: ReturnType<typeof accountSignatureJson>;
 }
 
 /** The envelope fields of one signing. */
@@ -303,7 +303,7 @@ export class TypedTxClient {
   constructor(private rpc: RpcClient) {}
 
   /** Sign `tx` with `signer` and submit it; returns `tenzro_sendRawTransaction`'s answer. */
-  async send(signer: HybridSigner, tx: TypedTransaction): Promise<unknown> {
+  async send(signer: AccountSigner, tx: TypedTransaction): Promise<unknown> {
     return this.sendVia("tenzro_sendRawTransaction", signer, tx);
   }
 
@@ -312,12 +312,12 @@ export class TypedTxClient {
    * params `tenzro_sendRawTransaction` takes (`tenzro_revokeIdentity` for a
    * `RevokeIdentity` transaction).
    */
-  async sendVia(method: string, signer: HybridSigner, tx: TypedTransaction): Promise<unknown> {
-    const { request, publicKey, signature, pqSignature } = await this.signParts(signer, tx);
+  async sendVia(method: string, signer: AccountSigner, tx: TypedTransaction): Promise<unknown> {
+    const { request, publicKey, legs } = await this.signParts(signer, tx);
     return this.rpc.call(method, {
       ...request,
       public_key: hex(publicKey),
-      signature: compositeSignatureJson(signature, pqSignature),
+      signature: accountSignatureJson(legs),
     });
   }
 
@@ -326,8 +326,8 @@ export class TypedTxClient {
    * transaction in the network's JSON form, for a party that submits it
    * later (an x402 `plan` payment carries one; see `planPaymentPayload`).
    */
-  async sign(signer: HybridSigner, tx: TypedTransaction): Promise<SignedTransactionJson> {
-    const { env, type, publicKey, signature, pqSignature } = await this.signParts(signer, tx);
+  async sign(signer: AccountSigner, tx: TypedTransaction): Promise<SignedTransactionJson> {
+    const { env, type, publicKey, legs } = await this.signParts(signer, tx);
     return {
       transaction: {
         chain_id: env.chainId,
@@ -342,7 +342,7 @@ export class TypedTxClient {
         memo: null,
       },
       public_key: hex(publicKey),
-      signature: compositeSignatureJson(signature, pqSignature),
+      signature: accountSignatureJson(legs),
     };
   }
 
@@ -358,12 +358,12 @@ export class TypedTxClient {
     return { request, digest: hex(digest) };
   }
 
-  private async signParts(signer: HybridSigner, tx: TypedTransaction) {
-    const publicKey = signer.p256PublicKey();
+  private async signParts(signer: AccountSigner, tx: TypedTransaction) {
+    const publicKey = signer.mlDsaPublicKey();
     const { env, type, request, digest } = await this.prepareParts(tx, publicKey);
-    const mPrime = await compositeMessageRepresentative(TRANSACTION_SIGNATURE_CONTEXT, digest);
-    const [signature, pqSignature] = await signer.signComposite(mPrime);
-    return { env, type, request, publicKey, signature, pqSignature };
+    const mPrime = await messageRepresentative(TRANSACTION_SIGNATURE_CONTEXT, digest);
+    const legs = await signer.signAccount(mPrime);
+    return { env, type, request, publicKey, legs };
   }
 
   private async prepareParts(tx: TypedTransaction, publicKey: Uint8Array | undefined) {

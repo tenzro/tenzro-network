@@ -28,17 +28,13 @@ fn register(state: &mut StateAdapter, account: Address, did: &str) {
         identity_type: "human".into(),
         display_name: String::new(),
         controller_pubkey: Vec::new(),
-        key_type: "p256".into(),
+        key_type: "ML-DSA-65".into(),
         wallet_id: String::new(),
         wallet_address: account,
-        pq_verifying_key: Vec::new(),
+        slh_dsa_verifying_key: Vec::new(),
         metadata: Default::default(),
         proof: tenzro_types::identity::RegistrationProof::Hardware {
-            signature: tenzro_types::account_signature::CompositeSignature::classical(
-                tenzro_types::account_signature::ClassicalProof::Raw {
-                    signature: Vec::new(),
-                },
-            ),
+            signature: tenzro_crypto::AccountSignature::new(Vec::new()),
         },
     };
     state.set_storage(
@@ -204,7 +200,7 @@ fn a_controller_paying_through_its_own_agent_earns_nothing() {
         agent,
         &super::super::agent_terms::StoredAgentTerms {
             terms,
-            root: tenzro_types::agent_terms::RootKind::Passkey,
+            root: tenzro_types::agent_terms::RootKind::Human,
             version: 1,
             approval_digest: String::new(),
             updated_at_ms: 0,

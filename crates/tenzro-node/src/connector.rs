@@ -62,8 +62,9 @@ pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 120;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 60;
 /// Calls in flight to the endpoint at once, by default.
 pub const DEFAULT_MAX_CONCURRENT: usize = 64;
-/// The longest either time may be set to.
-const MAX_TIMEOUT_SECS: u64 = 3_600;
+/// The longest either time may be set to: 7 days. A slow model answers one
+/// call over many hours.
+const MAX_TIMEOUT_SECS: u64 = 7 * 24 * 3_600;
 /// The most calls in flight that may be configured.
 const MAX_CONCURRENT: usize = 4_096;
 /// The largest response body read from the endpoint, the cap the network puts
@@ -179,7 +180,9 @@ impl ConnectorConfig {
             ("idle_timeout_secs", self.idle_timeout_secs),
         ] {
             if secs == 0 || secs > MAX_TIMEOUT_SECS {
-                return Err(format!("{name} must be 1 to {MAX_TIMEOUT_SECS}"));
+                return Err(format!(
+                    "{name} must be 1 to {MAX_TIMEOUT_SECS} seconds (7 days)"
+                ));
             }
         }
         if self.max_concurrent == 0 || self.max_concurrent > MAX_CONCURRENT {
@@ -1591,6 +1594,25 @@ mod tests {
         s.idle_timeout_secs = 0;
         assert!(s.validate().is_err());
         s.idle_timeout_secs = 5;
+        // Either time may be as long as 7 days and no longer; the defaults
+        // stay short.
+        for secs in [3_601, 7 * 24 * 3_600] {
+            s.request_timeout_secs = secs;
+            s.idle_timeout_secs = secs;
+            assert!(s.validate().is_ok(), "{secs}");
+        }
+        s.request_timeout_secs = 7 * 24 * 3_600 + 1;
+        assert!(
+            s.validate()
+                .unwrap_err()
+                .contains("request_timeout_secs must be 1 to 604800 seconds (7 days)")
+        );
+        s.request_timeout_secs = 5;
+        s.idle_timeout_secs = 7 * 24 * 3_600 + 1;
+        assert!(s.validate().unwrap_err().contains("idle_timeout_secs"));
+        s.idle_timeout_secs = 5;
+        assert_eq!(DEFAULT_REQUEST_TIMEOUT_SECS, 120);
+        assert_eq!(DEFAULT_IDLE_TIMEOUT_SECS, 60);
         s.max_concurrent = 0;
         assert!(s.validate().is_err());
     }

@@ -1,6 +1,6 @@
 """Machine payments over x402.
 
-The payer side (:class:`HybridPayer`, :class:`AgentChannelPayer`,
+The payer side (:class:`AccountPayer`, :class:`AgentChannelPayer`,
 :class:`PayingClient`) answers a 402 by paying and retrying. The publisher side
 (:class:`PublisherGate`, :class:`AsyncPublisherGate`) answers a paid path with
 402 and serves it only after an x402 facilitator of the publisher's choice
@@ -12,7 +12,7 @@ with :mod:`tenzro.payments.asgi` or :mod:`tenzro.payments.wsgi`. The same
 
 from .x402 import (
     AgentChannelPayer,
-    HybridPayer,
+    AccountPayer,
     PAYMENT_AUTHORIZATION_CONTEXT,
     PAYMENT_REQUIRED_HEADER,
     PAYMENT_RESPONSE_HEADER,
@@ -28,7 +28,7 @@ from .x402 import (
     challenge_id_of,
     decode_header_text,
     encode_header_text,
-    hybrid_authorization_message,
+    account_authorization_message,
     payment_header,
     sign_challenge_credential,
     stringify_exact,
@@ -70,7 +70,7 @@ __all__ = [
     "DEFAULT_SCHEMES",
     "GateDecision",
     "HttpFacilitator",
-    "HybridPayer",
+    "AccountPayer",
     "PAYMENT_AUTHORIZATION_CONTEXT",
     "PAYMENT_REQUIRED_HEADER",
     "PAYMENT_RESPONSE_HEADER",
@@ -96,7 +96,7 @@ __all__ = [
     "challenge_id_of",
     "decode_header_text",
     "encode_header_text",
-    "hybrid_authorization_message",
+    "account_authorization_message",
     "is_signed_request",
     "match_route",
     "node_quote",

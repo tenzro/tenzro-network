@@ -9,7 +9,7 @@ from typing import Any
 
 from ..rpc import RpcClient
 from ..typed_tx import TypedTransaction, TypedTxClient
-from ..wallet import HybridSigner
+from ..wallet import AccountSigner
 
 _HEX = re.compile(r"^[0-9a-f]+$")
 
@@ -43,7 +43,7 @@ def outbound_fields(target_chain: str, recipient: str, amount: int, asset: str |
 
 
 def bridge_send(
-    rpc: RpcClient, signer: HybridSigner, target_chain: str, recipient: str, amount: int, asset: str | None = None
+    rpc: RpcClient, signer: AccountSigner, target_chain: str, recipient: str, amount: int, asset: str | None = None
 ) -> Any:
     """Send ``amount`` out over the governed route to ``target_chain`` as a ``Bridge`` transaction ``signer`` signs."""
     fields = outbound_fields(target_chain, recipient, amount, asset)

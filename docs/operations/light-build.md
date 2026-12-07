@@ -141,7 +141,7 @@ session continuity or the MoE repair loop.
   refused: the key holder holds the node's key, not a client account's.
 
   **Validators.** The same delegation can hold a validator's consensus key.
-  The P-256 leg is a key in the provider's TPM and the ML-DSA-65 leg is
+  The provider's TPM holds the root secret and the ML-DSA-65 and SLH-DSA-SHAKE-192s keys are
   derived there for each use, so a machine with no TPM of its own can take
   the validator role. The provider file must enrol the client with
   `derived = true`. The limits: every signature is a round trip to the
@@ -161,7 +161,7 @@ session continuity or the MoE repair loop.
 
   **Batch signing.** A TPM command takes seconds, so the identity key does
   not sign every message on its own. It signs, in hardware, one statement per
-  batch (both the Ed25519 and the ML-DSA-65 leg) over the Merkle root of the
+  batch (ML-DSA-65, and SLH-DSA-SHAKE-192s when the identity has that key) over the Merkle root of the
   messages the batch collected, and each message travels with its inclusion
   proof and the one signature the batch shares. No session key exists in
   memory. A verifier traces the signature to the identity's current key

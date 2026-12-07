@@ -11,7 +11,7 @@ from tenzro.did_envelope import (
     request_binding,
     with_request_envelope,
 )
-from tenzro.wallet import composite_message_representative
+from tenzro.wallet import AccountSignatureLegs, message_representative
 
 VECTOR = json.loads(
     (Path(__file__).parents[2] / "fixtures" / "did_envelope" / "machine_registration.json").read_text("utf-8")
@@ -21,12 +21,18 @@ VECTOR = json.loads(
 class VectorSigner:
     """Answers only for the vector's message representative."""
 
-    def p256_public_key(self) -> bytes:
+    def ml_dsa_public_key(self) -> bytes:
         return bytes.fromhex(VECTOR["controller_public_key"])
 
-    def sign_composite(self, m_prime: bytes):
+    def slh_dsa_public_key(self) -> bytes | None:
+        return None
+
+    def sign(self, m_prime: bytes) -> AccountSignatureLegs:
         assert m_prime.hex() == VECTOR["m_prime"]
-        return bytes.fromhex(VECTOR["signature"]["classical"]["signature"]), None
+        slh = VECTOR["signature"].get("slh_dsa")
+        return AccountSignatureLegs(
+            ml_dsa=bytes.fromhex(VECTOR["signature"]["ml_dsa"]), slh_dsa=bytes.fromhex(slh) if slh else None
+        )
 
 
 def test_the_binding_preimage_and_header_match_the_node():
@@ -42,7 +48,7 @@ def test_the_binding_preimage_and_header_match_the_node():
     )
     assert fields.params_hash.hex() == VECTOR["params_hash"]
     assert fields.preimage().hex() == VECTOR["preimage"]
-    assert composite_message_representative(DID_ENVELOPE_CONTEXT, fields.preimage()).hex() == VECTOR["m_prime"]
+    assert message_representative(DID_ENVELOPE_CONTEXT, fields.preimage()).hex() == VECTOR["m_prime"]
     assert fields.header(VECTOR["signature"]) == VECTOR["did_envelope"]
 
 

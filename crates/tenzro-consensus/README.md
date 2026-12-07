@@ -1,6 +1,6 @@
 # tenzro-consensus
 
-Tenzro's consensus (TDC): signature-free DAG ordering over post-quantum authenticated channels, with checkpoints certified by hardware-held composite ML-DSA-65 + P-256 keys. The protocol and its rationale are described in [`docs/architecture/consensus.md`](../../docs/architecture/consensus.md); the node drives this crate from `crates/tenzro-node/src/consensus_driver.rs`.
+Tenzro's consensus (TDC): signature-free DAG ordering over post-quantum authenticated channels, with checkpoints certified by hardware-held ML-DSA-65 keys. The protocol and its rationale are described in [`docs/architecture/consensus.md`](../../docs/architecture/consensus.md); the node drives this crate from `crates/tenzro-node/src/consensus_driver.rs`.
 
 ## Overview
 
@@ -9,7 +9,7 @@ Tenzro's consensus (TDC): signature-free DAG ordering over post-quantum authenti
 - **Ordering.** Each validator proposes one unsigned vertex per round. A reliable broadcast (ECHO, VOTE, ACK, READY, with two-step delivery on a large ECHO quorum) makes every honest validator deliver the same vertex or none. A round's leader vertex commits once the next round's first proposals from a quorum of seats reference it; a leader vertex that skips the previous leader counts only with a quorum of no-votes. Each committed leader orders its causal history into one block.
 - **Batches.** Pushed to every validator ahead of the vertex that introduces them; executed once the introduction and a quorum of acknowledgements are ordered.
 - **Leader schedule.** Seats times observed behavior, seeded from the ordering digest of the checkpoint two back; a function of the committed prefix. No VRF or BLS key and no self-reported value enters it.
-- **Checkpoints.** At the first committed leader at least 500 ms after the previous checkpoint. A validator persists that it is about to sign before signing; a quorum of composite signatures is a certificate. Two signatures on different checkpoints with one index are evidence (`CheckpointEquivocation`).
+- **Checkpoints.** At the first committed leader at least 500 ms after the previous checkpoint. A validator persists that it is about to sign before signing; a quorum of ML-DSA-65 signatures is a certificate. Two signatures on different checkpoints with one index are evidence (`CheckpointEquivocation`).
 - **Epochs.** The checkpoint ending an epoch commits the next committee's root; the old committee orders two more checkpoints and hands over.
 - **Recovery.** Before sending, a validator persists the records its frames commit it to (`Record`); `Core::recover` rebuilds its core after a restart without contradicting what it sent.
 - **Keys.** `open_hardware_signer` opens an ML-DSA-65 key in a Secure Enclave or TPM and refuses everywhere else. There is no software signer outside tests.

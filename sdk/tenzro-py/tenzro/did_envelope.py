@@ -4,8 +4,8 @@ Some methods change something that belongs to a DID (registering a machine
 under a controller is one), so the request carries ``did_envelope``: the DID's
 signature over the method name and a hash of every other parameter. The node
 rebuilds the same bytes and checks the signature against the key the DID
-resolves to. The signature comes from a :class:`~tenzro.wallet.HybridSigner`
-over a passkey, TPM or Secure Enclave key; the SDK never holds a private key.
+resolves to. The signature comes from a :class:`~tenzro.wallet.AccountSigner`
+(the ML-DSA-65 key); the SDK never holds a private key.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from .wallet import HybridSigner, composite_message_representative, composite_signature_json
+from .wallet import AccountSigner, account_signature_json, message_representative
 
 #: Signature context of a DID envelope.
 DID_ENVELOPE_CONTEXT = b"tenzro/did-envelope"
@@ -77,7 +77,7 @@ class DidEnvelopeFields:
 
 
 def with_request_envelope(
-    signer: HybridSigner,
+    signer: AccountSigner,
     did: str,
     method: str,
     params: dict[str, Any],
@@ -98,6 +98,5 @@ def with_request_envelope(
         timestamp_ms=int(time.time() * 1000) if timestamp_ms is None else timestamp_ms,
         nonce=nonce,
     )
-    m_prime = composite_message_representative(DID_ENVELOPE_CONTEXT, fields.preimage())
-    classical, pq = signer.sign_composite(m_prime)
-    return {**params, "did_envelope": fields.header(composite_signature_json(classical, pq))}
+    m_prime = message_representative(DID_ENVELOPE_CONTEXT, fields.preimage())
+    return {**params, "did_envelope": fields.header(account_signature_json(signer.sign(m_prime)))}

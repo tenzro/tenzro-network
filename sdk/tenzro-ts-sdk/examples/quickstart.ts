@@ -33,7 +33,7 @@ async function main(): Promise<void> {
   // package reaches it. Without hardware the SDK refuses to sign.
   const signer = openHardwareSigner({ label: "tenzro/wallet" });
   if (!(signer instanceof HardwareKeySigner)) throw new Error("no TPM or Secure Enclave on this machine");
-  const from = "0x" + Buffer.from(await accountAddress(signer.p256PublicKey())).toString("hex");
+  const from = "0x" + Buffer.from(await accountAddress(signer.mlDsaPublicKey())).toString("hex");
   console.log(`sending from ${from}, balance ${await client.getBalance(from)} wei`);
 
   const txHash = await client.wallet.sendSelfCustody({ signer, to, value: 10n ** 18n });

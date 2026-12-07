@@ -77,7 +77,7 @@ fn check_reserves(
     supply_after: u128,
     now_ms: i64,
 ) -> Result<()> {
-    use tenzro_crypto::composite::{PqPolicy, SignatureContext, verify_composite};
+    use tenzro_crypto::account_signature::{SlhDsaPolicy, SignatureContext, verify_account_signature};
     use tenzro_types::network::NetworkRole;
     let Some(backing) = backing else {
         return Ok(());
@@ -106,12 +106,12 @@ fn check_reserves(
             return Err(refuse("a reserve attestation is unsigned"));
         };
         let key = super::registered_identity_key(state, &att.attestor_did)?;
-        verify_composite(
+        verify_account_signature(
             &key,
             SignatureContext::ReserveAttestation,
             &att.signing_payload(),
             signature,
-            PqPolicy::WhenPresent,
+            SlhDsaPolicy::WhenPresent,
         )
         .map_err(|_| {
             refuse(format!(
@@ -641,13 +641,13 @@ fn claim_issuer(state: &dyn VmState, record: &TokenRecord, sender: &[u8]) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tenzro_crypto::composite::testing::TestHybridSigner;
-    use tenzro_crypto::composite::{HybridSigner as _, SignatureContext};
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
+    use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
     use tenzro_types::reserve::ReserveSource;
 
     const NOW_MS: i64 = 10_000_000;
 
-    fn attestation(id: &[u8; 32], did: &str, signer: &TestHybridSigner) -> ReserveAttestation {
+    fn attestation(id: &[u8; 32], did: &str, signer: &TestAccountSigner) -> ReserveAttestation {
         let mut att = ReserveAttestation {
             asset_id: hex::encode(id),
             reserves: 1_000,
@@ -669,7 +669,7 @@ mod tests {
     fn bonded_attestor(
         state: &mut crate::StateAdapter,
         did: &str,
-        signer: &TestHybridSigner,
+        signer: &TestAccountSigner,
         stake: u128,
     ) {
         let key = signer.public_key();
@@ -677,18 +677,14 @@ mod tests {
             did: did.into(),
             identity_type: "machine".into(),
             display_name: String::new(),
-            controller_pubkey: key.p256.clone(),
-            key_type: "p256".into(),
+            controller_pubkey: key.ml_dsa.clone(),
+            key_type: "ML-DSA-65".into(),
             wallet_id: String::new(),
             wallet_address: tenzro_types::primitives::Address::new([5; 32]),
-            pq_verifying_key: key.pq.clone().unwrap_or_default(),
+            slh_dsa_verifying_key: key.slh_dsa.clone().unwrap_or_default(),
             metadata: Default::default(),
             proof: tenzro_types::identity::RegistrationProof::Hardware {
-                signature: tenzro_types::account_signature::CompositeSignature::classical(
-                    tenzro_types::account_signature::ClassicalProof::Raw {
-                        signature: Vec::new(),
-                    },
-                ),
+                signature: tenzro_crypto::AccountSignature::new(Vec::new()),
             },
         };
         state.set_storage(
@@ -717,9 +713,9 @@ mod tests {
         };
         let mut state = crate::StateAdapter::new();
         let (a, b, c) = (
-            TestHybridSigner::hybrid(0x2A),
-            TestHybridSigner::hybrid(0x2B),
-            TestHybridSigner::hybrid(0x2C),
+            TestAccountSigner::new(0x2A),
+            TestAccountSigner::new(0x2B),
+            TestAccountSigner::new(0x2C),
         );
         bonded_attestor(&mut state, "did:tenzro:machine:a", &a, floor);
         bonded_attestor(&mut state, "did:tenzro:machine:b", &b, floor);
@@ -770,7 +766,7 @@ mod tests {
             min_attestor_stake_tnzo: 1,
         };
         let mut state = crate::StateAdapter::new();
-        let a = TestHybridSigner::hybrid(0x3A);
+        let a = TestAccountSigner::new(0x3A);
         bonded_attestor(&mut state, "did:tenzro:machine:a", &a, floor);
         let mut att = attestation(&id, "did:tenzro:machine:a", &a);
         att.attested_at = i64::MIN;

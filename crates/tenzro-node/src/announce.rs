@@ -441,7 +441,7 @@ mod tests {
         // A record signer whose hardware takes two seconds, as a stalled TPM.
         struct Stalled(crate::batch_signing::test_support::Immediate);
         impl RecordSigner for Stalled {
-            fn identity(&self) -> &tenzro_crypto::composite::CompositePublicKey {
+            fn identity(&self) -> &tenzro_crypto::account_signature::AccountPublicKey {
                 self.0.identity()
             }
             fn sign_record(&self, m: &[u8]) -> tenzro_crypto::Result<RecordSignature> {

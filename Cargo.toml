@@ -36,6 +36,7 @@ members = [
   "crates/tenzro-events",
   "crates/tenzro-iroh",
   "crates/tenzro-cluster",
+  "crates/tenzro-stage",
   "crates/tenzro-storage-provider",
   "crates/tenzro-trust",
   "crates/tenzro-node",
@@ -47,6 +48,7 @@ members = [
   "crates/tenzro-econsim",
   "crates/tenzro-openshell",
   "crates/tenzro-mailbox",
+  "tools/keyfile-tx",
 ]
 exclude = [
   # The finality prover and its zkVM guest: their own workspace, built only
@@ -145,8 +147,8 @@ tenzro-identity = { path = "crates/tenzro-identity", version = "0.2.0" }
 tenzro-payments = { path = "crates/tenzro-payments", version = "0.2.0" }
 tenzro-openshell = { path = "crates/tenzro-openshell", version = "0.2.0" }
 tenzro-auth = { path = "crates/tenzro-auth", version = "0.2.0" }
-tenzro-node = { path = "crates/tenzro-node", version = "0.2.2" }
-tenzro-cli = { path = "crates/tenzro-cli", version = "0.2.2" }
+tenzro-node = { path = "crates/tenzro-node", version = "0.2.3" }
+tenzro-cli = { path = "crates/tenzro-cli", version = "0.2.3" }
 tenzro-sdk = { path = "sdk/tenzro-sdk", version = "0.9.0" }
 
 # Async runtime
@@ -229,6 +231,11 @@ ml-dsa = { version = "0.1.2", features = ["zeroize"] }
 # Second, independent ML-DSA-65 verifier: every ML-DSA signature must be
 # accepted by both implementations (see tenzro-crypto pq.rs).
 libcrux-ml-dsa = { version = "0.0.11", default-features = false, features = ["mldsa65"] }
+# SLH-DSA (FIPS 205): the stateless hash-based signature, for long-lived keys
+# that sign rarely (see tenzro-crypto slh_dsa.rs). Its security rests on the
+# hash function alone, not on a lattice or a curve. Pinned exactly: 0.2 is the
+# line built on signature 3 / digest 0.11 and is still a release candidate.
+slh-dsa = { version = "=0.2.0-rc.5", features = ["zeroize"] }
 # ML-KEM-768 — FIPS 203, the post-quantum half of the consensus channel
 # handshake's per-connection key exchange.
 ml-kem = { version = "0.3.4", features = ["getrandom"] }
@@ -509,16 +516,16 @@ hf-hub = { version = "0.4", features = ["tokio"] }
 # Praecise Engine (github.com/Praecise/praecise-engine): the batch engine and its
 # llama.cpp bindings, a third-party dependency pinned by commit. Upgrading it is
 # bumping this one rev (all six crates come from the same commit).
-llama-cpp-2 = { git = "https://github.com/Praecise/praecise-engine", rev = "eca8fb1182841531a6d587b284c761d8d06210b8" }
-llama-cpp-sys-2 = { git = "https://github.com/Praecise/praecise-engine", rev = "eca8fb1182841531a6d587b284c761d8d06210b8" }
+llama-cpp-2 = { git = "https://github.com/Praecise/praecise-engine", rev = "d608214d289fb3c30bd7696711364a1021aea923" }
+llama-cpp-sys-2 = { git = "https://github.com/Praecise/praecise-engine", rev = "d608214d289fb3c30bd7696711364a1021aea923" }
 # No features here: without `bundled-llama` praecise-runtime is the engine-free
 # part (admission, commitments, KV blob types). tenzro-model's `engine` feature
 # turns on `bundled-llama` and `image-gen`.
-praecise-runtime = { git = "https://github.com/Praecise/praecise-engine", rev = "eca8fb1182841531a6d587b284c761d8d06210b8" }
-praecise-host = { git = "https://github.com/Praecise/praecise-engine", rev = "eca8fb1182841531a6d587b284c761d8d06210b8" }
-praecise-diffusion = { git = "https://github.com/Praecise/praecise-engine", rev = "eca8fb1182841531a6d587b284c761d8d06210b8" }
-praecise-train = { git = "https://github.com/Praecise/praecise-engine", rev = "eca8fb1182841531a6d587b284c761d8d06210b8" }
-praecise-onnx = { git = "https://github.com/Praecise/praecise-engine", rev = "eca8fb1182841531a6d587b284c761d8d06210b8", default-features = false }
+praecise-runtime = { git = "https://github.com/Praecise/praecise-engine", rev = "d608214d289fb3c30bd7696711364a1021aea923" }
+praecise-host = { git = "https://github.com/Praecise/praecise-engine", rev = "d608214d289fb3c30bd7696711364a1021aea923" }
+praecise-diffusion = { git = "https://github.com/Praecise/praecise-engine", rev = "d608214d289fb3c30bd7696711364a1021aea923" }
+praecise-train = { git = "https://github.com/Praecise/praecise-engine", rev = "d608214d289fb3c30bd7696711364a1021aea923" }
+praecise-onnx = { git = "https://github.com/Praecise/praecise-engine", rev = "d608214d289fb3c30bd7696711364a1021aea923", default-features = false }
 
 ndarray = "0.16"
 # Safetensors parsing for MoE per-expert weight blobs and gating networks.
@@ -619,6 +626,13 @@ debug = true
 # validators in one process cannot keep up with the rates it asserts.
 # llama.cpp keeps its unoptimized C++ build, which is slow to rebuild.
 [profile.dev.package."*"]
+opt-level = 2
+
+# tenzro-crypto is where the generic code of the hash-based signature
+# (slh-dsa) is compiled for its parameter set, so the rule above does not
+# reach it: unoptimized, one SLH-DSA signature takes minutes instead of
+# seconds, and so does every test that makes one.
+[profile.dev.package.tenzro-crypto]
 opt-level = 2
 
 [profile.dev.package.llama-cpp-sys-2]

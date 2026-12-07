@@ -1,5 +1,10 @@
 import type { RpcClient } from "@tenzro/core";
-import type { CompositeSignature } from "@tenzro/core";
+
+/** An account signature in the network's JSON form: the ML-DSA-65 signature and, when present, the SLH-DSA leg, hex. */
+export interface ReserveAttestationSignature {
+  ml_dsa: string;
+  slh_dsa?: string;
+}
 
 /**
  * Origin of a reserve attestation — who is asserting the backing.
@@ -10,9 +15,9 @@ export type ReserveSource = 'issuer' | 'tee' | 'chainlink_por' | 'oracle';
 /**
  * reserve attestation a reserve-backed token's mint carries (`TokenClient.mint`). Mirrors the
  * canonical on-chain `ReserveAttestation`: the attestor signs the canonical
- * payload (`signing_payload`) with the P-256 assertion key of their registered
- * identity (TPM, Secure Enclave or passkey; context `ReserveAttestation`), plus
- * the ML-DSA-65 leg once that key has one enrolled. The node rejects any
+ * payload (`signing_payload`) with the ML-DSA-65 key of their registered
+ * identity (context `ReserveAttestation`), plus the SLH-DSA leg once that
+ * key has one enrolled. The node rejects any
  * submission whose signature is missing or does not verify.
  */
 export interface ReserveAttestation {
@@ -22,17 +27,16 @@ export interface ReserveAttestation {
   reserves: number;
   /** Who is attesting the backing. */
   source: ReserveSource;
-  /** Attestor DID: must be registered and hold a P-256 assertion key. */
+  /** Attestor DID: must be registered and hold an ML-DSA-65 key. */
   attestor_did: string;
   /** Unix seconds the attestation was made. */
   attested_at: number;
   /**
-   * Composite signature over `signing_payload()`:
-   * `{classical: {form: "raw", signature} | {form: "web_authn", authenticator_data,
-   * client_data_json, signature}, pq?}`, all bytes hex. The node is fail-closed:
+   * Account signature over `signing_payload()`:
+   * `{ml_dsa, slh_dsa?}`, all bytes hex. The node is fail-closed:
    * a missing signature is rejected before any persist.
    */
-  signature?: CompositeSignature;
+  signature?: ReserveAttestationSignature;
 }
 
 /**

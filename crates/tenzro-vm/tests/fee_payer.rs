@@ -10,10 +10,10 @@
 
 use std::sync::Arc;
 
-use tenzro_crypto::composite::testing::TestHybridSigner;
-use tenzro_crypto::composite::{CompositeSignature, HybridSigner, SignatureContext};
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
+use tenzro_crypto::account_signature::{AccountSignature, AccountSigner, SignatureContext};
 use tenzro_storage::{CF_ACCOUNTS, KvStore, MemoryStore};
-use tenzro_vm::account_keys::set_enrolled_pq_key;
+use tenzro_vm::account_keys::set_enrolled_slh_dsa_key;
 use tenzro_vm::ledger::{self, BlockFees, TxOutcome, block_base_fee, execute_in_block};
 use tenzro_vm::{
     MultiVmRuntime, StateAdapter, VmConfig, VmFeePayer, VmState, VmTransaction, VmType,
@@ -26,12 +26,12 @@ const NOW_MS: i64 = 1_700_000_000_000;
 const BOB: [u8; 32] = [0xB0; 32];
 
 struct Party {
-    signer: TestHybridSigner,
+    signer: TestAccountSigner,
     account: Vec<u8>,
 }
 
 fn party(seed: u8) -> Party {
-    let signer = TestHybridSigner::hybrid(seed);
+    let signer = TestAccountSigner::with_slh_dsa(seed);
     let account = signer.address().as_bytes().to_vec();
     Party { signer, account }
 }
@@ -58,7 +58,7 @@ fn store_with(
         for (who, holds) in [(sender, sender_holds), (payer, payer_holds)] {
             let pk = who.signer.public_key().clone();
             let mut changes = Vec::new();
-            set_enrolled_pq_key(&mut state, &pk.p256, pk.pq.clone().unwrap(), &mut changes);
+            set_enrolled_slh_dsa_key(&mut state, &pk.ml_dsa, pk.slh_dsa.clone().unwrap(), &mut changes);
             state.set_balance(&who.account, holds);
         }
         state.commit().unwrap();
@@ -106,7 +106,7 @@ fn sponsored(sender: &Party, payer: &Party, value: u128, nonce: u64) -> VmTransa
     .with_block_timestamp_ms(NOW_MS)
     .with_fee_payer(VmFeePayer::Consented {
         account: payer.account.clone(),
-        public_key: payer.signer.public_key().p256.clone(),
+        public_key: payer.signer.public_key().ml_dsa.clone(),
         signature: payer
             .signer
             .sign(SignatureContext::FeePayer, &consent_digest(nonce))
@@ -119,7 +119,7 @@ fn sponsored(sender: &Party, payer: &Party, value: u128, nonce: u64) -> VmTransa
             .sign(SignatureContext::Transaction, &d)
             .unwrap(),
     );
-    tx.public_key = Some(sender.signer.public_key().p256.clone());
+    tx.public_key = Some(sender.signer.public_key().ml_dsa.clone());
     tx.signing_digest = Some(d.to_vec());
     tx.valid_until_ms = Some(NOW_MS + 60_000);
     tx
@@ -220,7 +220,7 @@ async fn a_fee_payer_below_the_gas_limit_runs_nothing_and_pays_what_it_holds() {
 }
 
 /// A change to a consent's account, signature and digest.
-type Change = dyn Fn(&mut Vec<u8>, &mut CompositeSignature, &mut Vec<u8>);
+type Change = dyn Fn(&mut Vec<u8>, &mut AccountSignature, &mut Vec<u8>);
 
 /// A consent that does not stand refuses the transaction outright once the
 /// rule is live: nothing runs, nothing is charged and no nonce is spent.
@@ -249,9 +249,9 @@ async fn a_fee_payer_whose_consent_does_not_stand_refuses_the_transaction() {
     let refused = [
         // What the node could not verify from the memo.
         refused_by_the_node,
-        // The P-256 leg alone, for a payer with an ML-DSA-65 key enrolled.
-        consented(&|_, signature, _| signature.pq = None),
-        // An ML-DSA-65 leg made for another transaction.
+        // The ML-DSA-65 leg alone, for a payer that enrolled an SLH-DSA key.
+        consented(&|_, signature, _| signature.slh_dsa = None),
+        // A signature made for another transaction.
         consented(&|_, _, digest| *digest = consent_digest(1).to_vec()),
         // The sender naming itself.
         consented(&move |account, _, _| *account = sender_account.clone()),

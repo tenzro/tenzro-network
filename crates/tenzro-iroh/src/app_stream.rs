@@ -40,8 +40,8 @@ use crate::error::{IrohError, IrohResult};
 use crate::request::read_request;
 
 /// The most bytes one frame may take. A signed welcome carries an ML-DSA-65
-/// signature (3309 bytes, about 4.4 KB in base64) beside a P-256 one, and a
-/// paid hello a composite-signed payment credential: 4 KiB held neither.
+/// signature (3309 bytes, about 4.4 KB in base64), and a paid hello a payment
+/// credential signed the same way: 4 KiB held neither.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024;
 
 /// Bytes moved per read while a stream is carried.
@@ -178,7 +178,7 @@ impl ProtocolHandler for AppStreamProtocol {
 }
 
 /// Domain of the digest a node signs a welcome over.
-pub const WELCOME_DOMAIN: &[u8] = b"tenzro/app-transport/welcome/v1";
+pub const WELCOME_DOMAIN: &[u8] = b"tenzro/app-transport/welcome/v2";
 
 /// FIPS 204 context of a welcome's ML-DSA-65 signature.
 pub const WELCOME_PQ_CONTEXT: &[u8] = b"tenzro/app-transport/welcome";
@@ -266,14 +266,10 @@ pub enum Frame {
         /// When the token, and with it the session, ends; seconds since the
         /// epoch.
         expires_at: u64,
-        /// ECDSA P-256 signature (`r || s`, base64url) over
-        /// [`welcome_digest`] by the key the node's access tokens and its
-        /// pinned certificate publication verify under.
-        signature: String,
         /// ML-DSA-65 signature (base64url) over [`welcome_digest`] under the
-        /// context [`WELCOME_PQ_CONTEXT`], by the key the node's DID document
-        /// names `#pq-key-1`.
-        pq_signature: String,
+        /// context [`WELCOME_PQ_CONTEXT`], by the node's machine key, the key
+        /// its DID document names `#pq-key-1`.
+        signature: String,
     },
     /// Device to node: who may open streams to this device from now on. A
     /// sender is let through when `from` names its identity or `apps` names
@@ -689,7 +685,6 @@ mod tests {
                 device: "phone".to_string(),
                 expires_at: 1_800_000_000,
                 signature: "c2ln".to_string(),
-                pq_signature: "cHE".to_string(),
             },
             Frame::Accept,
         ];
@@ -942,7 +937,7 @@ mod tests {
         let digest = welcome_digest("n1", "did:tenzro:human:a", "phone", 1_800_000_000);
         assert_eq!(
             hex::encode(digest),
-            "ee32d5fe974bb82fd5895ad0e237a9d282a0cae8a425a75edc4ba7e8fc19dd94"
+            "8faf680bf2d057155c2372652d8869abaf91992d30887b4a2ccfc9b848615af4"
         );
     }
 

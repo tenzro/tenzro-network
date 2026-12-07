@@ -253,7 +253,7 @@ impl PaymentProtocol for MppPaymentServer {
         &self,
         challenge: &PaymentChallenge,
         payer_did: &str,
-        signer: &dyn tenzro_crypto::composite::HybridSigner,
+        signer: &dyn tenzro_crypto::account_signature::AccountSigner,
     ) -> Result<PaymentCredential> {
         if challenge_intent(challenge) != MPP_INTENT_CHARGE {
             return Err(PaymentError::CredentialError(
@@ -277,9 +277,9 @@ mod tests {
 
     const PAYEE: &str = "0909090909090909090909090909090909090909";
 
-    fn signer() -> tenzro_crypto::composite::testing::TestHybridSigner {
+    fn signer() -> tenzro_crypto::account_signature::testing::TestAccountSigner {
         static SEED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
-        tenzro_crypto::composite::testing::TestHybridSigner::hybrid(
+        tenzro_crypto::account_signature::testing::TestAccountSigner::new(
             SEED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         )
     }

@@ -1,7 +1,7 @@
 //! Criterion benchmarks for the tenzro-identity hot path.
 //!
 //! - `TenzroDid::parse` — every RPC that takes a DID string runs this once.
-//! - `TenzroDid::from_passkey` / `from_device_key` — SHA-256 over the
+//! - `TenzroDid::from_human_key` / `from_device_key` — SHA-256 over the
 //!   rooting key; the generation cost on the registration path.
 //! - `IdentityRegistry::resolve` — DashMap lookup, the per-RPC hot path.
 
@@ -10,7 +10,7 @@ use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use tenzro_identity::{IdentityRegistry, TenzroDid};
 
 fn bench_did_parse(c: &mut Criterion) {
-    let human = TenzroDid::from_passkey(&[0x11u8; 65]).to_string();
+    let human = TenzroDid::from_human_key(&[0x11u8; 65]).to_string();
     let machine_under = TenzroDid::delegated_machine("controller-uuid-stub", &[0x22u8; 65])
         .expect("device key")
         .to_string();
@@ -38,9 +38,9 @@ fn bench_did_parse(c: &mut Criterion) {
 
 fn bench_did_generate(c: &mut Criterion) {
     let mut group = c.benchmark_group("did_generate");
-    group.bench_function("human_from_passkey", |b| {
+    group.bench_function("human_from_human_key", |b| {
         b.iter(|| {
-            black_box(TenzroDid::from_passkey(black_box(&[0x11u8; 65])));
+            black_box(TenzroDid::from_human_key(black_box(&[0x11u8; 65])));
         });
     });
     group.bench_function("autonomous_machine_from_device_key", |b| {
@@ -65,12 +65,15 @@ fn build_seeded_registry() -> (IdentityRegistry, String) {
         let binding = tenzro_identity::WalletBinding {
             wallet_id: "bench-wallet".to_string(),
             address: tenzro_types::primitives::Address::new([0xab; 32]),
-            public_key: vec![0xab; 32],
-            pq_verifying_key: vec![0xab; 1952],
+            public_key: tenzro_crypto::account_signature::AccountPublicKey::new(
+                vec![0xab; 1952],
+                Some(vec![0xab; 48]),
+            )
+            .expect("key lengths"),
         };
         let identity = registry
             .register_autonomous_machine_with_binding(
-                TenzroDid::from_device_key(&[0xab; 32]).expect("device key"),
+                TenzroDid::from_device_key(&[0xab; 1952]).expect("device key"),
                 binding,
                 vec!["payment".to_string()],
                 std::collections::HashMap::new(),

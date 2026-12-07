@@ -32,7 +32,7 @@ use crate::validator::ValidatorInfo;
 use crate::validator_key::ValidatorPublicKey;
 
 /// Domain separation for the manifest digest.
-pub const MANIFEST_DOMAIN: &[u8] = b"tenzro/recovery-manifest/v2";
+pub const MANIFEST_DOMAIN: &[u8] = b"tenzro/recovery-manifest/v3";
 
 mod hex_bytes {
     use serde::{Deserialize, Deserializer, Serializer};
@@ -85,13 +85,11 @@ pub struct SuccessorMember {
     /// Stake it holds in the successor set, in whole TNZO (the unit of the
     /// epoch validator sets).
     pub stake: u128,
-    /// ML-DSA half of its hardware consensus key.
+    /// Its hardware consensus key (ML-DSA).
     #[serde(with = "hex_bytes")]
     pub ml_dsa_public_key: Vec<u8>,
-    /// ECDSA half of its hardware consensus key.
-    #[serde(with = "hex_bytes")]
-    pub p256_public_key: Vec<u8>,
-    /// Its Ed25519 node key.
+    /// Its node key: the Ed25519 transport identity the peer-to-peer
+    /// library names it by, not a key of authority.
     #[serde(with = "hex_array")]
     pub node_key: [u8; 32],
     /// It answered a challenge signed by its hardware identity while the
@@ -147,7 +145,6 @@ impl RecoveryManifest {
             h.update(s.address.as_bytes());
             h.update(&s.stake.to_be_bytes());
             put_bytes(&mut h, &s.ml_dsa_public_key);
-            put_bytes(&mut h, &s.p256_public_key);
             h.update(&s.node_key);
             h.update(&[s.live as u8]);
         }
@@ -170,9 +167,8 @@ impl RecoveryManifest {
         self.successor
             .iter()
             .map(|s| {
-                let key =
-                    ValidatorPublicKey::new(s.ml_dsa_public_key.clone(), s.p256_public_key.clone())
-                        .map_err(|e| ManifestRefusal::BadKey(e.to_string()))?;
+                let key = ValidatorPublicKey::new(s.ml_dsa_public_key.clone())
+                    .map_err(|e| ManifestRefusal::BadKey(e.to_string()))?;
                 Ok(ValidatorInfo::new(s.address, key, s.node_key, s.stake))
             })
             .collect()
@@ -266,7 +262,7 @@ pub fn check(m: &RecoveryManifest, local: &LocalView) -> Result<(), ManifestRefu
     let mut keys: Vec<&[u8]> = Vec::with_capacity(m.successor.len());
     let mut addresses: Vec<&[u8]> = Vec::with_capacity(m.successor.len());
     for s in &m.successor {
-        if s.ml_dsa_public_key.is_empty() || s.p256_public_key.is_empty() {
+        if s.ml_dsa_public_key.is_empty() {
             return Err(ManifestRefusal::EmptyKey);
         }
         keys.push(&s.ml_dsa_public_key);
@@ -307,7 +303,6 @@ mod tests {
             address: Address::new([i + 1; 32]),
             stake,
             ml_dsa_public_key: key.ml_dsa.clone(),
-            p256_public_key: key.p256.clone(),
             node_key: [i + 1; 32],
             live,
         }

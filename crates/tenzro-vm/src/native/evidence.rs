@@ -62,6 +62,21 @@ fn digest_of<T: serde::Serialize>(value: &T) -> [u8; 32] {
 /// its digest and reported unverified.
 pub fn check_evidence(state: &dyn VmState, items: &[Evidence]) -> Result<Vec<CheckedEvidence>> {
     Evidence::validate(items).map_err(refuse)?;
+    // The Groth16 form is classical (BN254): a quantum computer forges it. It
+    // is accepted only beside the STARK of the same journal, never alone.
+    for item in items {
+        if let Evidence::FinalityProof { journal, seal, .. } = item
+            && !seal.is_empty()
+            && !items.iter().any(|other| {
+                matches!(other, Evidence::FinalityProof { journal: j, stark, .. }
+                    if j == journal && !stark.is_empty())
+            })
+        {
+            return Err(refuse(
+                "a Groth16 finality proof is not post-quantum and cannot stand alone: send the STARK of the same journal with it",
+            ));
+        }
+    }
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let (kind, digest, verified) = match item {
@@ -150,30 +165,21 @@ pub fn check_evidence(state: &dyn VmState, items: &[Evidence]) -> Result<Vec<Che
     Ok(out)
 }
 
-/// Check a device's composite signature over `digest` against the hardware
-/// key its identity registered on chain: its P-256 key, with its ML-DSA-65
-/// key when it registered one (the leg is then required).
+/// Check a device's signature over `digest` against the ML-DSA-65 key its
+/// identity registered on chain.
 fn verify_device_signature(
     state: &dyn VmState,
     device_did: &str,
     digest: &[u8; 32],
-    signature: &tenzro_crypto::CompositeSignature,
+    signature: &tenzro_crypto::AccountSignature,
 ) -> Result<()> {
-    if !matches!(
-        signature.classical,
-        tenzro_crypto::ClassicalProof::Raw { .. }
-    ) {
-        return Err(refuse(
-            "a reading is signed by the device's hardware key directly",
-        ));
-    }
     let key = super::registered_identity_key(state, device_did)?;
-    tenzro_crypto::verify_composite(
+    tenzro_crypto::verify_account_signature(
         &key,
         tenzro_crypto::SignatureContext::SensorReading,
         digest,
         signature,
-        tenzro_crypto::PqPolicy::WhenPresent,
+        tenzro_crypto::SlhDsaPolicy::WhenPresent,
     )
     .map(|_| ())
     .map_err(|_| refuse(format!("the reading is not signed by {device_did}'s key")))
@@ -231,7 +237,12 @@ mod tests {
         };
         let err = |e: Evidence| format!("{:?}", check_evidence(&state, &[e]).unwrap_err());
         assert!(err(item(vec![1; 64], vec![])).contains("STARK"));
-        assert!(err(item(vec![], vec![0; 256])).contains("does not verify"));
+        assert!(err(item(vec![], vec![0; 256])).contains("cannot stand alone"));
+        // Beside the STARK of the same journal it is checked like any proof.
+        let both = [item(vec![], vec![0; 256]), item(vec![1; 64], vec![])];
+        assert!(
+            format!("{:?}", check_evidence(&state, &both).unwrap_err()).contains("does not verify")
+        );
         assert!(err(item(vec![1; 64], vec![0; 256])).contains("exactly one"));
         assert!(err(item(vec![], vec![])).contains("exactly one"));
     }

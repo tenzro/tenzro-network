@@ -11,7 +11,7 @@
  *
  * The provider and the extension behind it hold **no key and no
  * credential**. Methods that need the user's authority open the open
- * wallet's window from this page, where the user's passkey signs them
+ * wallet's window from this page, where the user's ML-DSA-65 key signs them, unlocked by their passkey
  * (`wallet-window.ts`). Everything else is forwarded through
  * `window.postMessage` to the content script and from there to the
  * extension's MV3 service worker, which sends it to the network unsigned.
@@ -56,7 +56,7 @@ import {
 } from "./routing";
 import { DEFAULT_WALLET_URL, requestInWallet } from "./wallet-window";
 
-// ─── The open wallet, for everything the user's passkey signs ───────────
+// ─── The open wallet, for everything the user's account key signs ───────────
 
 /** Sends wallet methods to the open wallet's window and remembers the account it connected. */
 class WalletRoute {

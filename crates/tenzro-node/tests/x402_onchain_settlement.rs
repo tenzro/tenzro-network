@@ -30,8 +30,8 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 
 use tenzro_consensus::ConsensusConfig;
-use tenzro_crypto::composite::testing::TestHybridSigner;
-use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
+use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
 use tenzro_node::{NodeConfig, RpcServer, TenzroNode};
 use tenzro_payments::gateway::PaymentExpectation;
 use tenzro_payments::payer_auth::sign_credential;
@@ -195,19 +195,18 @@ fn fund(node: &TenzroNode, a: &Address, amount: u128) {
 
 /// A payer holding its own hybrid key.
 struct Payer {
-    signer: TestHybridSigner,
+    signer: TestAccountSigner,
 }
 
 impl Payer {
-    /// A payer whose ML-DSA-65 key is enrolled on `node`, as every account's is.
-    fn new(node: &TenzroNode) -> Self {
+    /// A payer whose ML-DSA-65 key names its account.
+    fn new(_node: &TenzroNode) -> Self {
         let signer = hybrid_account::fresh_signer();
-        hybrid_account::enroll(node, &signer);
         Self { signer }
     }
 
     fn public_key(&self) -> Vec<u8> {
-        self.signer.public_key().p256.clone()
+        self.signer.public_key().ml_dsa.clone()
     }
 
     /// The account this payer's key controls.
@@ -1028,7 +1027,7 @@ async fn an_agent_pays_a_ucp_checkout_under_real_ap2_mandates() {
         did: tenzro_identity::TenzroDid::parse(AGENT).expect("agent DID"),
         public_keys: vec![tenzro_identity::PublicKeyInfo {
             key_id: "key-1".into(),
-            key_type: "P-256".into(),
+            key_type: "ML-DSA-65".into(),
             public_key: payer.public_key(),
             purposes: vec![
                 tenzro_identity::KeyPurpose::Authentication,
@@ -1045,7 +1044,9 @@ async fn an_agent_pays_a_ucp_checkout_under_real_ap2_mandates() {
         status: tenzro_identity::IdentityStatus::Active,
         wallet_address: payer.address(),
         wallet_id: String::new(),
-        pq_verifying_key: Vec::new(),
+        ml_dsa_key: Vec::new(),
+        slh_dsa_key: Vec::new(),
+        key_rotation: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
         metadata: Default::default(),
@@ -1078,7 +1079,7 @@ async fn an_agent_pays_a_ucp_checkout_under_real_ap2_mandates() {
                 auto_approve: None,
                 credentials: Vec::new(),
             },
-            root: RootKind::Passkey,
+            root: RootKind::Human,
             version: 1,
             approval_digest: String::new(),
             updated_at_ms: chrono::Utc::now().timestamp_millis(),

@@ -22,10 +22,10 @@
 //!
 //! Every wallet is bound to an identity at construction — there is no way to
 //! build one without. A human identity is rooted in a passkey; an autonomous
-//! machine identity is rooted in a TPM or Apple Secure Enclave key. The signing
-//! key never leaves that hardware and this crate never holds it: a wallet
-//! carries the public half plus the ML-DSA-65 verifying key, derived on demand
-//! from the same hardware root.
+//! machine identity is rooted in a TPM or Apple Secure Enclave. The wallet's key
+//! is ML-DSA-65: its seed is derived from the passkey's PRF output or sealed to
+//! the secure element, and this crate never holds it. A wallet carries the
+//! ML-DSA-65 public key and, when the holder enrolled one, the SLH-DSA key.
 //!
 //! The binding is structural rather than a runtime check — see
 //! [`WalletIdentity`], which has no `Default` and no constructor that omits the
@@ -42,12 +42,12 @@
 //! # async fn example() -> tenzro_wallet::error::Result<()> {
 //! let service = TenzroWalletService::new()?;
 //!
-//! // Provision a wallet bound to a human identity. The passkey holds the
-//! // signing key; only its public half is passed here.
-//! # let passkey_public_key: tenzro_crypto::CompositePublicKey = unimplemented!();
+//! // Provision a wallet bound to a human identity. The passkey unlocks the
+//! // ML-DSA-65 seed; only the public key is passed here.
+//! # let account_public_key: tenzro_crypto::AccountPublicKey = unimplemented!();
 //! let identity = tenzro_wallet::WalletIdentity::human(
 //!     b"passkey-credential-id".to_vec(),
-//!     passkey_public_key,
+//!     account_public_key,
 //! )?;
 //! let wallet = service.provision_wallet(identity).await?;
 //!
@@ -67,10 +67,10 @@
 //!
 //! # async fn example() -> tenzro_wallet::error::Result<()> {
 //! let service = TenzroWalletService::new()?;
-//! # let passkey_public_key: tenzro_crypto::CompositePublicKey = unimplemented!();
+//! # let account_public_key: tenzro_crypto::AccountPublicKey = unimplemented!();
 //! let identity = tenzro_wallet::WalletIdentity::human(
 //!     b"passkey-credential-id".to_vec(),
-//!     passkey_public_key,
+//!     account_public_key,
 //! )?;
 //! let wallet = service.provision_wallet(identity).await?;
 //!
@@ -82,9 +82,9 @@
 //!     .transfer(1000)
 //!     .build_validated()?;
 //!
-//! // Validate, then sign with the wallet's bound hardware signer.
+//! // Validate, then sign with the wallet's bound signer.
 //! let signature = service.sign_transaction(&wallet.wallet_id, &tx).await?;
-//! println!("ML-DSA-65 leg present: {}", signature.pq.is_some());
+//! println!("ML-DSA-65 signature: {} bytes", signature.ml_dsa.len());
 //! # Ok(())
 //! # }
 //! ```

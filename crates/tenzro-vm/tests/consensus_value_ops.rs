@@ -9,7 +9,6 @@
 
 use std::sync::Arc;
 
-use k256::ecdsa::signature::hazmat::PrehashSigner;
 use sha2::{Digest, Sha256};
 use tenzro_bridge::route::attestation::{Delivery, MemberSignature, attestation_digest};
 use tenzro_bridge::route::evm::{EVM_CHAINS, Evm2AnyMessage, Evm2AnyTokenTransfer, RampHeader};
@@ -242,19 +241,11 @@ fn member_address(sk: &k256::ecdsa::SigningKey) -> [u8; 20] {
 }
 
 fn sign(sk: &k256::ecdsa::SigningKey, digest: &[u8; 32]) -> MemberSignature {
-    let (sig, rec): (k256::ecdsa::Signature, k256::ecdsa::RecoveryId) =
-        sk.sign_prehash(digest).unwrap();
-    let mut out = [0u8; 65];
-    out[..64].copy_from_slice(&sig.to_bytes());
-    out[64] = rec.to_byte();
-    (member_address(sk), out)
-}
-
-fn sign_pq(
-    sk: &k256::ecdsa::SigningKey,
-    digest: &[u8; 32],
-) -> tenzro_bridge::route::attestation::PqMemberSignature {
-    tenzro_bridge::route::attestation::testing::sign_leg(&sk.to_bytes(), member_address(sk), digest)
+    tenzro_bridge::route::attestation::testing::sign_member(
+        &sk.to_bytes(),
+        member_address(sk),
+        digest,
+    )
 }
 
 fn quorum(seed_base: u8, label: &str) -> (Vec<k256::ecdsa::SigningKey>, VerifierQuorum) {
@@ -267,7 +258,7 @@ fn quorum(seed_base: u8, label: &str) -> (Vec<k256::ecdsa::SigningKey>, Verifier
             .enumerate()
             .map(|(i, k)| VerifierMember {
                 address: member_address(k),
-                pq_public_key: tenzro_bridge::route::attestation::testing::pq_key(&k.to_bytes())
+                pq_public_key: tenzro_bridge::route::attestation::testing::ml_dsa_key(&k.to_bytes())
                     .verifying_key_bytes()
                     .to_vec(),
                 operator: format!("{label}-op-{i}"),
@@ -391,9 +382,7 @@ fn deliver(
         body,
         proof: vec![],
         committee: vec![],
-        committee_pq: vec![],
         blessing: vec![],
-        blessing_pq: vec![],
     };
     let digest = attestation_digest(route, &d);
     d.committee = keys
@@ -407,18 +396,6 @@ fn deliver(
         .iter()
         .take(signers)
         .map(|k| sign(k, &digest))
-        .collect();
-    d.committee_pq = keys
-        .verifiers
-        .iter()
-        .take(signers)
-        .map(|k| sign_pq(k, &digest))
-        .collect();
-    d.blessing_pq = keys
-        .blessing
-        .iter()
-        .take(signers)
-        .map(|k| sign_pq(k, &digest))
         .collect();
     d
 }
@@ -1048,20 +1025,13 @@ async fn a_bitcoin_deposit_proven_by_spv_issues_the_deposit_asset_once() {
             body: deposit.encode(),
             proof,
             committee: vec![],
-            committee_pq: vec![],
             blessing: vec![],
-            blessing_pq: vec![],
         };
         let digest = attestation_digest(&route, &d);
         d.committee = verifiers
             .iter()
             .take(signers)
             .map(|k| sign(k, &digest))
-            .collect();
-        d.committee_pq = verifiers
-            .iter()
-            .take(signers)
-            .map(|k| sign_pq(k, &digest))
             .collect();
         BridgeOp::Inbound {
             adapter: BridgeRouteAdapter::Deposit,
@@ -1175,26 +1145,22 @@ fn create(mintable: bool, max_supply: Option<u128>, attestor_stake_tnzo: Option<
 async fn bonded_attestor(
     chain: &mut Chain,
     did: &str,
-    signer: &tenzro_crypto::composite::testing::TestHybridSigner,
+    signer: &tenzro_crypto::account_signature::testing::TestAccountSigner,
 ) {
-    use tenzro_crypto::composite::HybridSigner as _;
+    use tenzro_crypto::account_signature::AccountSigner as _;
     let key = signer.public_key();
     let record = tenzro_types::identity::RegisterIdentityPayload {
         did: did.into(),
         identity_type: "machine".into(),
         display_name: String::new(),
-        controller_pubkey: key.p256.clone(),
-        key_type: "p256".into(),
+        controller_pubkey: key.ml_dsa.clone(),
+        key_type: "ML-DSA-65".into(),
         wallet_id: String::new(),
         wallet_address: tenzro_types::primitives::Address::new(key.account_slot()),
-        pq_verifying_key: key.pq.clone().unwrap_or_default(),
+        slh_dsa_verifying_key: key.slh_dsa.clone().unwrap_or_default(),
         metadata: Default::default(),
         proof: tenzro_types::identity::RegistrationProof::Hardware {
-            signature: tenzro_types::account_signature::CompositeSignature::classical(
-                tenzro_types::account_signature::ClassicalProof::Raw {
-                    signature: Vec::new(),
-                },
-            ),
+            signature: tenzro_crypto::AccountSignature::new(Vec::new()),
         },
     };
     let mut state = chain.state();
@@ -1318,13 +1284,13 @@ async fn an_issuer_mints_within_its_maximum_and_only_the_issuer_mints() {
 
 #[tokio::test]
 async fn a_reserve_backed_token_mints_only_against_bonded_attestors_reserves() {
-    use tenzro_crypto::composite::testing::TestHybridSigner;
-    use tenzro_crypto::composite::{HybridSigner as _, SignatureContext};
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
+    use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
     use tenzro_types::reserve::{ReserveAttestation, ReserveSource};
 
     let issuer = [0xF1u8; 32];
-    let attestor = TestHybridSigner::p256_only(0x2A);
-    let stranger = TestHybridSigner::p256_only(0x2B);
+    let attestor = TestAccountSigner::new(0x2A);
+    let stranger = TestAccountSigner::new(0x2B);
     let floor = tenzro_types::constants::MIN_ATTESTOR_STAKE;
     let mut chain = Chain::new(&[
         (&issuer, 10 * ONE_TNZO),
@@ -1339,7 +1305,7 @@ async fn a_reserve_backed_token_mints_only_against_bonded_attestors_reserves() {
             .await
             .unwrap(),
     );
-    let attestation = |key: &TestHybridSigner, did: &str, reserves: u128| {
+    let attestation = |key: &TestAccountSigner, did: &str, reserves: u128| {
         let mut att = ReserveAttestation {
             asset_id: hex::encode(id),
             reserves,
@@ -1614,13 +1580,13 @@ async fn a_forced_transfer_without_reason_or_evidence_is_refused() {
 
 #[tokio::test]
 async fn a_mint_short_of_the_backing_stake_is_refused() {
-    use tenzro_crypto::composite::testing::TestHybridSigner;
-    use tenzro_crypto::composite::{HybridSigner as _, SignatureContext};
+    use tenzro_crypto::account_signature::testing::TestAccountSigner;
+    use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
     use tenzro_types::reserve::{ReserveAttestation, ReserveSource};
 
     let issuer = [0xA1u8; 32];
-    let a = TestHybridSigner::p256_only(0x3A);
-    let b = TestHybridSigner::p256_only(0x3B);
+    let a = TestAccountSigner::new(0x3A);
+    let b = TestAccountSigner::new(0x3B);
     let floor = tenzro_types::constants::MIN_ATTESTOR_STAKE;
     let mut chain = Chain::new(&[
         (&issuer, 10 * ONE_TNZO),
@@ -1637,7 +1603,7 @@ async fn a_mint_short_of_the_backing_stake_is_refused() {
             .await
             .unwrap(),
     );
-    let attestation = |key: &TestHybridSigner, did: &str| {
+    let attestation = |key: &TestAccountSigner, did: &str| {
         let mut att = ReserveAttestation {
             asset_id: hex::encode(id),
             reserves: 10_000,

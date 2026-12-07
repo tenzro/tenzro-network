@@ -81,7 +81,7 @@ relayer delivers it.
 
 ## PQ posture
 
-Route committees sign with secp256k1, because the counterparty contracts verifying them have no ML-DSA verifier. Tenzro transactions themselves carry the Ed25519 + ML-DSA-65 hybrid signature.
+Route committees sign with secp256k1, because the counterparty contracts verifying them have no ML-DSA verifier. Tenzro transactions themselves carry an ML-DSA-65 signature (and SLH-DSA-SHAKE-192s when the account has enrolled that key). The secp256k1 committee signature is an external-format adapter.
 
 ## CAIP-2 namespace
 

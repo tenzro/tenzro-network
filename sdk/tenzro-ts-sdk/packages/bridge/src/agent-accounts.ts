@@ -359,12 +359,12 @@ export function encodeAction(a: RemoteAction): Uint8Array {
 
 /** The digest serving nodes sign for action `nonce` under grant `seq` of `account` (32 bytes, left-padded) on `caip2`. */
 export function actDigest(caip2: string, account: Uint8Array, seq: bigint | number, nonce: bigint | number, action: Uint8Array): Uint8Array {
-  return sha256(enc.encode("tenzro/agent-act/v1"), sha256(enc.encode(caip2)), account, be(seq, 8), be(nonce, 8), action);
+  return sha256(enc.encode("tenzro/agent-act/v2"), sha256(enc.encode(caip2)), account, be(seq, 8), be(nonce, 8), action);
 }
 
 /** The digest a serving node signs for a voucher paying `cumulative` on channel `channelId` of `account` (32 bytes, left-padded) on `caip2`. */
 export function channelVoucherDigest(caip2: string, account: Uint8Array, channelId: bigint | number, cumulative: bigint | number): Uint8Array {
-  return sha256(enc.encode("tenzro/agent-channel/v1"), sha256(enc.encode(caip2)), account, be(channelId, 8), be(cumulative, 16));
+  return sha256(enc.encode("tenzro/agent-channel/v2"), sha256(enc.encode(caip2)), account, be(channelId, 8), be(cumulative, 16));
 }
 
 /** The 104 bytes a paying action carries: the Tenzro payee, the request and quote digests it bought, and the USD price (micro-units). */

@@ -442,12 +442,7 @@ mod tx_root_tests {
         SignedTransaction::new(
             t,
             vec![3u8; 32],
-            crate::account_signature::CompositeSignature::hybrid(
-                crate::account_signature::ClassicalProof::Raw {
-                    signature: vec![sig_byte; 64],
-                },
-                vec![sig_byte; 3309],
-            ),
+            crate::account_signature::AccountSignature::new(vec![sig_byte; 3309]),
         )
     }
 
@@ -506,12 +501,10 @@ mod tx_root_tests {
     #[test]
     fn a_replaced_signature_is_rejected() {
         let mut block = block_with(vec![tx(0, 1)]);
-        block.transactions[0].signature.pq = Some(vec![9u8; 3309]);
+        block.transactions[0].signature.ml_dsa = vec![9u8; 3309];
         assert!(block.verify_body().is_err());
         let mut block = block_with(vec![tx(0, 1)]);
-        block.transactions[0].signature.classical = crate::account_signature::ClassicalProof::Raw {
-            signature: vec![9u8; 64],
-        };
+        block.transactions[0].signature.slh_dsa = Some(vec![9u8; 16224]);
         assert!(block.verify_body().is_err());
     }
 

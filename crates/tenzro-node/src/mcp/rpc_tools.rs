@@ -997,7 +997,7 @@ pub(super) const RPC_TOOLS: &[RpcTool] = &[
         description: "Returns the node's current runtime roles plus the local iroh endpoint id (when the endpoint is bound). Useful for operators verifying which roles a deployed pod has settled into after `--roles` plus any runtime promotion.",
     },
     RpcTool {
-        method: "tenzro_rotateIdentityToPq",
+        method: "tenzro_rotateIdentityKey",
         name: "rotate_identity_to_pq",
         access: Access::OpenWrite,
         description: "Rotate an identity to a post-quantum composite key; needs the identity's signed rotation proof. Permissionless write.",

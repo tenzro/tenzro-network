@@ -17,7 +17,8 @@
 //! so you can read it as a step-by-step walkthrough.
 
 use std::sync::Arc;
-use tenzro_crypto::keys::{KeyPair, KeyType};
+use tenzro_crypto::account_signature::AccountSigner as _;
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
 
 use tenzro_identity::{IdentityRegistry, WalletBinder};
 
@@ -34,20 +35,20 @@ fn fresh_identity_registry() -> IdentityRegistry {
     IdentityRegistry::with_wallet_binder(binder)
 }
 
-fn payer_signer() -> tenzro_crypto::composite::testing::TestHybridSigner {
+fn payer_signer() -> tenzro_crypto::account_signature::testing::TestAccountSigner {
     static SEED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0x40);
-    tenzro_crypto::composite::testing::TestHybridSigner::hybrid(
+    tenzro_crypto::account_signature::testing::TestAccountSigner::new(
         SEED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     )
 }
 
-/// Each payer's account has enrolled the ML-DSA-65 key its signer carries,
-/// as the chain state reader would report after an enrollment.
+/// No payer's account has enrolled an SLH-DSA key, as the chain state reader
+/// would report.
 struct EnrolledPayers;
 
 impl tenzro_payments::EnrolledKeys for EnrolledPayers {
-    fn enrolled_pq_key(&self, p256_xy: &[u8]) -> tenzro_payments::Result<Option<Vec<u8>>> {
-        Ok(tenzro_crypto::composite::testing::TestHybridSigner::hybrid_pq_key(p256_xy))
+    fn enrolled_slh_dsa_key(&self, _account_key: &[u8]) -> tenzro_payments::Result<Option<Vec<u8>>> {
+        Ok(None)
     }
 }
 
@@ -76,14 +77,14 @@ async fn identity_provision_and_wallet_bind() -> Result<(), Box<dyn std::error::
 
     let registry = fresh_identity_registry();
 
-    let keypair = KeyPair::generate(KeyType::Ed25519)?;
-    let public_key = keypair.public_key().as_bytes().to_vec();
+    // The human's account key: ML-DSA-65 with its SLH-DSA key.
+    let key = TestAccountSigner::with_slh_dsa(1).public_key().clone();
 
     let identity = registry
         .register_human_via_binder(
             // Stand-in for the credential id a WebAuthn ceremony returns.
             b"demo-passkey-alice-walkthrough".to_vec(),
-            public_key.clone(),
+            key,
             "Alice (walkthrough)".to_string(),
         )
         .await?
@@ -100,8 +101,8 @@ async fn identity_provision_and_wallet_bind() -> Result<(), Box<dyn std::error::
     );
     println!("  wallet_id      = {}", identity.wallet_id);
     println!(
-        "  registered key bytes = {}",
-        identity.public_keys[0].public_key.len()
+        "  registered ML-DSA-65 key bytes = {}",
+        identity.ml_dsa_key.len()
     );
 
     let resolved = registry.resolve(&did_string)?;

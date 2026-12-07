@@ -1,14 +1,14 @@
 /*
  * The bytes a Tenzro signature covers, for clients on small machines.
  *
- * A signature has a P-256 leg and, where the signer holds one, an ML-DSA-65
- * leg. Both sign the message representative
+ * A signature is ML-DSA-65 alone (account, device and session keys); the
+ * SLH-DSA leg belongs to root objects a small client does not build. It signs
+ * the message representative
  *
  *   M' = prefix || label || len(context) || context || SHA-512(message)
  *
- * The P-256 leg is ECDSA over SHA-256(M'), produced as r || s. The ML-DSA-65
- * leg signs M' with the label as its FIPS 204 context. The context names the
- * protocol, so a signature made for one never verifies under another.
+ * with the label as its FIPS 204 context. The context names the protocol, so
+ * a signature made for one never verifies under another.
  */
 #ifndef TENZRO_SIGN_H
 #define TENZRO_SIGN_H
@@ -42,11 +42,11 @@ typedef enum {
 #define TZ_CONTEXT_ESCROW_VOUCHER "tenzro/escrow/voucher"
 #define TZ_CONTEXT_SENSOR_READING "tenzro/dispute/sensor-reading"
 
-/* The label of the ML-DSA-65 with P-256 scheme; also the ML-DSA context. */
-#define TZ_LABEL_MLDSA65_P256 "COMPSIG-MLDSA65-ECDSA-P256-SHA512"
+/* The label of the ML-DSA-65 scheme; also the ML-DSA context. */
+#define TZ_LABEL_MLDSA65 "TENZRO-MLDSA65-SHA512"
 
 /* Room for the representative of the longest context (255 bytes). */
-#define TZ_REPRESENTATIVE_MAX (32 + 33 + 1 + 255 + 64)
+#define TZ_REPRESENTATIVE_MAX (19 + 21 + 1 + 255 + 64)
 
 /* Length of an escrow voucher's signed bytes. */
 #define TZ_ESCROW_VOUCHER_LEN (21 + 8 + 32 + 16 + 32)
@@ -60,10 +60,6 @@ tz_status tz_message_representative(const char *context,
                                     uint8_t *out, size_t out_capacity,
                                     size_t *out_len);
 
-/* The 32 bytes the P-256 leg signs: SHA-256(M'). */
-tz_status tz_signing_digest(const char *context,
-                            const uint8_t *message, size_t message_len,
-                            uint8_t digest[32]);
 
 /*
  * The bytes a payer signs for an escrow voucher, under
@@ -89,32 +85,25 @@ tz_status tz_sensor_reading_digest(const char *device_did,
                                    uint64_t measured_at_ms,
                                    uint8_t digest[32]);
 
-/* Length of the ML-DSA-65 leg of a signature. */
+/* Length of an ML-DSA-65 signature and of a verifying key. */
 #define TZ_MLDSA65_SIGNATURE_LEN 3309
+#define TZ_MLDSA65_PUBLIC_KEY_LEN 1952
 
-/*
- * Room for the evidence item of a reading: with the P-256 leg alone, and
- * with the ML-DSA-65 leg beside it. Both count the closing NUL.
- */
-#define TZ_READING_EVIDENCE_MAX (384 + TZ_DEVICE_DID_MAX)
-#define TZ_READING_EVIDENCE_MAX_HYBRID \
-    (TZ_READING_EVIDENCE_MAX + 8 + 2 * TZ_MLDSA65_SIGNATURE_LEN)
+/* Room for the evidence item of a reading, with the closing NUL. */
+#define TZ_READING_EVIDENCE_MAX (256 + TZ_DEVICE_DID_MAX + 2 * TZ_MLDSA65_SIGNATURE_LEN)
 
 /*
  * Writes the evidence item a device hands over with a reading it signed: the
  * JSON object the ledger accepts as `sensor_data` evidence, NUL-terminated,
- * with its length (the NUL not counted) in `out_len`. `p256_signature` is
- * r || s over tz_signing_digest(TZ_CONTEXT_SENSOR_READING, <reading digest>).
- * `ml_dsa_signature` is the ML-DSA-65 leg of `ml_dsa_len` bytes, or NULL with
- * a length of 0 for a device that holds no ML-DSA-65 key. A DID with a quote,
- * a backslash or a byte outside printable ASCII is refused.
+ * with its length (the NUL not counted) in `out_len`. `ml_dsa_signature` is
+ * the device's ML-DSA-65 signature over the representative of the reading
+ * digest under TZ_CONTEXT_SENSOR_READING (tz_message_representative). A DID
+ * with a quote, a backslash or a byte outside printable ASCII is refused.
  */
 tz_status tz_sensor_reading_evidence(const char *device_did,
                                      const uint8_t payload_digest[32],
                                      uint64_t measured_at_ms,
-                                     const uint8_t p256_signature[64],
-                                     const uint8_t *ml_dsa_signature,
-                                     size_t ml_dsa_len,
+                                     const uint8_t ml_dsa_signature[TZ_MLDSA65_SIGNATURE_LEN],
                                      char *out, size_t out_capacity,
                                      size_t *out_len);
 
@@ -149,7 +138,7 @@ tz_status tz_transfer_type(const uint8_t amount_le[16], char *out,
 
 /*
  * The hash of a native transaction: what its signature covers, under
- * TZ_CONTEXT_TRANSACTION (sign tz_signing_digest of these 32 bytes).
+ * TZ_CONTEXT_TRANSACTION (sign tz_message_representative of these 32 bytes).
  * `tx_type` is the encoding of its type (tz_transfer_type for a transfer),
  * `memo` the memo or NULL. Not reentrant: it builds the preimage in one
  * static buffer of about 1.4 KB rather than on a small device's stack.
@@ -160,49 +149,44 @@ tz_status tz_transaction_hash(const tz_tx_header *header,
                               const char *tx_type, size_t tx_type_len,
                               const char *memo, uint8_t hash[32]);
 
-/*
- * Room for a signed transfer's JSON-RPC request, with the closing NUL: with
- * the P-256 leg alone, and with the ML-DSA-65 leg beside it.
- */
-#define TZ_TRANSFER_REQUEST_MAX 896
-#define TZ_TRANSFER_REQUEST_MAX_HYBRID \
-    (TZ_TRANSFER_REQUEST_MAX + 8 + 2 * TZ_MLDSA65_SIGNATURE_LEN)
+/* Room for a signed transfer's JSON-RPC request, with the closing NUL. */
+#define TZ_TRANSFER_REQUEST_MAX \
+    (1024 + 2 * TZ_MLDSA65_PUBLIC_KEY_LEN + 2 * TZ_MLDSA65_SIGNATURE_LEN)
 
 /*
  * Writes the JSON-RPC request that submits a signed transfer
  * (`tenzro_sendRawTransaction`), NUL-terminated, its length in `out_len`.
  * `header` and `amount_le` are what tz_transaction_hash hashed, with no memo
  * (the node submits none), and both times are 0 or later. `public_key` is the
- * device's P-256 key as x || y, `p256_signature` r || s over
- * tz_signing_digest(TZ_CONTEXT_TRANSACTION, <hash>), and `ml_dsa_signature`
- * the ML-DSA-65 leg of `ml_dsa_len` bytes, or NULL with 0.
+ * device's ML-DSA-65 verifying key and `ml_dsa_signature` its signature over
+ * tz_message_representative(TZ_CONTEXT_TRANSACTION, <hash>).
  */
 tz_status tz_transfer_request(uint64_t id, const tz_tx_header *header,
                               const uint8_t amount_le[16],
-                              const uint8_t public_key[64],
-                              const uint8_t p256_signature[64],
-                              const uint8_t *ml_dsa_signature,
-                              size_t ml_dsa_len, char *out,
-                              size_t out_capacity, size_t *out_len);
+                              const uint8_t public_key[TZ_MLDSA65_PUBLIC_KEY_LEN],
+                              const uint8_t ml_dsa_signature[TZ_MLDSA65_SIGNATURE_LEN],
+                              char *out, size_t out_capacity, size_t *out_len);
 
 /*
- * The 32-byte account slot of the device's P-256 key (`public_key` x || y):
- * its ledger address SHA-256("tenzro/account" || 0x02 || 0x40 || x || y),
+ * The 32-byte account slot of the device's ML-DSA-65 key:
+ * its ledger address SHA-256("tenzro/account" || 0x03 || public_key),
  * first 20 bytes, then 12 zero bytes. A transfer's `from`, and the account
  * tz_read_request asks about.
  */
-tz_status tz_account_slot(const uint8_t public_key[64], uint8_t slot[32]);
+tz_status tz_account_slot(const uint8_t public_key[TZ_MLDSA65_PUBLIC_KEY_LEN],
+                          uint8_t slot[32]);
 
 /* Longest name, controller DID and capability list tz_enrolment_command takes. */
 #define TZ_ENROLMENT_FIELD_MAX 128
 /* Room for the enrolment command, with the closing NUL. */
-#define TZ_ENROLMENT_COMMAND_MAX (128 + 3 * TZ_ENROLMENT_FIELD_MAX + 128)
+#define TZ_ENROLMENT_COMMAND_MAX \
+    (128 + 3 * TZ_ENROLMENT_FIELD_MAX + 128 + 2 * TZ_MLDSA65_PUBLIC_KEY_LEN)
 
 /*
  * Writes the command the device's operator runs to register it as a machine
  * they control, NUL-terminated, its length in `out_len`:
  *   tenzro identity register --identity-type machine --name <name>
- *     --controller <controller_did> --public-key <x || y hex>
+ *     --controller <controller_did> --public-key <ML-DSA-65 key hex>
  *     --capabilities <capabilities>
  * (one line). The device prints it (on its console, or as a QR code); the
  * operator's own key signs the registration. `name`, `controller_did` and
@@ -212,8 +196,8 @@ tz_status tz_account_slot(const uint8_t public_key[64], uint8_t slot[32]);
  */
 tz_status tz_enrolment_command(const char *name, const char *controller_did,
                                const char *capabilities,
-                               const uint8_t public_key[64], char *out,
-                               size_t out_capacity, size_t *out_len);
+                               const uint8_t public_key[TZ_MLDSA65_PUBLIC_KEY_LEN],
+                               char *out, size_t out_capacity, size_t *out_len);
 
 /* What tz_read_request asks a node. */
 typedef enum {
@@ -249,7 +233,7 @@ tz_status tz_read_quantity(const char *response, size_t response_len,
  * Reads a node's answer to a TZ_READ_FINALITY request `id`: the height the
  * node has ordered and the height a certificate covers. The certificate
  * itself is not checked here: on the device, that is a quorum of ML-DSA-65
- * and P-256 signatures, measured first on the boards (#238 step 0).
+ * signatures, measured first on the boards.
  */
 tz_status tz_read_finality(const char *response, size_t response_len,
                            uint64_t id, uint64_t *ordered,

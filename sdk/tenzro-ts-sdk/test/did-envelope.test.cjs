@@ -17,10 +17,10 @@ const toHex = (b) => Buffer.from(b).toString("hex");
 // the vector's signature, so the envelope the SDK builds is byte-checked.
 function vectorSigner() {
   return {
-    p256PublicKey: () => hex(vector.controller_public_key),
-    signComposite: async (mPrime) => {
+    mlDsaPublicKey: () => hex(vector.controller_public_key),
+    signAccount: async (mPrime) => {
       assert.equal(toHex(mPrime), vector.m_prime, "the SDK asked to sign the vector's message");
-      return [hex(vector.signature.classical.signature), null];
+      return { mlDsa: hex(vector.signature.ml_dsa), slhDsa: null };
     },
   };
 }
@@ -43,23 +43,18 @@ test("the preimage, message representative and header match the node's", async (
   };
   const preimage = sdk.didEnvelopePreimage(fields);
   assert.equal(toHex(preimage), vector.preimage);
-  const mPrime = await sdk.compositeMessageRepresentative(sdk.DID_ENVELOPE_CONTEXT, preimage);
+  const mPrime = await sdk.messageRepresentative(sdk.DID_ENVELOPE_CONTEXT, preimage);
   assert.equal(toHex(mPrime), vector.m_prime);
   assert.equal(sdk.didEnvelopeHeader(fields, vector.signature), vector.did_envelope);
 });
 
-test("the vector's signature is the controller's over the message representative", async () => {
-  const xy = hex(vector.controller_public_key);
-  const raw = new Uint8Array(65);
-  raw[0] = 4;
-  raw.set(xy, 1);
-  const key = await crypto.subtle.importKey("raw", raw, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
-  const sig = hex(vector.signature.classical.signature);
-  const ecdsa = { name: "ECDSA", hash: "SHA-256" };
-  assert.ok(await crypto.subtle.verify(ecdsa, key, sig, hex(vector.m_prime)));
-  const other = hex(vector.m_prime);
-  other[other.length - 1] ^= 1;
-  assert.equal(await crypto.subtle.verify(ecdsa, key, sig, other), false);
+test("the vector's signature is an ML-DSA-65 account signature by the controller's key", async () => {
+  assert.equal(hex(vector.controller_public_key).length, sdk.ML_DSA_65_PUBLIC_KEY_LEN);
+  assert.equal(hex(vector.signature.ml_dsa).length, sdk.ML_DSA_65_SIGNATURE_LEN);
+  assert.deepEqual(Object.keys(vector.signature), ["ml_dsa"]);
+  const legs = { mlDsa: hex(vector.signature.ml_dsa) };
+  assert.deepEqual(sdk.accountSignatureJson(legs), vector.signature);
+  assert.throws(() => sdk.accountSignatureJson({ mlDsa: new Uint8Array(64) }), /3309/);
 });
 
 test("withRequestEnvelope signs every field with the controller's signer", async () => {
@@ -76,8 +71,8 @@ test("registerMachine sends tenzro_registerMachineIdentity with the controller's
   const rpc = { call: async (method, params) => (calls.push({ method, params }), { did: "did:tenzro:machine:x" }) };
   const identity = new sdk.IdentityClient(rpc);
   const controller = {
-    p256PublicKey: () => hex(vector.controller_public_key),
-    signComposite: async () => [hex(vector.signature.classical.signature), null],
+    mlDsaPublicKey: () => hex(vector.controller_public_key),
+    signAccount: async () => ({ mlDsa: hex(vector.signature.ml_dsa), slhDsa: null }),
   };
   const params = {
     controllerDid: vector.did,
@@ -105,8 +100,6 @@ test("registerMachine sends tenzro_registerMachineIdentity with the controller's
   const ts = Number(take(8).readBigUInt64BE(0));
   assert.ok(Math.abs(ts - Date.now()) < 60_000, "a fresh timestamp");
   take(16);
-  assert.deepEqual(JSON.parse(take(u32()).toString("utf8")), {
-    classical: { form: "raw", signature: vector.signature.classical.signature },
-  });
+  assert.deepEqual(JSON.parse(take(u32()).toString("utf8")), { ml_dsa: vector.signature.ml_dsa });
   assert.equal(o, header.length);
 });

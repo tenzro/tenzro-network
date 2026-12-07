@@ -301,7 +301,7 @@ async fn every_registry_architecture_loads_and_decodes() {
                 line(format!("FAIL {}: no loader: {why}", e.id()));
                 continue;
             }
-            Loader::Media | Loader::Onnx | Loader::Planned => continue,
+            Loader::Media | Loader::Onnx | Loader::Planned | Loader::External(_) => continue,
         };
         let unknown: Vec<&str> = archs
             .iter()

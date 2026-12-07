@@ -17,11 +17,13 @@ pub const MAX_VALIDATOR_WEIGHT_BPS: u32 = 1_000;
 pub struct ValidatorInfo {
     /// The validator's account address.
     pub address: Address,
-    /// The validator's hardware-held composite key.
+    /// The validator's hardware-held ML-DSA key.
     pub public_key: ValidatorPublicKey,
-    /// The node's Ed25519 key, derived from its hardware. It signs the
-    /// node's peer bindings and availability attestations, and it signed the
-    /// validator's registration. It is not a network address: where to
+    /// The node's transport identity: the Ed25519 key the peer-to-peer
+    /// library names the node by, derived from its hardware. It is a
+    /// library key format, not Tenzro authority: it names the peer and
+    /// signed the validator's registration to show the registrant runs that
+    /// peer. It is not a network address: where to
     /// reach the validator is a per-boot endpoint it announces signed by
     /// `public_key` (see [`crate::announce`]).
     pub node_key: [u8; 32],

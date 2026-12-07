@@ -5,9 +5,15 @@
 #include "tz_hash.h"
 #include "tz_json.h"
 
-/* What the release key signs a targets document under (the channel's domain). */
-static const char TARGETS_DOMAIN[] = "tenzro-update/1\ntargets\n";
-static const char SPEC[] = "tenzro-update/1";
+/* What the release keys sign a targets document under (the channel's domain). */
+static const char TARGETS_DOMAIN[] = "tenzro-update/3\ntargets\n";
+static const char SPEC[] = "tenzro-update/3";
+/* The context string of each scheme's signatures on update documents. */
+static const char ML_DSA_CONTEXT[] = "tenzro/update/ml-dsa";
+static const char SLH_DSA_CONTEXT[] = "tenzro/update/slh-dsa";
+/* The names the key ids are made with. */
+static const char ML_DSA_NAME[] = "ML-DSA-65";
+static const char SLH_DSA_NAME[] = "SLH-DSA-SHAKE-192s";
 
 static int hex_value(char c)
 {
@@ -97,43 +103,6 @@ static int base64_decode(const char *s, size_t len, uint8_t *out, size_t capacit
     return 1;
 }
 
-/* r || s of a DER `SEQUENCE { INTEGER r, INTEGER s }` for P-256. */
-static int der_to_raw(const uint8_t *der, size_t len, uint8_t raw[64])
-{
-    size_t at = 2, part;
-
-    if (len < 8 || der[0] != 0x30 || (size_t)der[1] != len - 2) {
-        return 0;
-    }
-    for (part = 0; part < 2; part++) {
-        size_t n;
-        const uint8_t *v;
-        if (at + 2 > len || der[at] != 0x02) {
-            return 0;
-        }
-        n = der[at + 1];
-        v = der + at + 2;
-        if (n == 0 || at + 2 + n > len) {
-            return 0;
-        }
-        /* Minimal encoding, positive: a leading zero only before a high bit. */
-        if ((v[0] & 0x80) != 0 || (n > 1 && v[0] == 0 && (v[1] & 0x80) == 0)) {
-            return 0;
-        }
-        if (v[0] == 0 && n > 1) {
-            v++;
-            n--;
-        }
-        if (n > 32) {
-            return 0;
-        }
-        memset(raw + 32 * part, 0, 32 - n);
-        memcpy(raw + 32 * part + 32 - n, v, n);
-        at += 2 + der[at + 1];
-    }
-    return at == len;
-}
-
 /* ---- The envelope: {"payload": base64, "signatures": [{"keyid", "sig"}]} ---- */
 
 struct envelope {
@@ -196,19 +165,52 @@ static int signature_member(void *ctx, const char *key, size_t key_len, const ch
 }
 
 /*
- * Whether one of `signatures` is the release key's over `digest`: an entry
- * naming the key's id with a signature that verifies. Entries for other keys
- * are passed over; a malformed entry fails the envelope.
+ * The id an envelope lists a key under: SHA-256 of the scheme's name, a
+ * newline and the key. `work` holds them while they are hashed.
  */
-static tz_status release_signed(const char *signatures, size_t len, const uint8_t release_key[65],
-                                const uint8_t digest[32])
+static tz_status key_id(const char *scheme, const uint8_t *key, size_t key_len,
+                        uint8_t *work, size_t work_len, uint8_t id[32])
+{
+    size_t n = strlen(scheme);
+
+    if (work_len < n + 1 + key_len) {
+        return TZ_ERR_RESPONSE;
+    }
+    memcpy(work, scheme, n);
+    work[n] = '\n';
+    memcpy(work + n + 1, key, key_len);
+    return tz_sha256(work, n + 1 + key_len, id) == 0 ? TZ_OK : TZ_ERR_HASH;
+}
+
+/*
+ * Whether `signatures` holds both of the release keys' signatures over
+ * `message`: an entry naming the ML-DSA-65 key's id with a signature that
+ * verifies, and one naming the SLH-DSA key's id with a signature that
+ * verifies. Neither stands in for the other. Entries for other keys, and
+ * entries of a trusted key whose signature is not one of its scheme, count
+ * for nothing; a malformed entry fails the envelope. `work` holds one
+ * signature at a time.
+ */
+static tz_status release_signed(const char *signatures, size_t len,
+                                const tz_update_release_keys *keys,
+                                const uint8_t *message, size_t message_len,
+                                uint8_t *work, size_t work_len)
 {
     struct tz_json r;
-    uint8_t keyid[32], named[32];
-    int signed_by_release = 0;
+    uint8_t ml_dsa_id[32], slh_dsa_id[32], named[32];
+    int ml_dsa_signed = 0, slh_dsa_signed = 0;
+    tz_status status;
 
-    if (tz_sha256(release_key, 65, keyid) != 0) {
-        return TZ_ERR_HASH;
+    if (work_len < TZ_SLH_DSA_SIG_LEN) {
+        return TZ_ERR_RESPONSE;
+    }
+    status = key_id(ML_DSA_NAME, keys->ml_dsa, TZ_ML_DSA_65_KEY_LEN, work, work_len, ml_dsa_id);
+    if (status != TZ_OK) {
+        return status;
+    }
+    status = key_id(SLH_DSA_NAME, keys->slh_dsa, TZ_SLH_DSA_KEY_LEN, work, work_len, slh_dsa_id);
+    if (status != TZ_OK) {
+        return status;
     }
     r.p = signatures;
     r.end = signatures + len;
@@ -220,36 +222,32 @@ static tz_status release_signed(const char *signatures, size_t len, const uint8_
     }
     do {
         struct signature s;
-        uint8_t sig[72], raw[64];
-        size_t sig_len = 0;
 
         memset(&s, 0, sizeof(s));
         if (!tz_json_object(&r, signature_member, &s) || s.keyid == NULL || s.sig == NULL ||
             !lower_hex(s.keyid, s.keyid_len, named, 32)) {
             return TZ_ERR_RESPONSE;
         }
-        if (memcmp(named, keyid, 32) != 0) {
-            continue;
-        }
-        if (s.sig_len == 128) {
-            if (!lower_hex(s.sig, s.sig_len, raw, 64)) {
-                return TZ_ERR_RESPONSE;
+        if (memcmp(named, ml_dsa_id, 32) == 0) {
+            if (lower_hex(s.sig, s.sig_len, work, TZ_ML_DSA_65_SIG_LEN) &&
+                tz_ml_dsa_65_verify(keys->ml_dsa, (const uint8_t *)ML_DSA_CONTEXT,
+                                    sizeof(ML_DSA_CONTEXT) - 1, message, message_len,
+                                    work) == 0) {
+                ml_dsa_signed = 1;
             }
-        } else {
-            sig_len = s.sig_len / 2;
-            if (s.sig_len % 2 != 0 || sig_len > sizeof(sig) ||
-                !lower_hex(s.sig, s.sig_len, sig, sig_len) || !der_to_raw(sig, sig_len, raw)) {
-                return TZ_ERR_RESPONSE;
+        } else if (memcmp(named, slh_dsa_id, 32) == 0) {
+            if (lower_hex(s.sig, s.sig_len, work, TZ_SLH_DSA_SIG_LEN) &&
+                tz_slh_dsa_shake_192s_verify(keys->slh_dsa, (const uint8_t *)SLH_DSA_CONTEXT,
+                                             sizeof(SLH_DSA_CONTEXT) - 1, message, message_len,
+                                             work) == 0) {
+                slh_dsa_signed = 1;
             }
-        }
-        if (tz_p256_verify(release_key, digest, raw) == 0) {
-            signed_by_release = 1;
         }
     } while (tz_json_take(&r, ','));
     if (!tz_json_take(&r, ']') || (tz_json_space(&r), r.p != r.end)) {
         return TZ_ERR_RESPONSE;
     }
-    return signed_by_release ? TZ_OK : TZ_ERR_SIGNATURE;
+    return ml_dsa_signed && slh_dsa_signed ? TZ_OK : TZ_ERR_SIGNATURE;
 }
 
 /* ---- The targets document ---- */
@@ -436,7 +434,7 @@ static int targets_member(void *ctx, const char *key, size_t key_len, const char
 }
 
 tz_status tz_update_target_of(const char *envelope, size_t envelope_len,
-                              const uint8_t release_key[65],
+                              const tz_update_release_keys *keys,
                               const char *platform, uint64_t installed_version,
                               uint8_t *scratch, size_t scratch_len,
                               tz_update_target *target)
@@ -446,12 +444,11 @@ tz_status tz_update_target_of(const char *envelope, size_t envelope_len,
     struct targets t;
     struct tz_json r;
     const char *payload;
-    size_t payload_b64_len, payload_len = 0, platform_len;
-    uint8_t digest[32];
+    size_t payload_b64_len, payload_len = 0, platform_len, message_len;
     tz_status status;
 
-    if (envelope == NULL || release_key == NULL || release_key[0] != 0x04 || platform == NULL ||
-        scratch == NULL || target == NULL || scratch_len <= domain_len) {
+    if (envelope == NULL || keys == NULL || keys->ml_dsa == NULL || keys->slh_dsa == NULL ||
+        platform == NULL || scratch == NULL || target == NULL || scratch_len <= domain_len) {
         return TZ_ERR_ARGUMENT;
     }
     platform_len = strlen(platform);
@@ -476,14 +473,17 @@ tz_status tz_update_target_of(const char *envelope, size_t envelope_len,
                        &payload_len)) {
         return TZ_ERR_RESPONSE;
     }
-    if (tz_sha256(scratch, domain_len + payload_len, digest) != 0) {
-        return TZ_ERR_HASH;
+    message_len = domain_len + payload_len;
+    if (message_len > TZ_UPDATE_DOCUMENT_MAX) {
+        return TZ_ERR_RESPONSE;
     }
-    status = release_signed(e.signatures, e.signatures_len, release_key, digest);
+    /* The rest of the scratch holds each signature while it is checked. */
+    status = release_signed(e.signatures, e.signatures_len, keys, scratch, message_len,
+                            scratch + message_len, scratch_len - message_len);
     if (status != TZ_OK) {
         return status;
     }
-    /* Signed by the release key: now what it says. */
+    /* Signed by both release keys: now what it says. */
     memset(target, 0, sizeof(*target));
     memset(&t, 0, sizeof(t));
     t.platform = platform;

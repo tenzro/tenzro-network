@@ -28,7 +28,7 @@ use base64::engine::general_purpose::STANDARD_NO_PAD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tenzro_crypto::hybrid_seal::{self, HybridPublicKey, HybridRecipient, HybridSealed};
-use tenzro_crypto::{CompositeSignature, HybridSigner, PqPolicy, SignatureContext};
+use tenzro_crypto::{AccountSignature, AccountSigner, SlhDsaPolicy, SignatureContext};
 use zeroize::Zeroizing;
 
 use crate::error::MailboxError;
@@ -83,12 +83,12 @@ pub struct RecipientCard {
     /// The hybrid key ([`HybridPublicKey::encode`]), base64 in JSON.
     #[serde(with = "base64_bytes")]
     pub key: Vec<u8>,
-    /// The P-256 key (`x || y`) that signed, hex in JSON.
+    /// The ML-DSA-65 key that signed, hex in JSON.
     #[serde(with = "hex_bytes")]
     pub public_key: Vec<u8>,
     /// Signature over [`recipient_card_preimage`] under
     /// [`SignatureContext::Mailbox`].
-    pub signature: CompositeSignature,
+    pub signature: AccountSignature,
 }
 
 /// A recipient whose card held.
@@ -110,16 +110,15 @@ async fn signed_by(
     did: &str,
     public_key: &[u8],
     message: &[u8],
-    signature: &CompositeSignature,
+    signature: &AccountSignature,
 ) -> Result<bool, MailboxError> {
     Ok(ledger.did_key(did, public_key).await?.is_some_and(|k| {
         verify(
-            &k.key,
-            k.rp_id.as_deref(),
+            &k,
             SignatureContext::Mailbox,
             message,
             signature,
-            PqPolicy::WhenPresent,
+            SlhDsaPolicy::WhenPresent,
         )
     }))
 }
@@ -129,7 +128,7 @@ impl RecipientCard {
     pub fn new(
         did: &str,
         key: &HybridPublicKey,
-        identity: &dyn HybridSigner,
+        identity: &dyn AccountSigner,
     ) -> Result<Self, MailboxError> {
         let signature = identity
             .sign(
@@ -140,7 +139,7 @@ impl RecipientCard {
         Ok(Self {
             did: did.to_string(),
             key: key.encode(),
-            public_key: identity.public_key().p256.clone(),
+            public_key: identity.public_key().ml_dsa.clone(),
             signature,
         })
     }
@@ -182,12 +181,12 @@ pub struct ShareManifest {
     /// SHA-256 of the age file, hex in JSON.
     #[serde(with = "hex_bytes")]
     pub file_sha256: Vec<u8>,
-    /// The P-256 key (`x || y`) that signed, hex in JSON.
+    /// The ML-DSA-65 key that signed, hex in JSON.
     #[serde(with = "hex_bytes")]
     pub public_key: Vec<u8>,
     /// Signature over [`share_manifest_preimage`] under
     /// [`SignatureContext::Mailbox`].
-    pub signature: CompositeSignature,
+    pub signature: AccountSignature,
 }
 
 impl ShareManifest {
@@ -300,7 +299,7 @@ pub fn share(
     content: &[u8],
     recipients: &[VerifiedRecipient],
     sharer: &str,
-    identity: &dyn HybridSigner,
+    identity: &dyn AccountSigner,
 ) -> Result<SharedFile, MailboxError> {
     if recipients.is_empty() {
         return Err(files_error("a file is shared with at least one recipient"));
@@ -332,7 +331,7 @@ pub fn share(
             sharer: sharer.to_string(),
             recipients: dids,
             file_sha256: digest.to_vec(),
-            public_key: identity.public_key().p256.clone(),
+            public_key: identity.public_key().ml_dsa.clone(),
             signature,
         },
     })
@@ -364,7 +363,7 @@ pub async fn reshare(
     key: &dyn HybridRecipient,
     remaining: &[VerifiedRecipient],
     sharer: &str,
-    identity: &dyn HybridSigner,
+    identity: &dyn AccountSigner,
     ledger: &dyn Ledger,
 ) -> Result<SharedFile, MailboxError> {
     let content = open(&shared.sealed, &shared.manifest, key, ledger).await?;

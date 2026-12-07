@@ -2,10 +2,10 @@ import { RpcClient } from "@tenzro/core";
 import { TypedTxClient } from "@tenzro/core";
 import {
   ACCOUNT_OWNER_SIGNATURE_CONTEXT,
-  compositeMessageRepresentative,
-  compositeSignatureJson,
+  messageRepresentative,
+  accountSignatureJson,
 } from "@tenzro/core";
-import type { HybridSigner } from "@tenzro/core";
+import type { AccountSigner } from "@tenzro/core";
 import { validateSplitRule, type SplitRule } from "./settle";
 import { LedgerSettlement, SettlementParams } from "@tenzro/core";
 
@@ -69,7 +69,7 @@ export class SettlementClient {
    * `Payment` transaction `signer` signs locally. Refunds on one record never
    * exceed what it paid.
    */
-  async refundPayment(signer: HybridSigner, payRef: string, amount: bigint): Promise<unknown> {
+  async refundPayment(signer: AccountSigner, payRef: string, amount: bigint): Promise<unknown> {
     return this.sendPaymentOp(signer, refundOp(payRef, amount));
   }
 
@@ -78,12 +78,12 @@ export class SettlementClient {
    * divided by after the fee; `null` clears it. A `Payment` transaction
    * `signer` signs locally.
    */
-  async setPayeeSplit(signer: HybridSigner, rule: SplitRule | null): Promise<unknown> {
+  async setPayeeSplit(signer: AccountSigner, rule: SplitRule | null): Promise<unknown> {
     if (rule) validateSplitRule(rule);
     return this.sendPaymentOp(signer, { set_split: { rule } });
   }
 
-  private sendPaymentOp(signer: HybridSigner, op: Record<string, unknown>): Promise<unknown> {
+  private sendPaymentOp(signer: AccountSigner, op: Record<string, unknown>): Promise<unknown> {
     return new TypedTxClient(this.rpc).send(signer, { kind: "Payment", fields: { op } });
   }
 
@@ -131,17 +131,17 @@ export class SettlementClient {
    * key and signs the close request once, for now; the node claims the
    * highest voucher on chain and reports what is due.
    */
-  async closePaymentChannel(signer: HybridSigner, channelId: string): Promise<ChannelClose> {
+  async closePaymentChannel(signer: AccountSigner, channelId: string): Promise<ChannelClose> {
     const id = parseEscrowId(channelId);
     const timestampMs = Date.now();
     const message = ownerRequestMessage("tenzro_closePaymentChannel", id, timestampMs);
-    const mPrime = await compositeMessageRepresentative(ACCOUNT_OWNER_SIGNATURE_CONTEXT, message);
-    const [p256, pq] = await signer.signComposite(mPrime);
+    const mPrime = await messageRepresentative(ACCOUNT_OWNER_SIGNATURE_CONTEXT, message);
+    const legs = await signer.signAccount(mPrime);
     return this.rpc.call<ChannelClose>("tenzro_closePaymentChannel", {
       channel_id: channelId,
       timestamp_ms: timestampMs,
-      public_key: bytesToHex(signer.p256PublicKey()),
-      signature: compositeSignatureJson(p256, pq),
+      public_key: bytesToHex(signer.mlDsaPublicKey()),
+      signature: accountSignatureJson(legs),
     });
   }
 }

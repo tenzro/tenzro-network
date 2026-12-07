@@ -34,7 +34,6 @@ use parking_lot::RwLock;
 use serde::Deserialize;
 use serde_json::Value;
 use tenzro_cluster::{MembershipBook, MembershipError, VerifiedMembership};
-use tenzro_device_key::HardwareSigner;
 use tenzro_iroh::lan_discovery::{LanBinding, LanDiscovery, Sighting};
 use tenzro_model::cluster::{self, ClusterMember, MemberReachability};
 use tenzro_storage::{CF_IDENTITIES, KvStore};
@@ -45,7 +44,7 @@ use tenzro_types::cluster_membership::{
 use tracing::{debug, info, warn};
 
 use crate::node::{NetworkProviderEntry, TenzroNode};
-use crate::passkey_rpc::{CustodyOperation, custody_challenge_digest, parse_params};
+use crate::custody_rpc::{CustodyOperation, custody_challenge_digest, parse_params};
 use crate::rpc::JsonRpcError;
 
 /// Storage key prefix of a held membership list, under `CF_IDENTITIES`.
@@ -71,20 +70,10 @@ pub fn custody_digest(
     )
 }
 
-/// This machine's hardware key: the key its machine DID derives from and the
-/// key that accepts memberships and signs local-network bindings.
-fn machine_signer() -> Option<&'static dyn HardwareSigner> {
-    crate::identity_bootstrap::machine_signer()
-}
-
 /// This machine's DID, derived from its hardware key. `None` on a machine with
 /// no TPM or Secure Enclave, which therefore cannot be a cluster member.
 pub fn machine_did() -> Option<String> {
-    let key = machine_signer()?.public_key_sec1().ok()?;
-    Some(format!(
-        "did:tenzro:machine:{}",
-        tenzro_types::did_derivation::machine_device_id(&key)
-    ))
+    crate::identity_bootstrap::machine_did()
 }
 
 /// A co-member found on the local network whose binding checked.
@@ -131,7 +120,7 @@ impl ClusterIdentity {
 
     /// An identity backed by `storage`, holding every list persisted there
     /// that still verifies.
-    pub fn with_storage(storage: Arc<dyn KvStore>, rp_id: &str, chain_id: u64) -> Self {
+    pub fn with_storage(storage: Arc<dyn KvStore>, chain_id: u64) -> Self {
         let this = Self {
             storage: Some(storage.clone()),
             ..Self::new(chain_id)
@@ -145,7 +134,7 @@ impl ClusterIdentity {
             };
             match serde_json::from_slice::<SignedClusterMembership>(&bytes) {
                 Ok(record) => {
-                    if let Err(e) = this.offer(record, rp_id) {
+                    if let Err(e) = this.offer(record) {
                         warn!(error = %e, "Stored cluster membership no longer verifies");
                     }
                 }
@@ -160,7 +149,6 @@ impl ClusterIdentity {
     pub fn offer(
         &self,
         record: SignedClusterMembership,
-        rp_id: &str,
     ) -> Result<bool, MembershipError> {
         // Every announcement repeats the lists its sender holds; the one
         // already held needs no second verification.
@@ -175,7 +163,6 @@ impl ClusterIdentity {
         let chain_id = self.chain_id;
         self.hold(VerifiedMembership::verify(
             record,
-            rp_id,
             |operator: &str, membership: &[u8; 32], nonce: &[u8; 16]| {
                 custody_digest(chain_id, operator, membership, nonce)
             },
@@ -199,13 +186,13 @@ impl ClusterIdentity {
 
     /// Offer every membership list carried by `providers`' announcements.
     /// Lists that do not verify, or are older than the one held, are dropped.
-    fn ingest(&self, providers: &[NetworkProviderEntry], rp_id: &str) {
+    fn ingest(&self, providers: &[NetworkProviderEntry]) {
         for entry in providers {
             let Some(profile) = entry.announcement.cluster_profile.as_ref() else {
                 continue;
             };
             for record in &profile.memberships {
-                if let Err(e) = self.offer(record.clone(), rp_id) {
+                if let Err(e) = self.offer(record.clone()) {
                     debug!(endpoint = %entry.announcement.iroh_endpoint_id, error = %e, "Cluster membership not taken");
                 }
             }
@@ -261,20 +248,43 @@ impl ClusterIdentity {
         }
     }
 
-    /// Record a local-network sighting if its binding checks against a
-    /// cluster this machine shares with it. Returns the member DID.
-    fn record_sighting(&self, self_did: &str, sighting: &Sighting) -> Option<String> {
+    /// Whether a sighting is worth asking for its binding: it claims a
+    /// co-member of `self_did` not yet verified at that endpoint. An
+    /// announcement is unsigned, so this admits nothing.
+    fn awaits_binding(&self, self_did: &str, sighting: &Sighting) -> bool {
+        let claims_co_member = self
+            .book
+            .read()
+            .co_members(self_did)
+            .iter()
+            .any(|did| did.rsplit(':').next() == Some(sighting.member_id.as_str()));
+        claims_co_member
+            && !self
+                .lan
+                .read()
+                .contains_key(&sighting.endpoint_id.to_string())
+    }
+
+    /// Record the endpoint `endpoint_id` as the member `binding` names if
+    /// the binding checks against a cluster this machine shares with it.
+    /// Returns the member DID.
+    fn record_sighting(
+        &self,
+        self_did: &str,
+        endpoint_id: tenzro_iroh::EndpointId,
+        binding: &LanBinding,
+    ) -> Option<String> {
         let member = self.book.read().verify_lan_peer(
             self_did,
-            &sighting.binding.member_id,
-            sighting.endpoint_id.as_bytes(),
-            &sighting.binding.signature,
+            &binding.member_id,
+            endpoint_id.as_bytes(),
+            &binding.signature,
         )?;
         self.lan.write().insert(
-            sighting.endpoint_id.to_string(),
+            endpoint_id.to_string(),
             LanMember {
                 member_did: member.clone(),
-                endpoint_id: sighting.endpoint_id,
+                endpoint_id,
             },
         );
         Some(member)
@@ -314,7 +324,15 @@ impl ClusterIdentity {
 
     /// Announce this machine on the local network and admit the co-members it
     /// finds there, for as long as the node runs.
-    pub fn spawn_lan_discovery(self: &Arc<Self>, endpoint: tenzro_iroh::Endpoint) {
+    ///
+    /// `store` is the discovery store `endpoint` answers from: this machine's
+    /// signed binding is served there, and a sighted endpoint is asked for
+    /// its own before it counts as a member.
+    pub fn spawn_lan_discovery(
+        self: &Arc<Self>,
+        endpoint: tenzro_iroh::Endpoint,
+        store: Arc<tenzro_iroh::DiscoveryStore>,
+    ) {
         if self
             .lan_started
             .swap(true, std::sync::atomic::Ordering::AcqRel)
@@ -324,7 +342,7 @@ impl ClusterIdentity {
         let Some(self_did) = machine_did() else {
             return;
         };
-        let discovery = match LanDiscovery::start(endpoint.id()) {
+        let discovery = match LanDiscovery::start(endpoint.id(), store) {
             Ok(d) => d,
             Err(e) => {
                 warn!(error = %e, "Local-network cluster discovery not started");
@@ -334,19 +352,32 @@ impl ClusterIdentity {
         let this = Arc::clone(self);
         let listener = discovery.clone();
         let did = self_did.clone();
+        let dialer = endpoint.clone();
         tokio::spawn(async move {
             use futures::StreamExt;
             let mut sightings = listener.sightings().await;
             while let Some(s) = sightings.next().await {
-                if let Some(member) = this.record_sighting(&did, &s) {
+                if !this.awaits_binding(&did, &s) {
+                    continue;
+                }
+                // The announcement is only a claim: the signed binding comes
+                // from the announced endpoint itself.
+                let binding = match tenzro_iroh::lan_discovery::fetch_binding(&dialer, &s).await {
+                    Ok(binding) => binding,
+                    Err(e) => {
+                        debug!(endpoint = %s.endpoint_id, error = %e, "No local-network binding from a sighted endpoint");
+                        continue;
+                    }
+                };
+                if let Some(member) = this.record_sighting(&did, s.endpoint_id, &binding) {
                     debug!(member = %member, endpoint = %s.endpoint_id, "Cluster member found on the local network");
                 }
             }
         });
         tokio::spawn(async move {
-            let Some(signer) = machine_signer() else {
+            if crate::identity_bootstrap::machine_ml_dsa_public().is_none() {
                 return;
-            };
+            }
             let member_id = self_did.rsplit(':').next().unwrap_or_default().to_string();
             let mut interval = tokio::time::interval(LAN_ANNOUNCE_INTERVAL);
             loop {
@@ -354,10 +385,10 @@ impl ClusterIdentity {
                 let addrs: Vec<std::net::SocketAddr> =
                     endpoint.addr().ip_addrs().copied().collect();
                 let digest = lan_binding_digest(&self_did, endpoint.id().as_bytes());
-                let binding = match signer.sign_prehash(&digest) {
+                let binding = match crate::identity_bootstrap::machine_sign_digest(&digest) {
                     Ok(sig) => LanBinding {
                         member_id: member_id.clone(),
-                        signature: sig.to_vec(),
+                        signature: sig,
                     },
                     Err(e) => {
                         warn!(error = %e, "Could not sign the local-network cluster binding");
@@ -376,8 +407,7 @@ impl ClusterIdentity {
 /// Take in the membership lists carried by current announcements.
 fn refresh(node: &Arc<TenzroNode>) -> Vec<NetworkProviderEntry> {
     let providers = node.network_providers_snapshot();
-    node.cluster_identity()
-        .ingest(&providers, node.http_surface().webauthn_rp_id());
+    node.cluster_identity().ingest(&providers);
     providers
 }
 
@@ -555,21 +585,24 @@ pub(crate) async fn handle_accept_membership(params: Option<Value>) -> Result<Va
     {
         return Err(invalid("cluster_did must be a cluster DID"));
     }
-    let (Some(signer), Some(did)) = (machine_signer(), machine_did()) else {
+    let (Some(public_key), Some(did)) = (
+        crate::identity_bootstrap::machine_ml_dsa_public(),
+        machine_did(),
+    ) else {
         return Err(refused(
             "this machine has no hardware key, so it cannot be a cluster member",
         ));
     };
-    let public_key = signer
-        .public_key_sec1()
-        .map_err(|e| refused(format!("hardware key unavailable: {e}")))?;
-    let signature = signer
-        .sign_prehash(&acceptance_digest(&req.cluster_did, &did, req.seq))
-        .map_err(|e| refused(format!("hardware key refused to sign: {e}")))?;
+    let signature = crate::identity_bootstrap::machine_sign_digest(&acceptance_digest(
+        &req.cluster_did,
+        &did,
+        req.seq,
+    ))
+    .map_err(|e| refused(format!("the machine key refused to sign: {e}")))?;
     let acceptance = MemberAcceptance {
         member_did: did,
-        public_key: public_key.to_vec(),
-        signature: signature.to_vec(),
+        public_key,
+        signature,
     };
     serde_json::to_value(acceptance).map_err(|e| invalid(e.to_string()))
 }
@@ -623,7 +656,6 @@ pub(crate) async fn handle_set_membership(
     );
     let verified = VerifiedMembership::verify(
         record,
-        node.http_surface().webauthn_rp_id(),
         |operator: &str, membership: &[u8; 32], nonce: &[u8; 16]| {
             custody_digest(chain_id, operator, membership, nonce)
         },
@@ -774,15 +806,15 @@ mod tests {
 
     #[test]
     fn a_stored_list_is_held_again_only_if_it_still_verifies() {
-        use tenzro_cluster::membership::testing::{Key, RP_ID};
+        use tenzro_cluster::membership::testing::Key;
         let store: Arc<dyn KvStore> = Arc::new(tenzro_storage::kv::MemoryStore::new());
         let (op, a) = (Key::new(1), Key::new(2));
         let record = signed(&op, "lab", 1, &[&a]);
         let cluster = record.cluster_did.clone();
-        let identity = ClusterIdentity::with_storage(store.clone(), RP_ID, TEST_CHAIN);
-        assert_eq!(identity.offer(record, RP_ID), Ok(true));
+        let identity = ClusterIdentity::with_storage(store.clone(), TEST_CHAIN);
+        assert_eq!(identity.offer(record), Ok(true));
 
-        let reopened = ClusterIdentity::with_storage(store.clone(), RP_ID, TEST_CHAIN);
+        let reopened = ClusterIdentity::with_storage(store.clone(), TEST_CHAIN);
         assert!(reopened.membership(&cluster).is_some());
 
         // A tampered stored list is not held.
@@ -799,7 +831,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            ClusterIdentity::with_storage(store, RP_ID, TEST_CHAIN)
+            ClusterIdentity::with_storage(store, TEST_CHAIN)
                 .membership(&cluster)
                 .is_none()
         );
@@ -808,15 +840,15 @@ mod tests {
     /// A list approved on one network is not held on another.
     #[test]
     fn a_list_approved_for_another_network_is_refused() {
-        use tenzro_cluster::membership::testing::{Key, RP_ID};
+        use tenzro_cluster::membership::testing::Key;
         let (op, a) = (Key::new(1), Key::new(2));
         assert!(
             ClusterIdentity::new(13380)
-                .offer(signed(&op, "lab", 1, &[&a]), RP_ID)
+                .offer(signed(&op, "lab", 1, &[&a]))
                 .is_err()
         );
         assert_eq!(
-            ClusterIdentity::new(TEST_CHAIN).offer(signed(&op, "lab", 1, &[&a]), RP_ID),
+            ClusterIdentity::new(TEST_CHAIN).offer(signed(&op, "lab", 1, &[&a])),
             Ok(true)
         );
     }
@@ -826,42 +858,45 @@ mod tests {
     /// operator's next list removes that head.
     #[test]
     fn only_verified_co_members_on_the_lan_are_heads_and_removal_takes_effect() {
-        use tenzro_cluster::membership::testing::{Key, RP_ID};
-        use tenzro_iroh::lan_discovery::{LanBinding, Sighting};
+        use tenzro_cluster::membership::testing::Key;
+        use tenzro_iroh::lan_discovery::LanBinding;
 
         let (op, a, b, stranger) = (Key::new(1), Key::new(2), Key::new(3), Key::new(4));
         let identity = ClusterIdentity::new(TEST_CHAIN);
         identity
-            .offer(signed(&op, "lab", 1, &[&a, &b]), RP_ID)
+            .offer(signed(&op, "lab", 1, &[&a, &b]))
             .unwrap();
         let endpoint_of = |key: &Key| iroh::SecretKey::from_bytes(&[key.public()[1]; 32]).public();
         let sighting = |key: &Key| {
             let endpoint = endpoint_of(key);
-            Sighting {
-                endpoint_id: endpoint,
-                addrs: Vec::new(),
-                binding: LanBinding {
+            (
+                endpoint,
+                LanBinding {
                     member_id: key.machine_did().rsplit(':').next().unwrap().to_string(),
                     signature: key.bind_lan(endpoint.as_bytes()),
                 },
-            }
+            )
         };
         let a_did = a.machine_did();
+        let record = |key: &Key| {
+            let (endpoint, binding) = sighting(key);
+            identity.record_sighting(&a_did, endpoint, &binding)
+        };
         let b_endpoint = endpoint_of(&b).to_string();
         let s_endpoint = endpoint_of(&stranger).to_string();
 
         assert_eq!(
-            identity.record_sighting(&a_did, &sighting(&b)),
+            record(&b),
             Some(b.machine_did())
         );
         assert!(identity.lan_member_of(&a_did, &b_endpoint).is_some());
         // A stranger's own valid binding names no member of a's cluster.
-        assert_eq!(identity.record_sighting(&a_did, &sighting(&stranger)), None);
+        assert_eq!(record(&stranger), None);
         assert!(identity.lan_member_of(&a_did, &s_endpoint).is_none());
         // An endpoint never sighted is not a head.
         assert!(identity.lan_member_of(&a_did, "never-sighted").is_none());
 
-        identity.offer(signed(&op, "lab", 2, &[&a]), RP_ID).unwrap();
+        identity.offer(signed(&op, "lab", 2, &[&a])).unwrap();
         assert!(identity.lan_member_of(&a_did, &b_endpoint).is_none());
     }
 

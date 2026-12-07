@@ -154,7 +154,7 @@ pub struct StakeBondCmd {
     signer_proof: Option<String>,
 
     /// For attestor with a bridge signer: the ML-DSA-65 verifying key (hex,
-    /// 1952 bytes) of the signer's second leg. Both legs are mandatory
+    /// 1952 bytes) the signer attests with
     #[arg(long, requires = "bridge_signer")]
     pq_public_key: Option<String>,
 
@@ -163,6 +163,17 @@ pub struct StakeBondCmd {
     /// `tenzro/bridge/signer/ml-dsa-65`
     #[arg(long, requires = "bridge_signer")]
     pq_proof: Option<String>,
+
+    /// For attestor with a bridge signer: the SLH-DSA-SHAKE-192s verifying
+    /// key (hex, 48 bytes) the registration also carries
+    #[arg(long, requires = "bridge_signer")]
+    slh_dsa_public_key: Option<String>,
+
+    /// For attestor with a bridge signer: the SLH-DSA key's signature (hex)
+    /// over the same bridge signer digest, context
+    /// `tenzro/bridge/signer/slh-dsa-shake-192s`
+    #[arg(long, requires = "bridge_signer")]
+    slh_dsa_proof: Option<String>,
 
     /// Accelerator classes pledged, for compute (integrated, consumer, workstation, datacentre)
     #[arg(long, value_delimiter = ',')]
@@ -209,6 +220,18 @@ impl StakeBondCmd {
                         self.pq_proof
                             .as_deref()
                             .ok_or_else(|| anyhow!("a bridge signer needs --pq-proof"))?
+                            .trim_start_matches("0x"),
+                    )?,
+                    slh_dsa_public_key: hex::decode(
+                        self.slh_dsa_public_key
+                            .as_deref()
+                            .ok_or_else(|| anyhow!("a bridge signer needs --slh-dsa-public-key"))?
+                            .trim_start_matches("0x"),
+                    )?,
+                    slh_dsa_proof: hex::decode(
+                        self.slh_dsa_proof
+                            .as_deref()
+                            .ok_or_else(|| anyhow!("a bridge signer needs --slh-dsa-proof"))?
                             .trim_start_matches("0x"),
                     )?,
                 },
@@ -542,6 +565,8 @@ mod tests {
             signer_proof: None,
             pq_public_key: None,
             pq_proof: None,
+            slh_dsa_public_key: None,
+            slh_dsa_proof: None,
             signer: StakeSigner {
                 signing: crate::keystore::SigningAccount::default(),
                 rpc: String::new(),

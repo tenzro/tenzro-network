@@ -42,7 +42,7 @@ test("the settle transaction carries the delivery", () => {
 test("a channel voucher digest and pay data match the account layout", () => {
   const account = new Uint8Array(32);
   account.fill(0x11, 12);
-  assert.equal(hex(sdk.channelVoucherDigest("eip155:8453", account, 7, 1000n)), "046c669c72b5951a78639fc0849f070e8a5c2a8d0ddc0760d631aac95a2523d9");
+  assert.equal(hex(sdk.channelVoucherDigest("eip155:8453", account, 7, 1000n)), "9b7fd7912a9003545b8e1e548d2a8365fa7e045a219f5fdbda0922be9a803b47");
   const d = sdk.payData(new Uint8Array(32).fill(1), new Uint8Array(32).fill(2), new Uint8Array(32).fill(3), 30);
   assert.equal(d.length, 104);
   assert.equal(hex(d.slice(96)), "000000000000001e");

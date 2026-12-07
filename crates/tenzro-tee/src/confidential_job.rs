@@ -81,6 +81,8 @@ pub struct JobAttestationPolicy<'a> {
     pub gpu_references: &'a [(u8, Vec<Vec<u8>>)],
     /// Verification time, unix seconds.
     pub now: u64,
+    /// The lowest platform levels accepted of a confidential VM.
+    pub minimums: crate::verify::minimums::Minimums,
 }
 
 /// Verify a workload's attestation against `policy`.
@@ -103,6 +105,7 @@ pub fn verify_job_evidence(
                     expected_user_data: policy.challenge.to_vec(),
                     max_age_secs: 600,
                     nvidia_jwks: None,
+                    minimums: policy.minimums,
                 },
             )
         }
@@ -137,6 +140,8 @@ pub fn verify_job_evidence(
                 user_data: nonce.to_vec(),
                 tcb_status: "ReferenceValuesMatched".to_string(),
                 platform_id: device.device_id.into_bytes(),
+                // A device certificate names the GPU, not who holds it.
+                custody: crate::verify::HardwareCustody::OperatorOwned,
                 measurements: Vec::new(),
                 details,
             })

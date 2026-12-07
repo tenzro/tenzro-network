@@ -6,10 +6,10 @@ import type { RpcClient } from './rpc';
 export interface VerifyResult {
   /** Whether the signature is valid */
   valid: boolean;
-  /** Whether the ML-DSA leg was present and verified. */
-  pq_leg_verified: boolean;
-  /** Whether the account has an ML-DSA key enrolled. */
-  pq_enrolled: boolean;
+  /** Whether the SLH-DSA leg was present and verified. */
+  slh_dsa_leg_verified: boolean;
+  /** Whether the account has an SLH-DSA key enrolled. */
+  slh_dsa_enrolled: boolean;
 }
 
 /** Result of a VRF proof verification. */
@@ -34,12 +34,12 @@ export class CryptoClient {
   constructor(private readonly rpc: RpcClient) {}
 
   /**
-   * Verify a composite signature over a message against an account's P-256
-   * key, in the signed-message context. The node also checks the ML-DSA leg
-   * when the account has enrolled one.
-   * @param publicKey - Hex-encoded P-256 public key
+   * Verify an account signature over a message against an account's
+   * ML-DSA-65 key, in the signed-message context. The node also checks the
+   * SLH-DSA leg when the account has enrolled one.
+   * @param publicKey - Hex-encoded ML-DSA-65 public key (1952 bytes)
    * @param messageHex - The message bytes, hex
-   * @param signature - The composite signature in the network's JSON form (as `compositeSignatureJson` builds it)
+   * @param signature - The account signature in the network's JSON form (as `accountSignatureJson` builds it)
    */
   async verifySignature(
     publicKey: string,

@@ -655,7 +655,7 @@ fn slot_key(slot: &str) -> Vec<u8> {
 fn proof_vectors() -> Value {
     let stored = StoredAgentTerms {
         terms: terms(base_scope()),
-        root: tenzro_types::agent_terms::RootKind::Passkey,
+        root: tenzro_types::agent_terms::RootKind::Human,
         version: 3,
         approval_digest: "aa".repeat(32),
         updated_at_ms: NOW as i64,

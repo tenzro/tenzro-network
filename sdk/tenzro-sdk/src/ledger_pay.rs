@@ -14,9 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::rpc::RpcClient;
-use crate::wallet::{
-    HybridSigner, account_address, composite_message_representative, composite_signature_json,
-};
+use crate::wallet::{AccountSigner, account_address, checked_ml_dsa_key, sign_account};
 
 /// Signature context of a payment authorization.
 pub use crate::payment::PAYMENT_AUTHORIZATION_CONTEXT;
@@ -522,11 +520,12 @@ impl LedgerPayments {
     pub async fn pay(
         &self,
         q: &LedgerQuote,
-        signer: &dyn HybridSigner,
+        signer: &dyn AccountSigner,
         idempotency_key: &str,
         account: Option<[u8; 32]>,
     ) -> Result<PaidPayment, PaymentError> {
-        let public_key = signer.p256_public_key();
+        let public_key = checked_ml_dsa_key(signer)
+            .map_err(|e| PaymentError::new("settlement_failed", e.to_string()))?;
         let payer = account.unwrap_or_else(|| account_address(&public_key));
         let id = payment_id(idempotency_key, &payer, &q.payee, &q.request_digest);
         let expected = ExpectedPayment {
@@ -563,9 +562,7 @@ impl LedgerPayments {
             usd_e6: q.usd_e6,
             resellers: &q.resellers,
         });
-        let m_prime = composite_message_representative(PAYMENT_AUTHORIZATION_CONTEXT, &message);
-        let (p256, ml_dsa) = signer
-            .sign_composite(&m_prime)
+        let signature = sign_account(signer, PAYMENT_AUTHORIZATION_CONTEXT, &message)
             .await
             .map_err(|e| PaymentError::new("settlement_failed", e.to_string()))?;
         let params = json!({
@@ -576,7 +573,7 @@ impl LedgerPayments {
                 "payment_id": id,
                 "authorization": {
                     "public_key": hex::encode(public_key),
-                    "signature": composite_signature_json(&p256, ml_dsa.as_deref()),
+                    "signature": signature,
                     "max_amount": q.chosen.amount.to_string(),
                     "asset": q.chosen.asset,
                     "binding": {
@@ -659,7 +656,7 @@ impl LedgerPayments {
         payee: &str,
         price: &str,
         accept: &[&str],
-        signer: &dyn HybridSigner,
+        signer: &dyn AccountSigner,
         idempotency_key: &str,
         account: Option<[u8; 32]>,
         resellers: &[ResellerCommission],

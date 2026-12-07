@@ -5,6 +5,10 @@
 //! Whatever travels inside a stream is the application's own: seal it end to
 //! end before writing it. The node only moves the bytes.
 //!
+//! The certificate publication is signed with the node's access-token key,
+//! the ES256 (P-256) key its JWTs carry: a login credential in the
+//! external JWT format, never account authority.
+//!
 //! The node serves this only when its operator turned it on, and the wire
 //! format may still change. Built with the `app-transport` feature.
 
@@ -31,7 +35,7 @@ pub const LISTENER: &str = "app-transport";
 /// FIPS 204 context of a welcome's ML-DSA-65 signature.
 pub const WELCOME_PQ_CONTEXT: &[u8] = b"tenzro/app-transport/welcome";
 
-const WELCOME_DOMAIN: &[u8] = b"tenzro/app-transport/welcome/v1";
+const WELCOME_DOMAIN: &[u8] = b"tenzro/app-transport/welcome/v2";
 const PUBLICATION_DOMAIN: &[u8] = b"tenzro/pinned-cert/v1";
 const CLOCK_SKEW_SECS: u64 = 5 * 60;
 const ML_DSA_65_VK_LEN: usize = 1952;
@@ -68,7 +72,6 @@ pub enum Frame {
         device: String,
         expires_at: u64,
         signature: String,
-        pq_signature: String,
     },
     /// Device to node: who may open streams to it.
     Listen {
@@ -298,14 +301,11 @@ pub fn verify_publication(
     Ok(current)
 }
 
-/// The node keys a welcome is checked against.
+/// The node key a welcome is checked against.
 #[derive(Debug, Clone)]
 pub struct WelcomeKeys {
-    /// The node's access-token key.
-    pub node_key: p256::ecdsa::VerifyingKey,
-    /// The node's ML-DSA-65 key (`#pq-key-1` of its DID document); the
-    /// ML-DSA-65 signature is checked too when given.
-    pub ml_dsa_key: Option<Vec<u8>>,
+    /// The node's ML-DSA-65 machine key (`#pq-key-1` of its DID document).
+    pub ml_dsa_key: Vec<u8>,
 }
 
 fn ml_dsa_verify(vk: &[u8], ctx: &[u8], msg: &[u8], sig: &[u8]) -> bool {
@@ -333,26 +333,18 @@ pub fn verify_welcome(welcome: &Frame, nonce: &str, keys: &WelcomeKeys) -> SdkRe
         device,
         expires_at,
         signature,
-        pq_signature,
     } = welcome
     else {
         return Err(SdkError::AuthenticationError("not a welcome".into()));
     };
     let digest = welcome_digest(nonce, did, device, *expires_at);
-    keys.node_key
-        .verify_prehash(&digest, &signature_of(signature)?)
-        .map_err(|_| {
-            SdkError::AuthenticationError("the welcome is not signed by the node's key".into())
-        })?;
-    if let Some(ml_dsa_key) = &keys.ml_dsa_key {
-        let pq = URL_SAFE_NO_PAD
-            .decode(pq_signature)
-            .map_err(|e| SdkError::AuthenticationError(format!("ML-DSA-65 signature: {e}")))?;
-        if !ml_dsa_verify(ml_dsa_key, WELCOME_PQ_CONTEXT, &digest, &pq) {
-            return Err(SdkError::AuthenticationError(
-                "the welcome is not signed by the node's ML-DSA-65 key".into(),
-            ));
-        }
+    let signature = URL_SAFE_NO_PAD
+        .decode(signature)
+        .map_err(|e| SdkError::AuthenticationError(format!("ML-DSA-65 signature: {e}")))?;
+    if !ml_dsa_verify(&keys.ml_dsa_key, WELCOME_PQ_CONTEXT, &digest, &signature) {
+        return Err(SdkError::AuthenticationError(
+            "the welcome is not signed by the node's ML-DSA-65 key".into(),
+        ));
     }
     Ok(())
 }
@@ -785,25 +777,36 @@ mod tests {
 
     #[test]
     fn a_welcome_passes_only_with_the_nodes_signature_over_this_nonce() {
-        let key = node_key();
-        let welcome = Frame::Welcome {
+        use ml_dsa::signature::Keypair;
+        use ml_dsa::{B32, MlDsa65, SigningKey};
+        let node = SigningKey::<MlDsa65>::from_seed(&B32::from([9u8; 32]));
+        let digest = welcome_digest("n1", "did:a", "phone", 99);
+        let welcome = |signature: String| Frame::Welcome {
             did: "did:a".into(),
             device: "phone".into(),
             expires_at: 99,
-            signature: signed(&key, &welcome_digest("n1", "did:a", "phone", 99)),
-            pq_signature: String::new(),
+            signature,
         };
+        let signed_by_node = welcome(
+            URL_SAFE_NO_PAD.encode(
+                node.expanded_key()
+                    .sign_deterministic(&digest, WELCOME_PQ_CONTEXT)
+                    .unwrap()
+                    .encode(),
+            ),
+        );
         let keys = WelcomeKeys {
-            node_key: *key.verifying_key(),
-            ml_dsa_key: None,
+            ml_dsa_key: node.verifying_key().encode().to_vec(),
         };
-        assert!(verify_welcome(&welcome, "n1", &keys).is_ok());
-        assert!(verify_welcome(&welcome, "n2", &keys).is_err());
-        let with_pq = WelcomeKeys {
-            ml_dsa_key: Some(vec![0u8; ML_DSA_65_VK_LEN]),
-            ..keys
+        assert!(verify_welcome(&signed_by_node, "n1", &keys).is_ok());
+        assert!(verify_welcome(&signed_by_node, "n2", &keys).is_err());
+        let another = WelcomeKeys {
+            ml_dsa_key: vec![0u8; ML_DSA_65_VK_LEN],
         };
-        assert!(verify_welcome(&welcome, "n1", &with_pq).is_err());
+        assert!(verify_welcome(&signed_by_node, "n1", &another).is_err());
+        // A P-256 signature by the node's access-token key vouches for nothing.
+        let p256_signed = welcome(signed(&node_key(), &digest));
+        assert!(verify_welcome(&p256_signed, "n1", &keys).is_err());
     }
 
     #[test]

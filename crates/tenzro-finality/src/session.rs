@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::Digest;
 use crate::committee::{Committee, ValidatorIndex};
 use crate::error::{FinalityError, Result};
-use crate::key::{CompositeSignature, ValidatorPublicKey};
+use crate::key::{ValidatorSignature, ValidatorPublicKey};
 
 /// Domain separator of a session certificate.
 pub const SESSION_CERTIFICATE_DOMAIN: &[u8] = b"tenzro/consensus/session-certificate";
@@ -29,7 +29,7 @@ pub struct SessionCertificate {
     /// The certified session key.
     pub session_key: ValidatorPublicKey,
     /// Composite signature by the validator's hardware key.
-    pub signature: CompositeSignature,
+    pub signature: ValidatorSignature,
 }
 
 /// The message a session certificate's hardware signature covers.

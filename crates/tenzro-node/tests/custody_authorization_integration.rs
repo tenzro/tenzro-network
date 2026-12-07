@@ -11,6 +11,8 @@
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tenzro_node::{NodeConfig, RpcServer, TenzroNode};
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
+use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
 use tokio::sync::broadcast;
 
 struct TestNode {
@@ -32,6 +34,11 @@ impl TestNode {
                 bind_addr: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
                 ..Default::default()
             },
+            // Every node the binary starts has a genesis, so its chain has a
+            // block from the first moment; the keystore reads judge
+            // time-bound rules at the latest block's time and have no answer
+            // on a chain with no block.
+            genesis: Some(tenzro_node::config::GenesisConfig::default_testnet()),
             ..Default::default()
         };
         let mut node = TenzroNode::new(config).await.expect("node creation");
@@ -68,14 +75,14 @@ impl TestNode {
             .expect("JSON parse")
     }
 
-    /// Enroll a passkey account and return `(account_address, credential_id)`.
+    /// Enroll an account key and return `(account_address, credential_id)`.
     ///
-    /// Enrolment is authorized the way a browser does it: a custody challenge
-    /// binding the credential to its ML-DSA-65 key, asserted by the passkey
-    /// and co-signed by that key.
+    /// Enrolment is authorized the way a device does it: a custody challenge
+    /// binding the credential to its keys, signed by both the ML-DSA-65 and
+    /// the SLH-DSA key.
     async fn enroll(&self, name: &str, cred: u8) -> (String, String) {
-        let passkey = tenzro_crypto::p256::P256KeyPair::generate();
-        let resp = self.enroll_key(name, &passkey, cred, 0).await;
+        let key = TestAccountSigner::with_slh_dsa(cred);
+        let resp = self.enroll_key(name, &key, cred, 0).await;
         let account = resp["result"]["smart_account_address"]
             .as_str()
             .unwrap_or_else(|| panic!("enroll failed: {resp}"))
@@ -83,26 +90,25 @@ impl TestNode {
         (account, hex::encode(vec![cred; 16]))
     }
 
-    /// Enroll `passkey` with credential id `[cred; 16]` and `salt`, returning
+    /// Enroll `key` with credential id `[cred; 16]` and `salt`, returning
     /// the raw JSON-RPC response.
     async fn enroll_key(
         &self,
         name: &str,
-        passkey: &tenzro_crypto::p256::P256KeyPair,
+        key: &TestAccountSigner,
         cred: u8,
         salt: u64,
     ) -> Value {
-        use sha2::Digest as _;
-
-        let xy = passkey.public_key_bytes().to_vec();
+        let ml_dsa = key.public_key().ml_dsa.clone();
+        let slh_dsa = key.public_key().slh_dsa.clone().expect("an SLH-DSA key");
         let credential_id = vec![cred; 16];
 
         let issued = self
             .rpc(
                 "tenzro_createCustodyChallenge",
                 json!({
-                    "account_address": hex::encode(&xy),
-                    "operation": "enroll_passkey",
+                    "account_address": hex::encode(&ml_dsa),
+                    "operation": "enroll_key",
                     "target_hex": hex::encode(&credential_id),
                 }),
             )
@@ -111,51 +117,33 @@ impl TestNode {
             .as_str()
             .unwrap_or_else(|| panic!("no challenge: {issued}"))
             .to_string();
-        let challenge = issued["result"]["webauthn_challenge"]
-            .as_str()
-            .expect("webauthn_challenge")
-            .to_string();
+        let digest = hex::decode(
+            issued["result"]["challenge_hex"]
+                .as_str()
+                .expect("challenge_hex")
+                .trim_start_matches("0x"),
+        )
+        .expect("challenge hex");
+        let signature = key
+            .sign(SignatureContext::AccountOwner, &digest)
+            .expect("the key signs");
 
         let rp_id = tenzro_node::config::DEFAULT_WEBAUTHN_RP_ID;
-        let cdj = format!(
-            r#"{{"type":"webauthn.get","challenge":"{}","origin":"https://{}","crossOrigin":false}}"#,
-            challenge,
-            rp_id
-        )
-        .into_bytes();
-        let mut authenticator_data = sha2::Sha256::digest(rp_id.as_bytes()).to_vec();
-        authenticator_data.push(0x01 | tenzro_crypto::webauthn::AUTH_DATA_FLAG_UV);
-        authenticator_data.extend_from_slice(&0u32.to_be_bytes());
-        let signer = tenzro_crypto::p256::P256Signer::from_keypair(passkey);
-        let signature = signer.sign_prehash(&tenzro_crypto::webauthn::webauthn_signed_hash(
-            &authenticator_data,
-            &cdj,
-        ));
-
         self.rpc(
-            "tenzro_enrollPasskey",
+            "tenzro_enrollAccountKey",
             json!({
                 "display_name": name,
-                "passkey_public_key_hex": format!("04{}", hex::encode(&xy)),
+                "account_public_key_hex": hex::encode(&ml_dsa),
+                "slh_dsa_public_key_hex": hex::encode(&slh_dsa),
                 "credential_id_hex": hex::encode(&credential_id),
                 "registration_authenticator_data_hex": hex::encode(
-                    registration_authenticator_data(rp_id, &credential_id, &xy)
+                    registration_authenticator_data(rp_id, &credential_id, key.external_public_key())
                 ),
                 "salt": salt,
-                "ml_dsa_public_key_hex": hex::encode(enrolment_pq_key(&xy).verifying_key_bytes()),
                 "authorization": {
                     "challenge_id": challenge_id,
                     "credential_id_hex": hex::encode(&credential_id),
-                    "ml_dsa_signature_hex": enrolment_pq_leg(
-                        &xy,
-                        issued["result"]["challenge_hex"].as_str().expect("challenge_hex"),
-                    ),
-                    "assertion": {
-                        "authenticator_data": authenticator_data,
-                        "client_data_json": cdj,
-                        "signature": signature.as_bytes().to_vec(),
-                        "user_handle": null,
-                    },
+                    "signature": serde_json::to_value(&signature).expect("signature json"),
                 },
             }),
         )
@@ -166,25 +154,6 @@ impl TestNode {
         let _ = self.shutdown.send(());
         let _ = self.handle.await;
     }
-}
-
-/// The ML-DSA-65 key the hardware holding the passkey `xy` enrols with it.
-fn enrolment_pq_key(xy: &[u8]) -> tenzro_crypto::pq::MlDsaSigningKey {
-    use sha2::Digest as _;
-    tenzro_crypto::pq::MlDsaSigningKey::from_seed(&sha2::Sha256::digest(xy)).expect("pq key")
-}
-
-/// The ML-DSA-65 leg of an enrolment authorization over the custody
-/// challenge `challenge_hex`, hex.
-fn enrolment_pq_leg(xy: &[u8], challenge_hex: &str) -> String {
-    let digest = hex::decode(challenge_hex.trim_start_matches("0x")).expect("challenge hex");
-    hex::encode(enrolment_pq_key(xy).sign(
-        tenzro_crypto::composite::LABEL_MLDSA65_P256,
-        &tenzro_crypto::composite::message_representative(
-            tenzro_crypto::composite::SignatureContext::AccountOwner,
-            &digest,
-        ),
-    ))
 }
 
 /// A device-bound registration's `authenticatorData` for `rp_id`, carrying
@@ -290,7 +259,7 @@ async fn enrolling_a_brand_new_account_still_works() {
 #[tokio::test]
 async fn re_enrolling_a_passkey_returns_its_identity_and_creates_nothing() {
     let n = TestNode::boot().await;
-    let passkey = tenzro_crypto::p256::P256KeyPair::generate();
+    let passkey = TestAccountSigner::with_slh_dsa(0xa7);
 
     let first = n.enroll_key("Owner", &passkey, 0xa7, 0).await;
     let did = first["result"]["did"]

@@ -354,8 +354,9 @@ fn relayer_keys_pay_fees_only() {
 /// (file, item, what it must call): every approval a root gives (terms,
 /// step-up, agent governance, a DID's service entries, a machine root's governance ballot, the node's
 /// pre-submission check) goes through
-/// the one root verification, whatever the root is (any passkey of the
-/// identity's keystore on chain, or a machine).
+/// the one root verification, whatever the root is (any ML-DSA-65 key of the
+/// identity's keystore on chain, or a machine): the root's ML-DSA-65 signature,
+/// with the SLH-DSA leg of a key enrolled on chain.
 const ROOT_APPROVAL_PATHS: &[(&str, &str, &str)] = &[
     (
         "crates/tenzro-vm/src/native/agent_terms.rs",
@@ -375,22 +376,27 @@ const ROOT_APPROVAL_PATHS: &[(&str, &str, &str)] = &[
     (
         "crates/tenzro-vm/src/native/agent_terms.rs",
         "pub fn verify_root_approval(",
-        "check_passkey_root(",
+        "verify_root_approval_under(",
     ),
     (
         "crates/tenzro-vm/src/native/agent_terms.rs",
-        "pub fn verify_root_approval(",
+        "pub fn verify_root_approval_under(",
+        "check_human_root(",
+    ),
+    (
+        "crates/tenzro-vm/src/native/agent_terms.rs",
+        "pub fn verify_root_approval_under(",
         "machine_root_key(",
     ),
     (
         "crates/tenzro-vm/src/native/agent_terms.rs",
-        "pub fn verify_root_approval(",
-        "enrolled_pq_key(",
+        "pub fn verify_root_approval_under(",
+        "key_with_enrolled_leg(",
     ),
     (
         "crates/tenzro-vm/src/native/agent_terms.rs",
-        "pub fn verify_root_approval(",
-        "verify_for_relying_party(",
+        "pub fn verify_root_approval_under(",
+        "verify_account_signature(",
     ),
     (
         "crates/tenzro-vm/src/native/did_services.rs",

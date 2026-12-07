@@ -1,4 +1,4 @@
-"""Split vectors (sdk/fixtures/split), intermediary shares, plans and the composite signature forms."""
+"""Split vectors (sdk/fixtures/split), intermediary shares, plans and the account signature form."""
 
 import base64
 import json
@@ -18,7 +18,7 @@ from tenzro.settlement import (
     sign_plan_payment,
     split_rule_hash,
 )
-from tenzro.wallet import WebAuthnAssertion, composite_signature_json, webauthn_challenge_of
+from tenzro.wallet import AccountSignatureLegs, account_signature_json
 
 
 def test_every_split_vector_divides_and_hashes_as_the_chain_does():
@@ -51,11 +51,14 @@ def test_facilitator_and_relayer_lines_are_held_to_an_agents_terms():
     check_intermediary_share(_rule([{"role": "referrer", "recipient": {"address": "4" * 64}, "basis": {"bps": 3000}}]), 10_000, 0)
 
 
-def test_a_passkey_assertion_is_the_webauthn_form_of_the_p256_leg():
-    sig = composite_signature_json(WebAuthnAssertion(b"\x01\x02", b"\x03", b"\x04\x05"), None)
-    assert sig == {"classical": {"form": "web_authn", "authenticator_data": "0102", "client_data_json": "03", "signature": "0405"}}
-    assert composite_signature_json(b"\x09", b"\x07") == {"classical": {"form": "raw", "signature": "09"}, "pq": "07"}
-    assert webauthn_challenge_of(b"abc") == "ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0"
+def test_an_account_signature_is_the_ml_dsa_leg_and_the_slh_dsa_leg_when_the_key_has_one():
+    ml, slh = bytes([5]) * 3309, bytes([6]) * 16224
+    assert account_signature_json(AccountSignatureLegs(ml)) == {"ml_dsa": ml.hex()}
+    assert account_signature_json(AccountSignatureLegs(ml, slh)) == {"ml_dsa": ml.hex(), "slh_dsa": slh.hex()}
+    with pytest.raises(ValueError):
+        account_signature_json(AccountSignatureLegs(b"	"))
+    with pytest.raises(ValueError):
+        account_signature_json(AccountSignatureLegs(ml, b"	"))
 
 
 def test_a_plan_binds_its_split_and_pays_an_x402_plan_requirement(rpc, signer):

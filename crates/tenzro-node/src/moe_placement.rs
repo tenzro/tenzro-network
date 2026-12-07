@@ -133,7 +133,7 @@ pub fn fault_ledger() -> &'static FaultLedger {
 pub fn announced_key(
     node: &crate::node::TenzroNode,
     provider: &Address,
-) -> Option<tenzro_crypto::composite::CompositePublicKey> {
+) -> Option<tenzro_crypto::account_signature::AccountPublicKey> {
     let did = node
         .network_providers_snapshot()
         .into_iter()
@@ -230,8 +230,8 @@ pub fn plan_placement(
 /// for the provider's machine DID, both legs. A receipt signed by any other
 /// key proves nothing about that provider.
 pub fn receipt_key_is_announced(
-    receipt_key: &tenzro_crypto::composite::CompositePublicKey,
-    announced_key: Option<&tenzro_crypto::composite::CompositePublicKey>,
+    receipt_key: &tenzro_crypto::account_signature::AccountPublicKey,
+    announced_key: Option<&tenzro_crypto::account_signature::AccountPublicKey>,
 ) -> bool {
     announced_key == Some(receipt_key)
 }
@@ -347,14 +347,14 @@ mod tests {
 
     #[test]
     fn a_receipt_key_must_be_the_announced_key() {
-        use tenzro_crypto::composite::{HybridSigner, testing::TestHybridSigner};
-        let a = TestHybridSigner::hybrid(1).public_key().clone();
-        let b = TestHybridSigner::hybrid(2).public_key().clone();
-        let a_classical =
-            tenzro_crypto::composite::CompositePublicKey::new(a.p256.clone(), None).unwrap();
+        use tenzro_crypto::account_signature::{AccountSigner, testing::TestAccountSigner};
+        let a = TestAccountSigner::with_slh_dsa(1).public_key().clone();
+        let b = TestAccountSigner::with_slh_dsa(2).public_key().clone();
+        let a_ml_dsa_only =
+            tenzro_crypto::account_signature::AccountPublicKey::new(a.ml_dsa.clone(), None).unwrap();
         assert!(receipt_key_is_announced(&a, Some(&a)));
         assert!(!receipt_key_is_announced(&a, Some(&b)));
         assert!(!receipt_key_is_announced(&a, None));
-        assert!(!receipt_key_is_announced(&a, Some(&a_classical)));
+        assert!(!receipt_key_is_announced(&a, Some(&a_ml_dsa_only)));
     }
 }

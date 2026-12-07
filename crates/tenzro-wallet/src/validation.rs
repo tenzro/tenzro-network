@@ -28,9 +28,10 @@ const MAX_GAS_PRICE: u64 = 1_000_000_000_000;
 /// priced in USD at the rate in force.
 const MIN_GAS_PRICE: u64 = 1;
 
-/// Longest memo that is a fee payer's consent: its account, key and both
-/// signature legs in hex (the ML-DSA-65 signature alone is 3.3 KB).
-pub const MAX_FEE_PAYER_CONSENT_LENGTH: usize = 8_000;
+/// Longest memo that is a fee payer's consent: its account, its ML-DSA-65
+/// key (1952 bytes), the ML-DSA-65 signature (3309 bytes) and the optional
+/// SLH-DSA signature (16224 bytes), all in hex.
+pub const MAX_FEE_PAYER_CONSENT_LENGTH: usize = 44_000;
 
 /// Maximum memo length (1 KB)
 const MAX_MEMO_LENGTH: usize = 1024;
@@ -375,7 +376,7 @@ impl TransactionValidator {
 
     /// An ordinary memo is held to the configured length. A memo that is a
     /// well-formed fee payer consent (`tenzro_crypto::fee_payer`) carries
-    /// two signatures and is held to [`MAX_FEE_PAYER_CONSENT_LENGTH`]
+    /// an ML-DSA-65 key and signature and is held to [`MAX_FEE_PAYER_CONSENT_LENGTH`]
     /// instead; one that only starts with the consent prefix is an ordinary
     /// memo here.
     fn validate_memo(&self, tx: &Transaction, errors: &mut Vec<ValidationError>) {
@@ -648,14 +649,14 @@ mod tests {
     /// prefix is still too long.
     #[test]
     fn a_fee_payer_consent_may_exceed_the_memo_length() {
-        use tenzro_crypto::composite::HybridSigner;
+        use tenzro_crypto::account_signature::AccountSigner;
         use tenzro_crypto::fee_payer::{FeePayerConsent, MEMO_PREFIX, consent_digest};
         let validator = TransactionValidator::new();
-        let payer = tenzro_crypto::composite::testing::TestHybridSigner::hybrid(7);
+        let payer = tenzro_crypto::account_signature::testing::TestAccountSigner::new(7);
         let mut tx = create_valid_transfer();
         let consent = FeePayerConsent {
             fee_payer: payer.address(),
-            public_key: payer.public_key().p256.clone(),
+            public_key: payer.public_key().ml_dsa.clone(),
             signature: payer
                 .sign(
                     tenzro_crypto::SignatureContext::FeePayer,
@@ -663,7 +664,7 @@ mod tests {
                 )
                 .unwrap(),
         };
-        let memo = consent.to_memo().unwrap();
+        let memo = consent.to_memo();
         assert!(memo.len() > MAX_MEMO_LENGTH && memo.len() <= MAX_FEE_PAYER_CONSENT_LENGTH);
         tx.memo = Some(memo);
         validator.validate(&tx).unwrap();

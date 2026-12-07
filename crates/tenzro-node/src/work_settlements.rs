@@ -807,8 +807,8 @@ mod tests {
     /// record.
     #[tokio::test]
     async fn a_settled_inference_answers_with_every_field_from_its_settlement() {
-        use tenzro_crypto::composite::testing::TestHybridSigner;
-        use tenzro_crypto::composite::{HybridSigner as _, SignatureContext};
+        use tenzro_crypto::account_signature::testing::TestAccountSigner;
+        use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
         use tenzro_types::payment_authorization::{
             PaymentAuthorization, PaymentBinding, TNZO_ASSET, pay_ref,
             payment_authorization_preimage,
@@ -818,17 +818,11 @@ mod tests {
         const CHAIN: u64 = 1337;
         let (s, _d) = store();
         let mut state = tenzro_vm::StateAdapter::with_storage(s.clone());
-        let payer = TestHybridSigner::hybrid(41);
+        let payer = TestAccountSigner::new(41);
         let payer_addr = payer.address();
         let payee = Address::new([0x7a; 32]);
         let amount: u128 = 3_000_000_000_000_000_000;
         state.set_balance(payer_addr.as_bytes(), 2 * amount);
-        tenzro_vm::account_keys::set_enrolled_pq_key(
-            &mut state,
-            &payer.public_key().p256,
-            payer.public_key().pq.clone().unwrap(),
-            &mut Vec::new(),
-        );
 
         let binding = PaymentBinding {
             request_digest: [0x31; 32],
@@ -848,7 +842,7 @@ mod tests {
         );
         let authorization = PaymentAuthorization {
             resellers: Vec::new(),
-            public_key: payer.public_key().p256.clone(),
+            public_key: payer.public_key().ml_dsa.clone(),
             signature: payer
                 .sign(SignatureContext::PaymentAuthorization, &preimage)
                 .unwrap(),

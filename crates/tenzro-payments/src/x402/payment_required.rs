@@ -73,7 +73,7 @@ pub struct X402PaymentRequired {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct X402PaymentRequirement {
-    /// Scheme identifier (`tenzro-hybrid`, `upto`, `batch-settlement`,
+    /// Scheme identifier (`tenzro-mldsa65`, `upto`, `batch-settlement`,
     /// `exact-eip3009`, `permit2`, `erc7710`). Selects the scheme backend.
     pub scheme: String,
     /// CAIP-2 network (`tenzro:<chain id>`, `eip155:8453`, ...).
@@ -226,7 +226,7 @@ mod tests {
             ResourceInfo::new("https://api.example/paid"),
             vec![
                 X402PaymentRequirement::new(
-                    "tenzro-hybrid",
+                    "tenzro-mldsa65",
                     "tenzro:1337",
                     "1000",
                     "0xabc",

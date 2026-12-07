@@ -266,7 +266,7 @@ mod tests {
                 "disk": { "used_pct": 37, "level": "ok", "assessment": { "free_bytes": 5_000_000_000u64 } },
                 "machine_did": "did:tenzro:machine:m1",
                 "operator_did": "did:tenzro:human:op",
-                "update": { "binary_version": "0.2.2", "state": "current" },
+                "update": { "binary_version": env!("CARGO_PKG_VERSION"), "state": "current" },
                 "payee": "0x00000000000000000000000000000000000000aa",
             })),
             syncing: Some(json!({
@@ -341,7 +341,7 @@ mod tests {
         );
         assert_eq!(
             s["update"],
-            json!({ "current": "0.2.2", "latest": "0.2.9", "severity": "recommended", "auto": null })
+            json!({ "current": env!("CARGO_PKG_VERSION"), "latest": "0.2.9", "severity": "recommended", "auto": null })
         );
         assert_eq!(s["conditions"], 2);
     }

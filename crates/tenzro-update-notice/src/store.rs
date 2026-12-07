@@ -123,7 +123,7 @@ mod tests {
     fn the_cache_survives_a_restart_and_serves_the_same_bytes() {
         let d = tempfile::tempdir().unwrap();
         let k = key(1);
-        let keys = vec![k.public_sec1()];
+        let keys = vec![k.public_key()];
         let bytes = signed(&k, &notice("0.2.2", Severity::Security));
         assert!(matches!(
             NoticeStore::open(d.path())
@@ -144,7 +144,7 @@ mod tests {
     fn a_cached_notice_that_expired_while_the_node_was_down_is_not_served() {
         let d = tempfile::tempdir().unwrap();
         let k = key(1);
-        let keys = vec![k.public_sec1()];
+        let keys = vec![k.public_key()];
         let n = notice("0.2.2", Severity::Normal);
         let expires = n.expires_ms;
         NoticeStore::open(d.path())
@@ -161,7 +161,7 @@ mod tests {
     fn only_a_newer_notice_replaces_the_cached_one() {
         let d = tempfile::tempdir().unwrap();
         let k = key(1);
-        let keys = vec![k.public_sec1()];
+        let keys = vec![k.public_key()];
         let s = NoticeStore::open(d.path());
         let p = policy(&keys, NOW);
         let v3 = signed(&k, &notice("0.2.9", Severity::Normal));
@@ -187,7 +187,7 @@ mod tests {
     fn a_refused_notice_leaves_nothing_on_disk() {
         let d = tempfile::tempdir().unwrap();
         let k = key(1);
-        let keys = vec![k.public_sec1()];
+        let keys = vec![k.public_key()];
         let s = NoticeStore::open(d.path());
         assert!(
             s.offer(
@@ -203,7 +203,7 @@ mod tests {
     fn status_is_the_read_function_for_the_assistant() {
         let d = tempfile::tempdir().unwrap();
         let k = key(1);
-        let keys = vec![k.public_sec1()];
+        let keys = vec![k.public_key()];
         let s = NoticeStore::open(d.path());
         let p = policy(&keys, NOW);
         let none = s.status(&p);

@@ -41,7 +41,8 @@ pub enum TenzroUri {
     Blob {
         /// 64-character lowercase hex BLAKE3 hash of the blob.
         hash: String,
-        /// Optional provider hint — node-id (hex Ed25519 public key) of a
+        /// Optional provider hint — node-id (hex Ed25519 transport endpoint id,
+        /// which carries no authority) of a
         /// peer believed to have the blob. The resolver MAY use this as a
         /// preferred dial target before falling back to discovery.
         provider_hint: Option<String>,

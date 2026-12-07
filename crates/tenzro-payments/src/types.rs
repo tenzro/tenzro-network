@@ -30,11 +30,10 @@ pub struct PaymentChallenge {
 
 /// A payment credential submitted by a client
 ///
-/// Hybrid signing: every internal Tenzro credential carries BOTH
-/// classical (Ed25519) and post-quantum (ML-DSA-65) signatures plus the
-/// corresponding public keys. External-protocol passthroughs (Stripe,
-/// Coinbase, EIP-3009) leave the PQ leg empty and are verified through
-/// their own gateway-specific paths, not the hybrid verifier.
+/// Every Tenzro credential carries the payer's ML-DSA-65 signature and
+/// public key. External-protocol passthroughs (Stripe, Coinbase, EIP-3009)
+/// carry no Tenzro signature and are verified in the format their own
+/// protocol fixes, by their own gateway-specific paths.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaymentCredential {
     /// Credential ID
@@ -51,11 +50,10 @@ pub struct PaymentCredential {
     pub amount: u128,
     /// Asset
     pub asset: String,
-    /// Composite signature over the credential message (P-256 leg, plus the
-    /// ML-DSA-65 leg when the payer has one); `None` for external
+    /// The payer's account signature over the credential message; `None` for external
     /// passthroughs verified by external facilitators.
     #[serde(default)]
-    pub signature: Option<tenzro_crypto::composite::CompositeSignature>,
+    pub signature: Option<tenzro_crypto::account_signature::AccountSignature>,
     /// Additional protocol-specific data
     pub extra: HashMap<String, serde_json::Value>,
 }

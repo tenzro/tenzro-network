@@ -73,7 +73,7 @@ impl A2aSender {
         let passkey = passkey_holder::PasskeyHolder::generate();
         let registry = node.identity_registry().expect("identity registry");
         let mut pending = registry
-            .prepare_human(vec![7; 16], passkey.public_xy(), "a2a sender".into())
+            .prepare_human(vec![7; 16], passkey.account_key().clone(), "a2a sender".into())
             .await
             .expect("prepare");
         let mut slot = [0u8; 32];
@@ -274,8 +274,7 @@ async fn agent_tool_calls_over_mcp_and_a2a_are_signed_records_that_verify_offlin
         EvidencePack, Jurisdiction, Oversight, ProvenRecord, STATE_NAMESPACE, vm_storage_key,
     };
     let node_did = tenzro_node::tool_call_record::signer_did(&signer);
-    let mut key = vec![0x04];
-    key.extend_from_slice(&signer.identity().p256);
+    let key = signer.identity().ml_dsa.clone();
     let slots = [
         (
             "agent_audit:aa:0000000000000003".to_string(),
@@ -284,8 +283,8 @@ async fn agent_tool_calls_over_mcp_and_a2a_are_signed_records_that_verify_offlin
         (
             tenzro_types::identity::identity_slot(&node_did),
             json!({
-                "did": node_did, "controller_pubkey": key, "key_type": "p256",
-                "pq_verifying_key": signer.identity().pq.clone().unwrap_or_default(),
+                "did": node_did, "controller_pubkey": key, "key_type": "ML-DSA-65",
+                "slh_dsa_verifying_key": signer.identity().slh_dsa.clone().unwrap_or_default(),
             }),
         ),
     ];

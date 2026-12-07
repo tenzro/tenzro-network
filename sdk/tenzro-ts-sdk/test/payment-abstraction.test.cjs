@@ -97,8 +97,8 @@ function fakeNode(record) {
 }
 
 const signer = {
-  p256PublicKey: () => new Uint8Array(64).fill(3),
-  signComposite: async () => [new Uint8Array(64).fill(1), undefined],
+  mlDsaPublicKey: () => new Uint8Array(1952).fill(3),
+  signAccount: async () => ({ mlDsa: new Uint8Array(3309).fill(1) }),
 };
 
 test("pay signs the chosen asset and amount, relays it, and returns the record", async () => {

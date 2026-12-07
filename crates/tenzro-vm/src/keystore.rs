@@ -1,35 +1,21 @@
-//! Passkey account keystores in consensus state (see
-//! [`tenzro_types::keystore`]): the record of each account, the indexes that
-//! find an account from any of its passkeys, the rules a
-//! [`KeystoreUpdate`] passes, and the one check that lets a passkey act for
-//! the account it is linked to.
+//! Account keystores in consensus state (see [`tenzro_types::keystore`]):
+//! the record of each account, the indexes that find an account from any of
+//! its keys, the rules a [`KeystoreUpdate`] passes, and the one check that
+//! lets a linked key act for the account.
+//!
+//! Each key a keystore links is an ML-DSA-65 key that a passkey unlocks on
+//! the person's device. The chain verifies that key's ML-DSA-65 signature
+//! and never sees a WebAuthn assertion: the relying party, credential id and
+//! authenticator a credential records describe the passkey, and are not
+//! checked here.
 
 use std::collections::BTreeSet;
 
 use sha2::{Digest, Sha256};
-use tenzro_crypto::composite::{
-    ClassicalProof, CompositePublicKey, CompositeSignature, PqPolicy, SignatureContext,
-    VerifiedLegs, verify_classical_component_for, verify_composite, verify_composite_for,
+use tenzro_crypto::account_signature::{
+    AccountPublicKey, AccountSignature, SignatureContext, SlhDsaPolicy, verify_account_signature,
+    verify_ml_dsa_component,
 };
-
-/// Verify `signature` by `key`, its passkey leg checked against `rp_id`, the
-/// relying party a keystore records the passkey under; `None` for a passkey
-/// no record pins (a key that is its own account, or the passkey an identity
-/// derives from), checked against the relying party its assertion names. No
-/// relying party is fixed for the network.
-pub fn verify_for_relying_party(
-    rp_id: Option<&str>,
-    key: &CompositePublicKey,
-    context: SignatureContext,
-    message: &[u8],
-    signature: &CompositeSignature,
-    policy: PqPolicy,
-) -> tenzro_crypto::Result<VerifiedLegs> {
-    match rp_id {
-        Some(rp_id) => verify_composite_for(rp_id, key, context, message, signature, policy),
-        None => verify_composite(key, context, message, signature, policy),
-    }
-}
 use tenzro_types::device_binding::independent_roots;
 use tenzro_types::keystore::{
     KeystoreCredential, KeystoreOp, KeystoreRecord, KeystoreUpdate, MAX_CREDENTIALS,
@@ -45,7 +31,7 @@ use crate::types::{Log, StateChange, VmTransaction};
 
 /// Selector of `KeystoreUpdate`.
 pub const SELECTOR_KEYSTORE_UPDATE: [u8; 4] = [0x01, 0x00, 0x00, 0xD4];
-/// Gas for a keystore change: up to a few P-256 and ML-DSA-65 verifications.
+/// Gas for a keystore change: up to a few ML-DSA-65 verifications.
 pub const GAS_KEYSTORE_UPDATE: u64 = 120_000;
 /// The gate of recovery rotation: from its epoch a completed recovery
 /// replaces the account's passkeys instead of adding one beside them, and
@@ -58,9 +44,6 @@ pub const RECOVERY_ROTATION_GATE: &str = "feature.recovery_rotation.activation_e
 pub const RECOVERY_CANCEL_GATE: &str = "feature.recovery_cancel.activation_epoch";
 /// Topic of the log a keystore change emits.
 pub const KEYSTORE_UPDATED_TOPIC: &[u8] = b"KeystoreUpdated";
-
-const AD_FLAG_BE: u8 = 0x08;
-const AD_FLAG_BS: u8 = 0x10;
 
 /// Refuse unless governance has the recovery factor's status lever enabled.
 fn factor_enabled(state: &dyn VmState, key: &str, factor: &str) -> Result<()> {
@@ -191,8 +174,7 @@ pub fn resolve_credential(state: &dyn VmState, rp_id: &str, credential_id: &[u8]
     read_accounts(state, &credential_key(rp_id, credential_id))
 }
 
-/// The accounts (20-byte hex) the passkey with P-256 key `public_key` is
-/// linked to.
+/// The accounts (20-byte hex) the ML-DSA-65 key `public_key` is linked to.
 pub fn accounts_of_key(state: &dyn VmState, public_key: &[u8]) -> Vec<String> {
     read_accounts(state, &public_key_key(public_key))
 }
@@ -255,78 +237,39 @@ pub fn write_record(
     edit_accounts(state, did_key(&next.owner_did), &account, true, changes)
 }
 
-/// Whether `signature` is a user-verified WebAuthn assertion, made for the
-/// relying party `rp_id`, by the passkey `public_key` over `digest` for
-/// `context`, with its ML-DSA-65 leg once one is enrolled for that key, or
-/// always under [`PqPolicy::Required`] (an account that requires the leg).
-pub fn passkey_signed(
+/// Whether `signature` is the ML-DSA-65 signature of the linked key
+/// `public_key` over `digest` for `context`, with its SLH-DSA leg once one is
+/// enrolled for that key, or always under [`SlhDsaPolicy::Required`].
+pub fn key_signed(
     state: &dyn VmState,
-    rp_id: &str,
     public_key: &[u8],
     context: SignatureContext,
     digest: &[u8],
-    signature: &CompositeSignature,
-    policy: PqPolicy,
+    signature: &AccountSignature,
+    policy: SlhDsaPolicy,
 ) -> bool {
-    if !matches!(signature.classical, ClassicalProof::WebAuthn { .. }) {
-        return false;
-    }
-    let Ok(key) = CompositePublicKey::new(
-        public_key.to_vec(),
-        crate::account_keys::enrolled_pq_key(state, public_key),
-    ) else {
+    let Ok(key) = crate::account_keys::key_with_enrolled_leg(state, public_key) else {
         return false;
     };
-    verify_composite_for(rp_id, &key, context, digest, signature, policy).is_ok()
+    verify_account_signature(&key, context, digest, signature, policy).is_ok()
 }
 
-/// Whether `signature` is the recovery signer's approval of `digest`. A
-/// signer recorded as device-bound may not present an assertion whose BE
-/// flag is set: it would then be reachable through a sync provider.
+/// Whether `signature` is the recovery signer's approval of `digest`.
 fn recovery_signed(
     state: &dyn VmState,
     signer: &RecoverySigner,
     digest: &[u8],
-    signature: &CompositeSignature,
-    policy: PqPolicy,
+    signature: &AccountSignature,
+    policy: SlhDsaPolicy,
 ) -> bool {
-    let Ok(key) = CompositePublicKey::new(
-        signer.public_key.clone(),
-        crate::account_keys::enrolled_pq_key(state, &signer.public_key),
-    ) else {
-        return false;
-    };
-    match &signature.classical {
-        ClassicalProof::WebAuthn {
-            authenticator_data, ..
-        } => {
-            if signer.rp_id.is_empty()
-                || (!signer.backup_eligible
-                    && authenticator_data
-                        .get(32)
-                        .is_none_or(|f| f & AD_FLAG_BE != 0))
-            {
-                return false;
-            }
-            verify_composite_for(
-                &signer.rp_id,
-                &key,
-                SignatureContext::RecoveryApproval,
-                digest,
-                signature,
-                policy,
-            )
-            .is_ok()
-        }
-        ClassicalProof::Raw { .. } => verify_composite(
-            &key,
-            SignatureContext::RecoveryApproval,
-            digest,
-            signature,
-            policy,
-        )
-        .is_ok(),
-    }
+    key_signed(
+        state,
+        &signer.public_key,
+        SignatureContext::RecoveryApproval,
+        digest,
+        signature,
+        policy,
+    )
 }
 
 /// Refuse a change made for another chain: its approvals sign its chain id,
@@ -400,46 +343,33 @@ fn check_acting_passkey<'a>(
     Ok(credential)
 }
 
-/// The keys `public_key` signs with for `account` at `now_ms`, and the
-/// relying party a passkey assertion by it must be for: none fixed for the
-/// account its P-256 key names (see [`verify_for_relying_party`]), or, for a
-/// passkey account whose
-/// keystore links it and lets it act (see [`check_acting_passkey`]; the
-/// relying party the keystore records for it). The ML-DSA-65 key is the one
-/// enrolled for that P-256 key.
+/// The keys `public_key` signs with for `account` at `now_ms`: the key that
+/// names the account, or a key the account's keystore links and lets act
+/// (see [`check_acting_passkey`]). The SLH-DSA key is the one enrolled for
+/// that ML-DSA-65 key.
 pub fn account_signing_key(
     state: &dyn VmState,
     public_key: &[u8],
     account: &[u8],
     now_ms: u64,
-) -> Result<(CompositePublicKey, Option<String>)> {
-    let rp_id = if tenzro_crypto::controls_account(public_key, account) {
-        None
-    } else {
+) -> Result<AccountPublicKey> {
+    if !tenzro_crypto::controls_account(public_key, account) {
         let account =
             account20(account).ok_or_else(|| refuse("the key does not name the account"))?;
         let record = read_record(state, &account).ok_or_else(|| {
             refuse("the key does not name the account, and no keystore on chain links it")
         })?;
-        Some(
-            check_acting_passkey(&record, public_key, now_ms)?
-                .rp_id
-                .clone(),
-        )
-    };
-    let key = CompositePublicKey::new(
-        public_key.to_vec(),
-        crate::account_keys::enrolled_pq_key(state, public_key),
-    )
-    .map_err(|e| refuse(format!("account key: {e}")))?;
-    // Once the account requires the ML-DSA-65 leg, a key without one acts
-    // for nothing; a key with one is held to it by its enrollment.
-    if key.pq.is_none() && crate::account_keys::pq_required(state, account) {
+        check_acting_passkey(&record, public_key, now_ms)?;
+    }
+    let key = crate::account_keys::key_with_enrolled_leg(state, public_key)?;
+    // Once the account requires the SLH-DSA leg, a key without one acts for
+    // nothing; a key with one is held to it by its enrollment.
+    if key.slh_dsa.is_none() && crate::account_keys::slh_dsa_required(state, account) {
         return Err(refuse(
-            "the account requires the ML-DSA-65 leg, and the key has no ML-DSA-65 key enrolled",
+            "the account requires the SLH-DSA leg, and the key has no SLH-DSA key enrolled",
         ));
     }
-    Ok((key, rp_id))
+    Ok(key)
 }
 
 /// Authorize a transaction whose signing key does not name its sender: the
@@ -463,14 +393,14 @@ pub fn authorize_sender(state: &dyn VmState, tx: &VmTransaction, now_ms: u64) ->
 
 /// [`authorize_sender`] from a transaction's parts: its sender, signing key,
 /// signature and the digest it signs, the keystore change it carries, if it
-/// is one, and the chain it is sent on. The passkey's assertion is verified
-/// here, for the relying party the keystore records for it.
+/// is one, and the chain it is sent on. The linked key's ML-DSA-65 signature
+/// is verified here.
 #[allow(clippy::too_many_arguments)]
 pub fn authorize_signer(
     state: &dyn VmState,
     from: &[u8],
     public_key: &[u8],
-    signature: Option<&CompositeSignature>,
+    signature: Option<&AccountSignature>,
     digest: &[u8],
     update: Option<&KeystoreUpdate>,
     chain_id: u64,
@@ -485,14 +415,12 @@ pub fn authorize_signer(
     let record = current_record(state, &account, update).map_err(|_| {
         refuse("the signing key does not name the sender account, and no keystore links it")
     })?;
-    let Some(signature) =
-        signature.filter(|s| matches!(s.classical, ClassicalProof::WebAuthn { .. }))
-    else {
+    let Some(signature) = signature else {
         return Err(refuse(
-            "a passkey account's transactions carry the passkey's WebAuthn assertion",
+            "a keystore account's transactions carry the ML-DSA-65 signature of one of its keys",
         ));
     };
-    let credential = if let Some(update) = update {
+    if let Some(update) = update {
         // A recovery is sent by the account itself, paid from its own
         // balance, signed by the passkey that is joining it: an account that
         // lost every passkey needs no other account to recover.
@@ -502,34 +430,30 @@ pub fn authorize_signer(
             KeystoreOp::RecoverWithCode { credential, .. } => Some(credential),
             _ => None,
         };
-        match record.credential_by_key(public_key) {
-            Some(credential) => credential,
-            None => {
-                let credential =
-                    joining
-                        .filter(|c| c.public_key == public_key)
-                        .ok_or_else(|| {
-                            refuse("the signing key is not a passkey of the sender account")
-                        })?;
+        if record.credential_by_key(public_key).is_none() {
+            {
+                joining
+                    .filter(|c| c.public_key == public_key)
+                    .ok_or_else(|| {
+                        refuse("the signing key is not a passkey of the sender account")
+                    })?;
                 // The account pays for its recovery, so only a recovery
                 // that carries its authority may charge it: otherwise anyone
                 // could name a passkey of their own and spend the account's
                 // balance and nonces on refused recoveries.
                 recovery_carries_authority(state, &record, update, now_ms)?;
-                credential
             }
         }
     } else {
-        check_acting_passkey(&record, public_key, now_ms)?
-    };
-    verify_classical_component_for(
-        &credential.rp_id,
+        check_acting_passkey(&record, public_key, now_ms)?;
+    }
+    verify_ml_dsa_component(
         public_key,
         SignatureContext::Transaction,
         digest,
-        &signature.classical,
+        &signature.ml_dsa,
     )
-    .map_err(|e| refuse(format!("the passkey's signature does not verify: {e}")))
+    .map_err(|e| refuse(format!("the key's signature does not verify: {e}")))
 }
 
 /// Whether a recovery the joining passkey sends from the account carries
@@ -552,7 +476,7 @@ fn recovery_carries_authority(
                     .iter()
                     .find(|s| s.public_key == a.public_key)
                     .is_some_and(|s| {
-                        recovery_signed(state, s, &digest, &a.signature, PqPolicy::Required)
+                        recovery_signed(state, s, &digest, &a.signature, SlhDsaPolicy::WhenPresent)
                     })
             });
             if record.pending_recovery.is_some() || !approved {
@@ -606,28 +530,25 @@ fn recovery_carries_authority(
     Ok(())
 }
 
-/// Check that the passkey `public_key` may approve as the human root
-/// `controller_did`, and return the relying party its assertion must be for.
-/// Before the identity has a keystore on chain, only the passkey its DID
-/// derives from may, on whichever relying party it was registered on
-/// (`None`); afterwards, any passkey
-/// linked to one of its wallets, on the relying party the keystore records
-/// for it, as long as that wallet lets one passkey act alone and the passkey
-/// counts as a root at `now_ms` (a passkey inside its add-device wait
-/// approves nothing).
-pub fn check_passkey_root(
+/// Check that the ML-DSA-65 key `public_key` may approve as the human root
+/// `controller_did`. Before the identity has a keystore on chain, only the
+/// key its DID derives from may; afterwards, any key linked to one of its
+/// wallets, as long as that wallet lets one key act alone and the key counts
+/// as a root at `now_ms` (a key inside its add-device wait approves
+/// nothing).
+pub fn check_human_root(
     state: &dyn VmState,
     controller_did: &str,
     public_key: &[u8],
     now_ms: u64,
-) -> std::result::Result<Option<String>, String> {
+) -> std::result::Result<(), String> {
     let wallets = accounts_of_did(state, controller_did);
     if wallets.is_empty() {
         return if tenzro_types::did_derivation::did_derives_from_key(controller_did, public_key) {
-            Ok(None)
+            Ok(())
         } else {
             Err(
-                "the approval must come from the passkey the controller's identity derives from"
+                "the approval must come from the key the controller's identity derives from"
                     .to_string(),
             )
         };
@@ -658,7 +579,7 @@ pub fn check_passkey_root(
             two_passkey_wallet = true;
             continue;
         }
-        return Ok(Some(credential.rp_id.clone()));
+        return Ok(());
     }
     Err(if waiting {
         "the passkey is still inside its add-device wait and approves nothing yet".to_string()
@@ -686,7 +607,7 @@ fn approving_signers(
             .enumerate()
             .find(|(_, s)| s.public_key == a.public_key)
             && factor_open(state, signer.role)
-            && recovery_signed(state, signer, digest, &a.signature, PqPolicy::Required)
+            && recovery_signed(state, signer, digest, &a.signature, SlhDsaPolicy::WhenPresent)
         {
             approvers.insert(i as u32);
         }
@@ -760,16 +681,21 @@ pub fn apply(
     {
         signers.insert(key.to_vec());
     }
+    let leg_required = crate::account_keys::slh_dsa_required(state, &update.account);
     for a in &update.approvals {
-        if let Some(credential) = counting(&a.public_key)
-            && passkey_signed(
+        // Once the account requires the SLH-DSA leg, a key without one approves nothing.
+        let has_leg = !leg_required
+            || crate::account_keys::key_with_enrolled_leg(state, &a.public_key)
+                .is_ok_and(|k| k.slh_dsa.is_some());
+        if has_leg
+            && counting(&a.public_key).is_some()
+            && key_signed(
                 state,
-                &credential.rp_id,
                 &a.public_key,
                 SignatureContext::AccountOwner,
                 &digest,
                 &a.signature,
-                PqPolicy::Required,
+                SlhDsaPolicy::WhenPresent,
             )
         {
             signers.insert(a.public_key.clone());
@@ -796,35 +722,16 @@ pub fn apply(
             .possession
             .as_ref()
             .ok_or_else(|| refuse("adding a passkey needs its proof of possession"))?;
-        let ClassicalProof::WebAuthn {
-            authenticator_data, ..
-        } = &possession.classical
-        else {
-            return Err(refuse(
-                "the new passkey proves possession with a WebAuthn assertion",
-            ));
-        };
-        let flags = *authenticator_data
-            .get(32)
-            .ok_or_else(|| refuse("the assertion carries no flags"))?;
-        if (flags & AD_FLAG_BE != 0) != new.backup_eligible
-            || (flags & AD_FLAG_BS != 0) != new.backup_state
-        {
-            return Err(refuse(
-                "the new passkey's signed assertion disagrees with its backup flags",
-            ));
-        }
-        if !passkey_signed(
+        if !key_signed(
             state,
-            &new.rp_id,
             &new.public_key,
             SignatureContext::AccountOwner,
             &digest,
             possession,
-            PqPolicy::Required,
+            SlhDsaPolicy::WhenPresent,
         ) {
             return Err(refuse(
-                "the new passkey's proof of possession does not verify",
+                "the new key's proof of possession does not verify",
             ));
         }
     }
@@ -930,19 +837,6 @@ pub fn apply(
                 return Err(refuse(
                     "a recovery is already pending; cancel or complete it first",
                 ));
-            }
-            let mut approvers: BTreeSet<u32> = BTreeSet::new();
-            for a in &update.approvals {
-                if let Some((i, signer)) = current
-                    .recovery_signers
-                    .iter()
-                    .enumerate()
-                    .find(|(_, s)| s.public_key == a.public_key)
-                    && factor_open(&*state, signer.role)
-                    && recovery_signed(state, signer, &digest, &a.signature, PqPolicy::Required)
-                {
-                    approvers.insert(i as u32);
-                }
             }
             let approvers = approving_signers(&*state, &current, update, &digest);
             let approving: Vec<&RecoverySigner> = approvers

@@ -701,7 +701,27 @@ fn cgroup_used_pct() -> Option<f64> {
         .into_iter()
         .flatten()
         .min()?;
-    (limit > 0).then(|| current as f64 * 100.0 / limit as f64)
+    let stat = std::fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
+    cgroup_working_set_pct(current, limit, &stat)
+}
+
+/// The share of a memory group's limit that its working set takes:
+/// `memory.current` less `inactive_file` from `memory.stat`.
+///
+/// `memory.current` counts page cache. A node that reads model files and its
+/// database fills the group with cache the kernel drops the moment anything
+/// asks for memory, so the raw figure sits near 100% on a healthy machine and
+/// reads as CRITICAL while memory pressure is zero. The inactive file pages
+/// are the part that can go without anything being read back; active file
+/// pages and everything anonymous stay counted.
+fn cgroup_working_set_pct(current: u64, limit: u64, stat: &str) -> Option<f64> {
+    let inactive_file = stat
+        .lines()
+        .find_map(|l| l.strip_prefix("inactive_file "))
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let working = current.saturating_sub(inactive_file);
+    (limit > 0).then(|| working as f64 * 100.0 / limit as f64)
 }
 
 /// Disk sync latency: how long a small durable write to `dir` takes.
@@ -964,6 +984,39 @@ impl MonitorThread {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_memory_group_reading_leaves_out_droppable_file_cache() {
+        const MIB: u64 = 1_048_576;
+        // A Raspberry Pi node measured at 6473 MiB of a 6500 MiB limit, of which
+        // 2299 MiB was inactive file cache: 64% in use, not 99%.
+        let stat = format!(
+            "anon {}
+file {}
+inactive_file {}
+active_file {}
+",
+            3162 * MIB,
+            3189 * MIB,
+            2299 * MIB,
+            890 * MIB
+        );
+        let pct = super::cgroup_working_set_pct(6473 * MIB, 6500 * MIB, &stat).unwrap();
+        assert!((pct - 64.2).abs() < 0.1, "{pct}");
+        // Without memory.stat the raw figure stands.
+        let raw = super::cgroup_working_set_pct(6473 * MIB, 6500 * MIB, "").unwrap();
+        assert!((raw - 99.58).abs() < 0.1, "{raw}");
+        // Anonymous memory alone still reaches the limit.
+        let full = super::cgroup_working_set_pct(
+            6400 * MIB,
+            6500 * MIB,
+            "inactive_file 0
+",
+        )
+        .unwrap();
+        assert!(full > 98.0);
+        assert!(super::cgroup_working_set_pct(1, 0, "").is_none());
+    }
+
     use super::*;
 
     fn calm() -> LoadSample {

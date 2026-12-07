@@ -1,10 +1,9 @@
 """Delegated agents: Terms, and actions within them.
 
-An agent has exactly one root (a human passkey or a machine TPM/Secure Enclave
-key); its authority is only its consensus Terms, granted by that root. The
-root approves Terms (and every change to them, and revocation) through a
-custody challenge on its smart account, answered by ``authorize`` with an
-assertion of a passkey enrolled there. Inside its Terms the agent acts with
+An agent has exactly one root (an ML-DSA-65 account key, unlocked by a passkey or held in
+a machine's TPM/Secure Enclave); its authority is only its consensus Terms, granted by that
+root. The root approves Terms (and every change to them, and revocation) through a custody
+challenge on its account, answered by ``authorize`` with the root's account signature. Inside its Terms the agent acts with
 its access token through a serving node (:func:`agent_act`), which signs with
 its hardware key only within the Terms in chain state; the VM checks them
 again at execution.
@@ -17,7 +16,7 @@ from typing import Any, TypedDict
 
 from ..rpc import RpcClient
 from ..typed_tx import TypedTransaction, TypedTxClient
-from ..wallet import HybridSigner
+from ..wallet import ACCOUNT_OWNER_SIGNATURE_CONTEXT, AccountSigner, sign_account
 
 
 class ServingNodeRef(TypedDict, total=False):
@@ -79,11 +78,10 @@ class AgentPayment(TypedDict):
 class AgentStepUp(TypedDict):
     """The root's approval of one held action (``agent_step_up``).
 
-    ``account``, ``nonce`` and ``root_public_key`` (the root's P-256 key,
-    x||y) are hex; ``signature`` is the root's composite signature over the
-    challenge digest under the account-owner context: ``{"classical":
-    {"form": "web_authn", ...}}`` from a passkey, ``{"classical": {"form":
-    "raw", "signature": ...}, "pq": ...}`` from a TPM or Secure Enclave.
+    ``account``, ``nonce`` and ``root_public_key`` (the root's ML-DSA-65 key,
+    1952 bytes) are hex; ``signature`` is the root's account signature over the
+    challenge digest under the account-owner context: ``{"ml_dsa": hex}``, with
+    ``"slh_dsa": hex`` when the root has an SLH-DSA key (:func:`machine_root_step_up`).
     """
 
     account: str
@@ -117,9 +115,35 @@ class AgentActRequest(TypedDict, total=False):
 
 
 #: Answers a custody challenge (``tenzro_createCustodyChallenge``'s result) with
-#: ``{challenge_id, credential_id_hex, assertion, ml_dsa_signature_hex?}`` from
-#: a passkey enrolled on the controller's smart account.
+#: ``{challenge_id, signature}``: the controller's account signature over the
+#: challenge digest (:func:`machine_root_authorization`). A passkey may unlock
+#: the controller's key; it signs nothing itself.
 Authorize = Callable[[dict[str, Any]], dict[str, Any]]
+
+
+def _sign_challenge_digest(signer: AccountSigner, challenge_hex: str) -> dict[str, Any]:
+    return sign_account(signer, ACCOUNT_OWNER_SIGNATURE_CONTEXT, bytes.fromhex(challenge_hex.removeprefix("0x")))
+
+
+def machine_root_authorization(challenge: dict[str, Any], signer: AccountSigner) -> dict[str, Any]:
+    """The ``authorization`` of a custody ``challenge``, signed by the root's ``signer``: pass
+    ``lambda c: machine_root_authorization(c, signer)`` as ``authorize``."""
+    return {"challenge_id": challenge["challenge_id"], "signature": _sign_challenge_digest(signer, challenge["challenge_hex"])}
+
+
+def machine_root_step_up(step_up: dict[str, Any], signer: AccountSigner) -> AgentStepUp:
+    """The ``step_up`` a root gives a held action, from the error data ``tenzro_agentAct`` returned.
+    Send the same action again with the result as its ``step_up``."""
+    s = step_up.get("step_up", step_up)
+    for name in ("account", "nonce", "challenge_hex"):
+        if not isinstance(s.get(name), str):
+            raise ValueError(f"step_up.{name} is missing")
+    return {
+        "account": s["account"],
+        "nonce": s["nonce"],
+        "root_public_key": bytes(signer.ml_dsa_public_key()).hex(),
+        "signature": _sign_challenge_digest(signer, s["challenge_hex"]),
+    }
 
 
 def _completed_terms(challenge: dict[str, Any]) -> dict[str, Any]:
@@ -130,7 +154,7 @@ def _completed_terms(challenge: dict[str, Any]) -> dict[str, Any]:
 
 
 def delegate_agent(rpc: RpcClient, account_address: str, terms: AgentTerms, authorize: Authorize) -> Any:
-    """Delegate an agent under ``terms`` with the controller's passkey.
+    """Delegate an agent under ``terms``, approved by the controller's key.
 
     The node completes each serving node's key and returns a challenge over
     the completed terms; ``authorize`` signs it. The serving nodes deliver the
@@ -147,7 +171,7 @@ def delegate_agent(rpc: RpcClient, account_address: str, terms: AgentTerms, auth
 def update_agent_terms(
     rpc: RpcClient, account_address: str, agent_did: str, terms: AgentTerms, rotate_tokens: bool, authorize: Authorize
 ) -> Any:
-    """Replace a delegated agent's terms with the controller's passkey; the agent's DID stays the same."""
+    """Replace a delegated agent's terms approved by the controller's key; the agent's DID stays the same."""
     challenge = rpc.call(
         "tenzro_createCustodyChallenge",
         {
@@ -195,35 +219,24 @@ REVOCATION_GAS_LIMIT = 1_000_000
 class RootApproval(TypedDict):
     """A root's signature over a ``revoke_identity`` challenge, as a ``RevokeIdentity`` carries it."""
 
-    #: The root's P-256 key, ``x || y`` (64 bytes), as a list of byte values.
+    #: The root's ML-DSA-65 key (1952 bytes) as a list of byte values.
     root_public_key: list[int]
-    #: The composite signature over the challenge in its JSON form: a passkey's
-    #: ``{"classical": {"form": "web_authn", "authenticator_data", "client_data_json", "signature"}}``
-    #: or a machine's ``{"classical": {"form": "raw", "signature"}, "pq"}``, hex fields.
+    #: The account signature over the challenge in its JSON form: ``{"ml_dsa": hex}``, with
+    #: ``"slh_dsa": hex`` when the root has an SLH-DSA key.
     signature: dict[str, Any]
 
 
-def passkey_root_approval(
-    public_key: bytes, authenticator_data: bytes, client_data_json: bytes, signature: bytes
-) -> RootApproval:
-    """A passkey root's approval: its P-256 key and its WebAuthn assertion over the challenge's
-    ``webauthn_challenge``, as the authenticator returned it."""
+def root_approval(challenge: dict[str, Any], signer: AccountSigner) -> RootApproval:
+    """A root's approval of a ``revoke_identity`` custody ``challenge`` with its ML-DSA-65 ``signer``."""
     return {
-        "root_public_key": list(public_key),
-        "signature": {
-            "classical": {
-                "form": "web_authn",
-                "authenticator_data": authenticator_data.hex(),
-                "client_data_json": client_data_json.hex(),
-                "signature": signature.hex(),
-            }
-        },
+        "root_public_key": list(signer.ml_dsa_public_key()),
+        "signature": _sign_challenge_digest(signer, challenge["challenge_hex"]),
     }
 
 
 def revoke_identity(
     rpc: RpcClient,
-    signer: HybridSigner,
+    signer: AccountSigner,
     account_address: str,
     did: str,
     approve: Callable[[Any], RootApproval],

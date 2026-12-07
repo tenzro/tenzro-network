@@ -34,7 +34,6 @@ fn options() -> OpenShellTermsOptions {
 fn opts(c: &Value) -> OpenShellVerifyOptions {
     OpenShellVerifyOptions {
         identity: serde_json::from_value::<OpenShellIdentity>(c["identity"].clone()).unwrap(),
-        hybrid_records_from_ms: c["hybrid_records_from_ms"].as_u64(),
         session_id: None,
     }
 }
@@ -113,8 +112,37 @@ fn sessions_the_extensions_signed_verify_with_their_root_kinds_and_payments() {
             assert_eq!(e.call.as_ref().unwrap()["surface"], "openshell");
         }
     }
-    let hybrid = verify_openshell_session(&entries(&sessions[1]), &opts(&sessions[1])).unwrap();
-    assert!(hybrid.entries.iter().all(|e| e.hybrid));
+}
+
+/// An identity with an SLH-DSA key signs every batch root with both legs, and
+/// a root signed with the ML-DSA-65 leg alone is refused for it.
+#[test]
+fn a_batch_root_without_the_slh_dsa_leg_is_refused_for_an_identity_that_has_the_key() {
+    let v = v();
+    let s = &v["sessions"][0];
+    assert!(s["identity"]["slh_dsa"].is_string());
+    let mut stripped = entries(s);
+    for e in &mut stripped {
+        let mut sig: Value = serde_json::from_slice(&hex::decode(&e.signature).unwrap()).unwrap();
+        sig["batched"]["root"]["signature"]
+            .as_object_mut()
+            .unwrap()
+            .remove("slh_dsa")
+            .unwrap();
+        e.signature = hex::encode(serde_json::to_vec(&sig).unwrap());
+    }
+    let err = verify_openshell_session(&stripped, &opts(s)).unwrap_err();
+    assert!(err.to_string().contains("does not verify"), "{err}");
+}
+
+/// A session of an identity with an ML-DSA-65 key alone verifies under it.
+#[test]
+fn an_identity_with_an_ml_dsa_key_alone_verifies_its_session() {
+    let v = v();
+    let s = &v["sessions"][2];
+    assert!(s["identity"].get("slh_dsa").is_none());
+    let got = verify_openshell_session(&entries(s), &opts(s)).unwrap();
+    assert_eq!(got.root, s["expect"]["root"].as_str().unwrap());
 }
 
 #[test]
@@ -145,7 +173,6 @@ fn a_model_calls_receipt_header_verifies() {
     let e = verify_openshell_receipt(
         r["header"].as_str().unwrap(),
         &o.identity,
-        o.hybrid_records_from_ms,
     )
     .unwrap();
     assert_eq!(e.kind, r["expect"]["kind"].as_str().unwrap());
@@ -157,7 +184,7 @@ fn a_model_calls_receipt_header_verifies() {
 fn every_tampering_is_refused_with_its_reason() {
     let v = v();
     let refusals = v["refusals"].as_array().unwrap();
-    assert!(refusals.len() >= 6);
+    assert!(refusals.len() >= 5);
     for c in refusals {
         let err = verify_openshell_session(&entries(c), &opts(c)).unwrap_err();
         assert!(
@@ -209,7 +236,6 @@ async fn node(sent: Arc<Mutex<Vec<Value>>>) -> String {
                     "tenzro_createCustodyChallenge" => json!({
                         "challenge_id": "ch-1",
                         "challenge_hex": format!("0x{}", "aa".repeat(32)),
-                        "webauthn_challenge": "Y2g",
                         "account_address": params["account_address"],
                         "target_hex": format!("0x{}", "bb".repeat(32)),
                         "nonce_hex": format!("0x{}", "cc".repeat(16)),

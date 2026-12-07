@@ -32,7 +32,8 @@ use std::collections::BTreeMap;
 use sha2::{Digest, Sha384};
 use tenzro_types::tee::{AttestationReport, Measurement, TeeVendor};
 
-use super::{VerifiedAttestation, VerifyPolicy, ct_eq, fail};
+use super::minimums::{self, Component, Platform};
+use super::{HardwareCustody, VerifiedAttestation, VerifyPolicy, ct_eq, fail};
 use crate::error::Result;
 use crate::x509::{self, Cert};
 
@@ -49,6 +50,9 @@ const OFF_REPORT_DATA: usize = 0x050;
 const OFF_MEASUREMENT: usize = 0x090;
 const OFF_HOST_DATA: usize = 0x0C0;
 const OFF_REPORTED_TCB: usize = 0x180;
+/// `CPUID_FAM_ID`, `CPUID_MOD_ID`, `CPUID_STEP`: one byte each, the combined
+/// family and model. Zero before report version 3.
+const OFF_CPUID: usize = 0x188;
 const OFF_CHIP_ID: usize = 0x1A0;
 /// `SIGNER_INFO`: which key signed, and whether the guest may be migrated.
 const OFF_SIGNER_INFO: usize = 0x048;
@@ -116,6 +120,23 @@ fn extension_equals(value: &[u8], expected: &[u8]) -> bool {
         }
         _ => value == expected,
     }
+}
+
+/// The levels a `REPORTED_TCB` states. Family 19h (Milan, Genoa) lays it out
+/// as bootloader, TEE, four reserved bytes, SNP, microcode; family 1Ah (Turin)
+/// as FMC, bootloader, TEE, SNP, three reserved bytes, microcode.
+fn reported_levels(family: u8, tcb: [u8; 8]) -> [(Component, u32); 4] {
+    let (bootloader, tee, snp) = if family >= 0x1A {
+        (tcb[1], tcb[2], tcb[3])
+    } else {
+        (tcb[0], tcb[1], tcb[6])
+    };
+    [
+        (Component::Bootloader, bootloader.into()),
+        (Component::TeeOs, tee.into()),
+        (Component::SnpFirmware, snp.into()),
+        (Component::Microcode, tcb[7].into()),
+    ]
 }
 
 pub fn verify(report: &AttestationReport, policy: &VerifyPolicy) -> Result<VerifiedAttestation> {
@@ -227,9 +248,7 @@ pub fn verify_with_roots(
         .map_err(|_| fail("SNP report signature does not verify under the VCEK"))?;
 
     let guest_policy = u64_at(raw, OFF_POLICY);
-    if guest_policy & POLICY_DEBUG != 0 {
-        return Err(fail("SNP guest policy allows debugging"));
-    }
+    minimums::require_debug_disabled("AMD SEV-SNP", guest_policy & POLICY_DEBUG != 0)?;
     // A guest that may be associated with a migration agent can have its
     // state moved by that agent, so the measurement this report vouches for
     // is not necessarily the state still running. The attestation would stay
@@ -241,6 +260,26 @@ pub fn verify_with_roots(
     }
     if u32_at(raw, OFF_VMPL) != 0 {
         return Err(fail("SNP report was not requested at VMPL 0"));
+    }
+    let cpu = &raw[OFF_CPUID..OFF_CPUID + 3];
+    if !policy.minimums.is_empty() {
+        // AMD numbers levels per CPU, and only a version 3 report names its
+        // CPU. Firmware at any level the table accepts writes version 3.
+        if version < 3 {
+            return Err(fail(format!(
+                "AMD SEV-SNP: a version {version} report does not name its CPU, so its level \
+                 cannot be judged against the minimum"
+            )));
+        }
+        minimums::require_level(
+            policy.minimums,
+            Platform::AmdSevSnp {
+                family: cpu[0],
+                model: cpu[1],
+                stepping: cpu[2],
+            },
+            &reported_levels(cpu[0], tcb),
+        )?;
     }
     let report_data = &raw[OFF_REPORT_DATA..OFF_REPORT_DATA + 64];
     if !ct_eq(report_data, &policy.expected_user_data) {
@@ -255,6 +294,15 @@ pub fn verify_with_roots(
         hex::encode(&raw[OFF_HOST_DATA..OFF_HOST_DATA + 32]),
     );
     details.insert("reported_tcb".into(), hex::encode(tcb));
+    details.insert("cpuid".into(), hex::encode(cpu));
+    // A VLEK is issued to a cloud provider for its fleet; a VCEK belongs to
+    // one chip and says nothing of who holds it.
+    let custody = if signed_by_vlek {
+        HardwareCustody::ProviderDatacentre
+    } else {
+        HardwareCustody::OperatorOwned
+    };
+    details.insert("hardware_custody".into(), custody.as_str().into());
     Ok(VerifiedAttestation {
         vendor: TeeVendor::AmdSevSnp,
         measurements: vec![Measurement {
@@ -268,6 +316,7 @@ pub fn verify_with_roots(
         user_data: report_data.to_vec(),
         tcb_status: "VcekMatchesReportedTcb".into(),
         platform_id: chip_id.to_vec(),
+        custody,
         details,
     })
 }
@@ -343,7 +392,21 @@ pub(crate) mod tests {
         tcb: [u8; 8],
         signer_info: u32,
     ) -> Vec<u8> {
+        report_on(report_data, policy, vmpl, chip, tcb, signer_info, [0; 3])
+    }
+
+    /// A report that names its CPU: family, model, stepping.
+    pub(crate) fn report_on(
+        report_data: &[u8; 64],
+        policy: u64,
+        vmpl: u32,
+        chip: [u8; 64],
+        tcb: [u8; 8],
+        signer_info: u32,
+        cpu: [u8; 3],
+    ) -> Vec<u8> {
         let mut r = vec![0u8; REPORT_LEN];
+        r[OFF_CPUID..OFF_CPUID + 3].copy_from_slice(&cpu);
         r[OFF_SIGNER_INFO..OFF_SIGNER_INFO + 4].copy_from_slice(&signer_info.to_le_bytes());
         r[OFF_VERSION..OFF_VERSION + 4].copy_from_slice(&3u32.to_le_bytes());
         r[OFF_POLICY..OFF_POLICY + 8].copy_from_slice(&policy.to_le_bytes());
@@ -376,7 +439,95 @@ pub(crate) mod tests {
             expected_user_data: vec![7; 64],
             max_age_secs: 600,
             nvidia_jwks: None,
+            minimums: minimums::NOT_IN_FORCE,
         }
+    }
+
+    /// Milan B1 and Genoa-X, and the lowest `REPORTED_TCB` the table accepts
+    /// from each.
+    const MILAN: [u8; 3] = [0x19, 0x01, 1];
+    const MILAN_MIN: [u8; 8] = [0, 0, 0, 0, 0, 0, 0x1F, 0xDE];
+    const GENOA_X: [u8; 3] = [0x19, 0x11, 2];
+    const GENOA_X_MIN: [u8; 8] = [0, 0, 0, 0, 0, 0, 0x1E, 0x51];
+
+    fn with_minimums(cpu: [u8; 3], tcb: [u8; 8], guest_policy: u64) -> Result<VerifiedAttestation> {
+        let (ark, chain) = chain(CHIP, tcb);
+        let r = report_on(&[7; 64], guest_policy, 0, CHIP, tcb, 0, cpu);
+        let policy = VerifyPolicy {
+            minimums: minimums::MINIMUMS,
+            ..policy()
+        };
+        verify_with_roots(&r, &chain, None, &[ark], &policy)
+    }
+
+    #[test]
+    fn a_report_at_the_minimum_level_is_accepted() {
+        let v = with_minimums(MILAN, MILAN_MIN, 0x30000).unwrap();
+        assert_eq!(v.details["cpuid"], "190101");
+        assert!(with_minimums(GENOA_X, GENOA_X_MIN, 0x30000).is_ok());
+        let mut above = MILAN_MIN;
+        above[6] += 1;
+        above[7] += 1;
+        assert!(with_minimums(MILAN, above, 0x30000).is_ok());
+    }
+
+    #[test]
+    fn a_report_below_the_minimum_level_is_refused_naming_both_levels() {
+        let mut old_firmware = MILAN_MIN;
+        old_firmware[6] = 0x1E;
+        let e = with_minimums(MILAN, old_firmware, 0x30000)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("AMD SEV-SNP Milan B1 (EPYC 7003)"), "{e}");
+        assert!(e.contains("reported SNP firmware level 30 (0x1e)"), "{e}");
+        assert!(e.contains("required minimum 31 (0x1f)"), "{e}");
+
+        let mut old_microcode = GENOA_X_MIN;
+        old_microcode[7] = 0x50;
+        let e = with_minimums(GENOA_X, old_microcode, 0x30000)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("AMD SEV-SNP Genoa-X (EPYC 9004)"), "{e}");
+        assert!(e.contains("reported microcode level 80 (0x50)"), "{e}");
+        assert!(e.contains("required minimum 81 (0x51)"), "{e}");
+
+        // Genoa-X's levels do not pass for Milan B1: the CPU decides the row.
+        assert!(with_minimums(MILAN, GENOA_X_MIN, 0x30000).is_err());
+        // Before the rule is in force the same report verifies.
+        let (ark, chain) = chain(CHIP, old_firmware);
+        let r = report_on(&[7; 64], 0x30000, 0, CHIP, old_firmware, 0, MILAN);
+        assert!(verify_with_roots(&r, &chain, None, &[ark], &policy()).is_ok());
+    }
+
+    #[test]
+    fn a_report_that_names_no_known_cpu_is_refused_under_the_minimums() {
+        let e = with_minimums([0; 3], MILAN_MIN, 0x30000)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("has no entry in the minimum-level table"), "{e}");
+    }
+
+    #[test]
+    fn a_debuggable_guest_at_the_minimum_level_is_refused_by_name() {
+        let e = with_minimums(MILAN, MILAN_MIN, 0x30000 | POLICY_DEBUG)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("AMD SEV-SNP: debug is enabled"), "{e}");
+    }
+
+    #[test]
+    fn the_turin_layout_is_read_by_family() {
+        let tcb = [9, 1, 2, 8, 0, 0, 0, 0x51];
+        assert_eq!(
+            reported_levels(0x1A, tcb),
+            [
+                (Component::Bootloader, 1),
+                (Component::TeeOs, 2),
+                (Component::SnpFirmware, 8),
+                (Component::Microcode, 0x51),
+            ]
+        );
+        assert_eq!(reported_levels(0x19, MILAN_MIN)[2].1, 0x1F);
     }
 
     #[test]
@@ -384,6 +535,9 @@ pub(crate) mod tests {
         let (ark, chain) = chain(CHIP, TCB);
         let r = report(&[7; 64], 0x30000, 0, CHIP, TCB);
         let v = verify_with_roots(&r, &chain, None, &[ark], &policy()).unwrap();
+        // A chip-key report says nothing of who holds the machine.
+        assert_eq!(v.custody, HardwareCustody::OperatorOwned);
+        assert!(v.operator_owned());
         assert_eq!(v.platform_id, CHIP.to_vec());
         assert_eq!(v.measurement, vec![0x5A; 48]);
     }
@@ -494,6 +648,9 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(v.platform_id, vec![0u8; 64]);
+        // A VLEK is a cloud provider's key.
+        assert_eq!(v.custody, HardwareCustody::ProviderDatacentre);
+        assert_eq!(v.details["hardware_custody"], "provider_datacentre");
     }
 
     #[test]

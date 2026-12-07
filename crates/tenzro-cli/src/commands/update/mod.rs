@@ -27,6 +27,7 @@ pub mod install;
 pub mod manifest;
 pub mod notice;
 pub(crate) mod run;
+pub mod tlog;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -455,6 +456,9 @@ pub struct Ctx {
     pub data_dir: PathBuf,
     pub channel: Channel,
     pub root: TrustRoot,
+    /// The trusted keys file: where `root` was read from when it exists, and
+    /// where a key-set change the channel proves is kept.
+    pub roots_path: PathBuf,
     pub platform: String,
     /// Whether `platform` was named on the command line: it is then used as
     /// it is, and the kind it names is the kind recorded.
@@ -488,6 +492,7 @@ impl Ctx {
             data_dir,
             channel: Channel::parse(&a.channel),
             root,
+            roots_path,
             platform: a.platform.clone().unwrap_or_else(this_platform),
             platform_given: a.platform.is_some(),
             start_check: start_verdict,
@@ -532,8 +537,118 @@ impl Ctx {
         })
     }
 
-    /// Fetches both documents and verifies them. Writes nothing.
-    async fn fetch_verified(&self, local: &Local, now: u64) -> Result<Verified> {
+    /// The keys to verify with: `self.root`, moved on by every key-set
+    /// change the channel serves as `<n>.root.json`, each one signed to the
+    /// threshold of the release keys it replaces (`manifest::rotate`). A
+    /// change that verifies is written to the trusted keys file before it is
+    /// used, so the next run starts from it. A root document that is served
+    /// and does not verify stops the update. No document for the next
+    /// number means there is no change.
+    async fn current_root(&self) -> Result<TrustRoot> {
+        let mut root = self.root.clone();
+        for _ in 0..manifest::MAX_ROOT_ROTATIONS {
+            let name = format!("{}.root.json", root.version.saturating_add(1));
+            let Ok(signed) = self.channel.small(&name, manifest::MAX_ROOT_BYTES).await else {
+                break;
+            };
+            let (next, file) = manifest::rotate(&root, &signed).map_err(|e| {
+                anyhow!(
+                    "the change of trusted keys {name} from {} was refused: {e}; nothing was changed",
+                    self.channel.describe()
+                )
+            })?;
+            if let Some(dir) = self.roots_path.parent() {
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("create {}", dir.display()))?;
+            }
+            let tmp = PathBuf::from(format!("{}.tmp", self.roots_path.display()));
+            std::fs::write(&tmp, &file).with_context(|| format!("write {}", tmp.display()))?;
+            std::fs::rename(&tmp, &self.roots_path)
+                .with_context(|| format!("write {}", self.roots_path.display()))?;
+            root = next;
+        }
+        Ok(root)
+    }
+
+    /// With a release log asked for (`release_log` in the trusted keys): the
+    /// record of the verified release in the log the channel serves under
+    /// `log/`. The checkpoint must be signed by the log key, the records
+    /// must add up to it, the log this machine saw last time must be a
+    /// prefix of it, and the release must be in it with exactly this
+    /// `targets` document (`tlog::audit`). The checkpoint is then kept as
+    /// `<data-dir>/update/release-log-checkpoint` for the next run. `None`
+    /// when no log is asked for, which is the default.
+    async fn logged(&self, root: &TrustRoot, v: &Verified) -> Result<Option<tlog::ReleaseRecord>> {
+        let Some(key) = &root.release_log else {
+            return Ok(None);
+        };
+        let release = &v.targets.release;
+        let refused = |e: tlog::LogReject| {
+            anyhow!(
+                "release {release} from {} was refused: {e}",
+                self.channel.describe()
+            )
+        };
+        let unread = || {
+            format!(
+                "the trusted keys of this machine ask for the release log, and it could not be read from {}",
+                self.channel.describe()
+            )
+        };
+        let note = self
+            .channel
+            .small("log/checkpoint", tlog::MAX_CHECKPOINT_BYTES)
+            .await
+            .with_context(unread)?;
+        let size = tlog::open_checkpoint(&note, key).map_err(refused)?.size;
+        if size > tlog::MAX_LOG_ENTRIES {
+            return Err(refused(tlog::LogReject::TooLarge {
+                size,
+                max: tlog::MAX_LOG_ENTRIES,
+            }));
+        }
+        let mut entries = Vec::new();
+        for (path, width) in tlog::entry_bundles(size) {
+            let bundle = self
+                .channel
+                .small(&format!("log/{path}"), tlog::MAX_BUNDLE_BYTES)
+                .await
+                .with_context(unread)?;
+            entries.extend(tlog::parse_bundle(&bundle, width).map_err(refused)?);
+        }
+        let kept = update_state::update_dir(&self.data_dir).join("release-log-checkpoint");
+        let seen = std::fs::read(&kept).ok();
+        let (_, records) = tlog::audit(&note, key, &entries, seen.as_deref()).map_err(refused)?;
+        // The log is the one that was signed and extends the one seen: kept
+        // whether or not this release is in it.
+        if let Some(dir) = kept.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        let tmp = PathBuf::from(format!("{}.tmp", kept.display()));
+        std::fs::write(&tmp, &note).with_context(|| format!("write {}", tmp.display()))?;
+        std::fs::rename(&tmp, &kept).with_context(|| format!("write {}", kept.display()))?;
+        let record = records
+            .into_iter()
+            .rev()
+            .find(|r| r.release == *release && r.targets_sha256 == v.targets_payload_sha256)
+            .ok_or_else(|| {
+                refused(tlog::LogReject::NotLogged {
+                    release: release.clone(),
+                    document: "targets",
+                })
+            })?;
+        Ok(Some(record))
+    }
+
+    /// Fetches both documents and verifies them with the keys of
+    /// [`Ctx::current_root`], which it returns with them. Writes nothing but
+    /// a proven key-set change.
+    async fn fetch_verified(
+        &self,
+        local: &Local,
+        now: u64,
+    ) -> Result<(Verified, TrustRoot, Option<tlog::ReleaseRecord>)> {
+        let root = self.current_root().await?;
         let ts = self
             .channel
             .small("timestamp.json", manifest::MAX_TIMESTAMP_BYTES)
@@ -542,13 +657,34 @@ impl Ctx {
             .channel
             .small("targets.json", manifest::MAX_TARGETS_BYTES)
             .await?;
-        manifest::verify(&ts, &tg, &self.root, local, now).map_err(|e| {
+        let verified = manifest::verify(&ts, &tg, &root, local, now).map_err(|e| {
             anyhow!(
                 "the update from {} was refused: {e}",
                 self.channel.describe()
             )
-        })
+        })?;
+        let logged = self.logged(&root, &verified).await?;
+        Ok((verified, root, logged))
     }
+}
+
+/// With a release log asked for, the libraries document must be the one the
+/// release's record names. `record` is `None` when no log is asked for.
+fn libraries_logged(
+    record: Option<&tlog::ReleaseRecord>,
+    libraries_file: &[u8],
+) -> std::result::Result<(), tlog::LogReject> {
+    let Some(record) = record else {
+        return Ok(());
+    };
+    let digest = manifest::payload_sha256(libraries_file).ok();
+    if digest.is_some() && digest == record.libraries_sha256 {
+        return Ok(());
+    }
+    Err(tlog::LogReject::NotLogged {
+        release: record.release.clone(),
+        document: "libraries",
+    })
 }
 
 /// What `check` found.
@@ -613,7 +749,7 @@ fn availability(v: &Verified, local: &Local, unfinished: bool) -> Availability {
 pub async fn check(ctx: &Ctx, layout: &Layout, now: u64) -> Result<Availability> {
     let mut rec = ctx.record()?;
     let local = ctx.local(&rec, layout)?;
-    let v = ctx.fetch_verified(&local, now).await?;
+    let (v, _, _) = ctx.fetch_verified(&local, now).await?;
     let found = availability(&v, &local, unfinished(ctx, layout, &local, &v));
     rec.highest_timestamp_version = rec.highest_timestamp_version.max(v.timestamp_version);
     rec.last_check = Some(LastCheck {
@@ -652,8 +788,8 @@ pub async fn apply_with(
     let local = ctx.local(&rec, layout)?;
     let reading =
         crate::progress::global().wait("Reading the release information", &ctx.channel.describe());
-    let v = match ctx.fetch_verified(&local, now).await {
-        Ok(v) => v,
+    let (v, root, logged) = match ctx.fetch_verified(&local, now).await {
+        Ok(found) => found,
         Err(e) => {
             reading.fail(&format!("{e:#}"));
             return Err(e);
@@ -727,7 +863,14 @@ pub async fn apply_with(
                     t.release
                 )
             })?;
-        let libraries = manifest::verify_libraries(&bytes, &ctx.root, &v).map_err(|e| {
+        let libraries = manifest::verify_libraries(&bytes, &root, &v).map_err(|e| {
+            anyhow!(
+                "the libraries of release {} from {} were refused: {e}; nothing was changed",
+                t.release,
+                ctx.channel.describe()
+            )
+        })?;
+        libraries_logged(logged.as_ref(), &bytes).map_err(|e| {
             anyhow!(
                 "the libraries of release {} from {} were refused: {e}; nothing was changed",
                 t.release,

@@ -39,11 +39,11 @@ const ERC8004_PREDEPLOYS_SCHEMA: &str = "tenzro/erc8004-predeploys/v1";
 ///
 /// Under the hybrid PQ migration, every signed transaction carries a mandatory
 /// ML-DSA-65 leg alongside the classical Ed25519 signature. Genesis blocks
-/// produced by this binary stamp `protocol_version = 2`. A binary that loads
+/// produced by this binary stamp `protocol_version = 3`. A binary that loads
 /// a `protocol_version = 1` genesis from storage refuses to start — the older
 /// classical-only wire format is not deserializable here, and silently
 /// accepting it would mask the incompatibility.
-pub const PQ_HYBRID_PROTOCOL_VERSION: u32 = 2;
+pub const PQ_HYBRID_PROTOCOL_VERSION: u32 = 3;
 
 /// ERC-8004 predeploy bundle (deserialized from `ERC8004_PREDEPLOYS_JSON`).
 ///
@@ -772,27 +772,29 @@ async fn create_genesis(
         state_entries.push((db_key.into_bytes(), blob));
     }
 
-    // Each genesis validator's stake is bonded in the staking vault, and its
-    // consensus key indexed to its account, so the chain slashes a genesis
-    // validator by the same rule as one that registered later.
+    // Each genesis validator's stake is bonded in the staking vault, its
+    // consensus key indexed to its account and its registration recorded
+    // with its SLH-DSA key, so the chain slashes a genesis validator and
+    // changes its consensus key by the same rules as one that registered
+    // later.
     {
         let mut bonds = Vec::with_capacity(genesis_config.validators.len());
+        let mut registrations = Vec::with_capacity(genesis_config.validators.len());
         for v in &genesis_config.validators {
-            let (info, vrf_key) = v.decode_with_vrf_key()?;
-            let amount = (v.stake as u128)
-                .checked_mul(1_000_000_000_000_000_000u128)
-                .ok_or_else(|| {
-                    NodeError::Config(format!("Genesis stake overflow for {}", v.address))
-                })?;
+            let (info, registration) = v.decode_registration()?;
             bonds.push((
                 info.address.0,
                 info.public_key.fingerprint(),
-                vrf_key,
-                amount,
+                registration.vrf_key,
+                registration.self_stake,
             ));
+            if registration.self_stake > 0 {
+                registrations.push(registration.storage_entry());
+            }
         }
         let (mut entries, bonded) = tenzro_vm::native::genesis_validator_bonds(&bonds)
             .map_err(|e| NodeError::Config(format!("genesis validators: {e}")))?;
+        entries.extend(registrations);
         // The genesis validators are the admitted set while validator
         // admission is closed (validator.admission_approval, set by the
         // genesis file): each one is written as approved.
@@ -1496,7 +1498,7 @@ mod tests {
 
     /// Hash of the public network's genesis block.
     const PUBLIC_NETWORK_GENESIS_HASH: &str =
-        "b3f2132ab5e3f0f91ca0ac5f08c5c708839ed1f9af0d8a1f36b8b27ec08787ac";
+        "9f11aaee4bd42e549a63045a4a0e912990737970983dbdf16c53a65b8359fd9a";
 
     /// A node started without `--genesis` starts on the built-in genesis and
     /// gets the public network's genesis block from it. A value changed in the
@@ -1559,12 +1561,12 @@ mod tests {
         );
     }
 
-    /// The launch genesis is the production genesis with every post-quantum
-    /// switch on from block 0, and nothing else apart; the production
-    /// genesis keeps every one of them off.
+    /// The launch genesis is the production genesis with its levers on from
+    /// block 0, and nothing else apart; the production genesis keeps every
+    /// one of them off.
     #[test]
-    fn the_launch_genesis_is_production_with_every_post_quantum_switch_on() {
-        use tenzro_vm::governance::{HYBRID_RECORDS_FROM_PARAM, LeverStatus};
+    fn the_launch_genesis_is_production_with_its_levers_on() {
+        use tenzro_vm::governance::LeverStatus;
         let prod_src = include_str!("../../../config/genesis-prod.toml");
         let launch_src = include_str!("../../../config/genesis-launch.toml");
         let mut prod: toml::Value = toml::from_str(prod_src).unwrap();
@@ -1622,7 +1624,6 @@ mod tests {
         let levers = [
             tenzro_vm::native::beacon::COMMIT_REVEAL_STATUS,
             tenzro_vm::native::validator_machine::MACHINE_IDENTITY_STATUS,
-            tenzro_vm::account_keys::PQ_LEG_ON_ENROLMENT_STATUS,
         ];
         let schemes = "staking.validator_signature_schemes";
         assert!(tenzro_vm::governance::governed_param(schemes).is_some());
@@ -1630,7 +1631,6 @@ mod tests {
             .iter()
             .map(|k| (k.to_string(), LeverStatus::Enabled as u64))
             .collect();
-        expected.insert(HYBRID_RECORDS_FROM_PARAM.to_string(), 0);
         expected.insert(schemes.to_string(), 3);
         // The identity rule is live from the first block of the launch genesis,
         // enforced, with its governed mode named so both digests commit to it.
@@ -1663,9 +1663,7 @@ mod tests {
                 "{lever} is already on in production"
             );
         }
-        assert_eq!(value(launch_src, HYBRID_RECORDS_FROM_PARAM), 0);
-        assert_eq!(value(prod_src, HYBRID_RECORDS_FROM_PARAM), u64::MAX);
-        // ML-DSA-87 / P-256 is the second scheme bit.
+        // ML-DSA-87 is the second scheme bit.
         assert_ne!(value(launch_src, schemes) & 2, 0);
     }
 

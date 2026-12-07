@@ -1,7 +1,7 @@
 //! apply/rollback against a local channel and a local install: no network, no real binaries.
 
 use super::manifest::fixture::*;
-use super::manifest::{Class, FileEntry, Targets, TrustRoot};
+use super::manifest::{Class, FileEntry, Targets};
 use super::*;
 
 const HOUR: u64 = 3_600_000;
@@ -42,10 +42,8 @@ impl World {
         Ctx {
             data_dir: self.data.clone(),
             channel: Channel::Dir(self.channel.clone()),
-            root: TrustRoot {
-                targets: vec![self.tk.sec1()],
-                timestamp: vec![self.sk.sec1()],
-            },
+            root: root(&self.tk, &self.sk),
+            roots_path: self.data.join("update").join("trusted-keys.json"),
             platform: "x86_64-linux".into(),
             platform_given: false,
             // These tests are about everything but the start check: their
@@ -122,6 +120,185 @@ impl World {
 
 fn read(p: &Path) -> Vec<u8> {
     std::fs::read(p).unwrap()
+}
+
+/// Writes the release log holding `entries` into the channel, signed by `log`.
+fn publish_log(w: &World, log: &tlog::LogSigner, entries: &[Vec<u8>]) {
+    let dir = w.channel.join("log");
+    let _ = std::fs::remove_dir_all(&dir);
+    for (path, bytes) in tlog::files(entries) {
+        let file = dir.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, bytes).unwrap();
+    }
+    std::fs::write(dir.join("checkpoint"), log.sign(entries).unwrap()).unwrap();
+}
+
+/// A log record of `release` with the `targets` document of `targets_file`.
+fn log_record(
+    release: &str,
+    targets_file: &[u8],
+    libraries_file: Option<&[u8]>,
+) -> tlog::ReleaseRecord {
+    tlog::ReleaseRecord::new(
+        release,
+        &"ab".repeat(20),
+        "cd".repeat(32),
+        manifest::payload_sha256(targets_file).unwrap(),
+        libraries_file.map(|l| manifest::payload_sha256(l).unwrap()),
+    )
+    .unwrap()
+}
+
+/// The built-in root asks for no log. A machine whose trusted keys name the
+/// log's key takes a release only when the log the channel serves is signed
+/// by that key, extends the log the machine saw before, and holds the
+/// release with exactly the targets document on offer.
+#[tokio::test]
+async fn a_machine_told_to_ask_for_the_release_log_takes_only_a_release_that_is_in_it() {
+    let w = World::new();
+    let layout = w.flat();
+    w.publish(4, "0.2.2", Class::C0, 11, &[("tenzro", NEW_CLI)]);
+    let (log, _) = tlog::LogSigner::generate("example.org/release-log").unwrap();
+    let mut ctx = w.ctx();
+    async fn refusal(ctx: &Ctx, layout: &Layout) -> String {
+        check(ctx, layout, now_ms()).await.unwrap_err().to_string()
+    }
+    let kept = w.data.join("update").join("release-log-checkpoint");
+
+    // Not asked for: no log is read, none is needed.
+    check(&ctx, &layout, now_ms()).await.unwrap();
+    assert!(!kept.exists());
+
+    // Asked for and not served.
+    ctx.root.release_log = Some(log.key().clone());
+    let e = refusal(&ctx, &layout).await;
+    assert!(e.contains("ask for the release log"), "{e}");
+
+    // Served, but the release on offer is not in it: the same release number with another targets document is.
+    let offered = read(&w.channel.join("targets.json"));
+    let elsewhere = Key::new(1).sign_targets(&targets(9, "0.2.2", vec![file("tenzro", b"other")]));
+    let mut entries = vec![log_record("0.2.2", &elsewhere, None).entry()];
+    publish_log(&w, &log, &entries);
+    let e = refusal(&ctx, &layout).await;
+    assert!(
+        e.contains("release 0.2.2 with this targets document is not in the release log"),
+        "{e}"
+    );
+    assert!(kept.exists(), "the checkpoint of a log that checks is kept");
+
+    // The release is logged: taken.
+    entries.push(log_record("0.2.2", &offered, None).entry());
+    publish_log(&w, &log, &entries);
+    assert!(matches!(
+        check(&ctx, &layout, now_ms()).await.unwrap(),
+        Availability::Available { .. }
+    ));
+    assert_eq!(read(&kept), read(&w.channel.join("log/checkpoint")));
+
+    // The log is served again without its first record, validly signed: a rewritten log.
+    publish_log(&w, &log, &entries[1..]);
+    let e = refusal(&ctx, &layout).await;
+    assert!(e.contains("rewritten or forked"), "{e}");
+    // The records served are not the ones the checkpoint was signed for.
+    publish_log(&w, &log, &entries);
+    std::fs::write(
+        w.channel.join("log/tile/entries/000.p/2"),
+        tlog::files(&[entries[1].clone(), entries[0].clone()])[0]
+            .1
+            .clone(),
+    )
+    .unwrap();
+    let e = refusal(&ctx, &layout).await;
+    assert!(e.contains("do not add up to its signed checkpoint"), "{e}");
+    // A log signed by another key of the same name.
+    let (other, _) = tlog::LogSigner::generate("example.org/release-log").unwrap();
+    publish_log(&w, &other, &entries);
+    let e = refusal(&ctx, &layout).await;
+    assert!(
+        e.contains("not signed by the log key this machine trusts"),
+        "{e}"
+    );
+
+    // The log grows: taken, and the newer checkpoint is the one kept.
+    entries.push(log_record("0.2.3", &elsewhere, None).entry());
+    publish_log(&w, &log, &entries);
+    check(&ctx, &layout, now_ms()).await.unwrap();
+    assert!(String::from_utf8(read(&kept)).unwrap().contains("\n3\n"));
+}
+
+/// With a log asked for, a libraries document is taken only when it is the
+/// one the release's record names.
+#[test]
+fn with_a_release_log_the_libraries_document_must_be_the_logged_one() {
+    let tk = Key::new(1);
+    let targets_file = tk.sign_targets(&good_targets());
+    let libraries_file = tk.sign_libraries(&good_libraries());
+    let mut other = good_libraries();
+    other.files.clear();
+    let other_file = tk.sign_libraries(&other);
+
+    libraries_logged(None, &libraries_file).unwrap();
+    let with = log_record("0.2.2", &targets_file, Some(&libraries_file));
+    libraries_logged(Some(&with), &libraries_file).unwrap();
+    let e = libraries_logged(Some(&with), &other_file).unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("with this libraries document is not in the release log"),
+        "{e}"
+    );
+    let without = log_record("0.2.2", &targets_file, None);
+    assert!(libraries_logged(Some(&without), &libraries_file).is_err());
+}
+
+/// A channel may serve the next trusted keys file as `<n>.root.json`. It is
+/// taken, and kept for the next run, only when the release key trusted now
+/// signed it; the keys it brings in are then the ones a release must be
+/// signed by.
+#[tokio::test]
+async fn a_change_of_trusted_keys_is_followed_only_when_the_current_release_key_signed_it() {
+    let w = World::new();
+    let layout = w.flat();
+    w.publish(4, "0.2.2", Class::C0, 11, &[("tenzro", NEW_CLI)]);
+    let ctx = w.ctx();
+    let incoming = Key::new(5);
+    let next = keys_file(2, &[&incoming], 1, &w.sk);
+
+    // Signed by the incoming key alone: refused, nothing kept, no update taken.
+    std::fs::write(w.channel.join("2.root.json"), incoming.sign_root(&next)).unwrap();
+    let e = check(&ctx, &layout, now_ms())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("2.root.json") && e.contains("0 valid ML-DSA-65") && e.contains("asks for 1"),
+        "{e}"
+    );
+    assert!(!ctx.roots_path.exists());
+
+    // Signed by the current release key and the incoming one: kept as the trusted keys file.
+    std::fs::write(
+        w.channel.join("2.root.json"),
+        signed_also(&w.tk.sign_root(&next), &[&incoming.sign_root(&next)]),
+    )
+    .unwrap();
+    // The channel's release is still signed by the key that was replaced, and is now refused.
+    let e = check(&ctx, &layout, now_ms())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("the targets carries 0 valid"), "{e}");
+    assert_eq!(read(&ctx.roots_path), next);
+
+    // A later run starts from the kept file and does not ask for number 2 again.
+    let mut later = w.ctx();
+    later.root = TrustRoot::from_json(&read(&ctx.roots_path)).unwrap();
+    std::fs::remove_file(w.channel.join("2.root.json")).unwrap();
+    let e = check(&later, &layout, now_ms())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("the targets carries 0 valid"), "{e}");
 }
 
 #[tokio::test]
@@ -446,15 +623,15 @@ async fn a_forged_channel_is_refused_before_anything_is_downloaded() {
     let layout = w.flat();
     w.publish(4, "0.2.2", Class::C0, 11, &[("tenzro", NEW_CLI)]);
     let mut ctx = w.ctx();
-    ctx.root = TrustRoot {
-        targets: vec![Key::new(9).sec1()],
-        timestamp: vec![w.sk.sec1()],
-    };
+    ctx.root = root(&Key::new(9), &w.sk);
     let e = apply(&ctx, &layout, now_ms())
         .await
         .unwrap_err()
         .to_string();
-    assert!(e.contains("not signed by a key this machine trusts"), "{e}");
+    assert!(
+        e.contains("the targets carries 0 valid ML-DSA-65 signature(s)"),
+        "{e}"
+    );
     assert_eq!(read(&w.install.join("tenzro")), OLD_CLI);
     assert!(
         !update_state::update_dir(&w.data)

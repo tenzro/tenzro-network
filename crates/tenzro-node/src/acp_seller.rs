@@ -78,6 +78,7 @@ impl Seller for NodeSeller {
         let (served, _) = crate::visibility_rpc::announced_models(
             &self.node.served_models,
             self.node.visibility(),
+            &self.node.public_guard(),
         );
         if !served.iter().any(|m| m == model) {
             return Err(format!("this node does not serve {model}"));

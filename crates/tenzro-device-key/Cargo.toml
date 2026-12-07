@@ -32,7 +32,7 @@ test-root = []
 # ML-DSA-65 keys built from seeds derived on demand from
 # hardware (src/derive.rs).
 tenzro-crypto = { path = "../tenzro-crypto", version = "0.2.0" }
-# Signature schemes of composite keys (signer.rs).
+# Signature schemes (signer.rs).
 tenzro-types = { workspace = true }
 ed25519-dalek = { workspace = true }
 thiserror = { workspace = true }
@@ -61,9 +61,7 @@ rsa = { workspace = true }
 # TPM credential protection (src/credential.rs): KDFa/KDFe, AES-CFB, HMAC.
 hmac = "0.12"
 aes = "0.8"
-# WebAuthn client data for passkey-authorised operations (signer.rs).
 serde_json = { workspace = true }
-base64 = { workspace = true }
 
 # `security-framework` is deliberately gone. Persisting a Secure Enclave key
 # through it requires the data-protection keychain, which is entitlement-gated;

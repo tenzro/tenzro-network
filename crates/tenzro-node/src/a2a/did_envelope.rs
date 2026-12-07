@@ -72,7 +72,7 @@
 //! classical key cannot strip it. A sender with no enrolled key sends no leg,
 //! and one that sends a leg anyway is refused.
 //!
-//! [`SignatureContext::A2aEnvelope`]: tenzro_crypto::composite::SignatureContext::A2aEnvelope
+//! [`SignatureContext::A2aEnvelope`]: tenzro_crypto::account_signature::SignatureContext::A2aEnvelope
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -210,8 +210,6 @@ pub enum EnvelopeError {
     NoIdentityRegistry,
     /// The nonce was already seen within the replay window.
     NonceReplayed,
-    /// The envelope's P-256 account key was retired in consensus.
-    KeyRetired,
     /// A P-256 account key signed and this node holds no chain state to read
     /// that account's keys from.
     NoChainState,
@@ -246,7 +244,6 @@ impl EnvelopeError {
             Self::NonceReplayed => {
                 "A2A envelope nonce was already used (replay rejected)".to_string()
             }
-            Self::KeyRetired => "A2A envelope key was retired by its account".to_string(),
             Self::NoChainState => {
                 "This node holds no chain state to read the sender's account keys from".to_string()
             }
@@ -393,66 +390,31 @@ pub fn verify_envelope(
             status: identity.status.to_string(),
         });
     }
-    // A hardware-held P-256 account key answers to chain state, where its
-    // account retires it and enrols its ML-DSA-65 key; any other key answers
-    // to the identity record.
-    let p256_xy = metadata
+    // An account key answers to chain state, where its account enrols its
+    // optional SLH-DSA key; any other identity answers to its record.
+    let account_key = metadata
         .get(KEY_PUBLIC_KEY)
         .and_then(Value::as_str)
         .and_then(|h| hex::decode(h.trim_start_matches("0x")).ok())
-        .filter(|pk| pk.len() == 64);
-    let enrolled_pq = match p256_xy {
-        Some(xy) => {
+        .filter(|pk| pk.len() == tenzro_crypto::pq::ML_DSA_65_VK_LEN);
+    let enrolled_slh_dsa = match account_key {
+        Some(key) => {
             let storage = node.storage().cloned().ok_or(EnvelopeError::NoChainState)?;
             let state = tenzro_vm::StateAdapter::with_storage(
                 storage as std::sync::Arc<dyn tenzro_storage::KvStore>,
             );
-            account_pq_key(&state, &xy)?
+            tenzro_vm::account_keys::enrolled_slh_dsa_key(&state, &key)
         }
-        None => (!identity.pq_verifying_key.is_empty()).then(|| identity.pq_verifying_key.clone()),
+        None => (!identity.slh_dsa_key.is_empty()).then(|| identity.slh_dsa_key.clone()),
     };
     verify_against_wallet(
         audience_did.ok_or(EnvelopeError::NoAudience)?,
         method,
         params,
         identity.wallet_address,
-        enrolled_pq.as_deref(),
+        enrolled_slh_dsa.as_deref(),
         chrono::Utc::now().timestamp_millis(),
     )
-}
-
-/// The ML-DSA-65 key the account named by `p256_xy` enrolled in `state`,
-/// refused once that account retired the key.
-fn account_pq_key(
-    state: &dyn tenzro_vm::traits::VmState,
-    p256_xy: &[u8],
-) -> Result<Option<Vec<u8>>, EnvelopeError> {
-    if tenzro_vm::account_keys::p256_retired(state, p256_xy) {
-        return Err(EnvelopeError::KeyRetired);
-    }
-    Ok(tenzro_vm::account_keys::enrolled_pq_key(state, p256_xy))
-}
-
-/// Whether `wallet` is the 32-byte wallet slot of `pk`.
-///
-/// Identities store the wallet address in one of two deterministic
-/// encodings of the key: the 20-byte derived address left-aligned in the
-/// slot with zero padding, or, for Ed25519 hardware-rooted identities, the
-/// full SHA-256 of the verifying key. Either binds the slot to exactly one
-/// key; anything else is a different key.
-fn wallet_slot_matches(
-    pk: &tenzro_crypto::keys::PublicKey,
-    wallet: &tenzro_types::Address,
-) -> bool {
-    use subtle::ConstantTimeEq;
-    let mut left_aligned = [0u8; 32];
-    left_aligned[..20].copy_from_slice(pk.to_address().as_bytes());
-    let mut matched = left_aligned.ct_eq(wallet.as_bytes());
-    if pk.key_type() == tenzro_crypto::keys::KeyType::Ed25519 {
-        let full: [u8; 32] = Sha256::digest(pk.as_bytes()).into();
-        matched |= full.ct_eq(wallet.as_bytes());
-    }
-    bool::from(matched)
 }
 
 /// Verify an envelope addressed to `audience_did` against the wallet
@@ -468,9 +430,6 @@ pub fn verify_against_wallet(
     enrolled_pq: Option<&[u8]>,
     now_ms: i64,
 ) -> Result<VerifiedSender, EnvelopeError> {
-    use tenzro_crypto::keys::{KeyType, PublicKey};
-    use tenzro_crypto::signatures::{Signature, verify};
-
     let metadata = envelope_metadata(method, params);
     let get_str = |key: &'static str| -> Result<String, EnvelopeError> {
         metadata
@@ -514,40 +473,26 @@ pub fn verify_against_wallet(
             "public_key does not match sender DID's wallet address".to_string(),
         )
     };
-    let key_type = match pk_bytes.len() {
-        32 => Some(KeyType::Ed25519),
-        33 => Some(KeyType::Secp256k1),
-        // The P-256 key of an account held in a TPM or Secure Enclave.
-        64 => None,
-        _ => {
-            return Err(EnvelopeError::InvalidEnvelope(
-                "public_key length".to_string(),
-            ));
+    // The account key is ML-DSA-65 alone; the SLH-DSA leg below is checked
+    // when the account has enrolled one.
+    if pk_bytes.len() != tenzro_crypto::pq::ML_DSA_65_VK_LEN {
+        return Err(EnvelopeError::InvalidEnvelope(
+            "public_key length".to_string(),
+        ));
+    }
+    {
+        use subtle::ConstantTimeEq;
+        let slot = tenzro_crypto::account_signature::account_slot(&pk_bytes);
+        if !bool::from(slot.ct_eq(wallet_address.as_bytes())) {
+            return Err(wrong_wallet());
         }
-    };
-    match key_type {
-        Some(key_type) => {
-            let pk = PublicKey::new(key_type, pk_bytes);
-            if !wallet_slot_matches(&pk, &wallet_address) {
-                return Err(wrong_wallet());
-            }
-            let sig = Signature::new(key_type, sig_bytes);
-            verify(&pk, preimage.as_bytes(), &sig)
-                .map_err(|_| EnvelopeError::InvalidEnvelope("signature".to_string()))?;
-        }
-        None => {
-            use subtle::ConstantTimeEq;
-            let slot = tenzro_crypto::composite::account_slot(&pk_bytes);
-            if !bool::from(slot.ct_eq(wallet_address.as_bytes())) {
-                return Err(wrong_wallet());
-            }
-            let mut sec1 = Vec::with_capacity(65);
-            sec1.push(0x04);
-            sec1.extend_from_slice(&pk_bytes);
-            if !tenzro_device_key::signer::verify_p256(&sec1, preimage.as_bytes(), &sig_bytes) {
-                return Err(EnvelopeError::InvalidEnvelope("signature".to_string()));
-            }
-        }
+        tenzro_crypto::account_signature::verify_ml_dsa_component(
+            &pk_bytes,
+            tenzro_crypto::account_signature::SignatureContext::A2aEnvelope,
+            preimage.as_bytes(),
+            &sig_bytes,
+        )
+        .map_err(|_| EnvelopeError::InvalidEnvelope("signature".to_string()))?;
     }
 
     let pq_sig = match metadata.get(KEY_PQ_SIGNATURE) {
@@ -558,12 +503,12 @@ pub fn verify_against_wallet(
                 .ok_or_else(|| EnvelopeError::PqLeg("pq_signature hex".to_string()))?,
         ),
     };
-    tenzro_crypto::composite::verify_pq_component(
+    tenzro_crypto::account_signature::verify_slh_dsa_component(
         enrolled_pq,
-        tenzro_crypto::composite::SignatureContext::A2aEnvelope,
+        tenzro_crypto::account_signature::SignatureContext::A2aEnvelope,
         preimage.as_bytes(),
         pq_sig.as_deref(),
-        tenzro_crypto::composite::PqPolicy::WhenPresent,
+        tenzro_crypto::account_signature::SlhDsaPolicy::WhenPresent,
     )
     .map_err(|e| EnvelopeError::PqLeg(e.to_string()))?;
 
@@ -586,26 +531,27 @@ pub(crate) mod tests {
     /// The machine DID test envelopes are addressed to, and the test nodes'
     /// A2A state answers to.
     pub(crate) const TEST_AUDIENCE: &str = "did:tenzro:machine:test-node";
-    use tenzro_crypto::signatures::{Ed25519SignerImpl, Signer as _};
+    use tenzro_crypto::MlDsaSigningKey;
+    use tenzro_crypto::account_signature::{LABEL_MLDSA65, SignatureContext, message_representative};
 
     /// A signer and the wallet address its DID resolves to.
     pub(crate) struct TestSender {
         pub(crate) did: String,
-        signer: Ed25519SignerImpl,
+        signer: MlDsaSigningKey,
     }
 
     impl TestSender {
         pub(crate) fn new(did: &str) -> Self {
             Self {
                 did: did.to_string(),
-                signer: Ed25519SignerImpl::generate().unwrap(),
+                signer: MlDsaSigningKey::generate(),
             }
         }
 
         pub(crate) fn wallet(&self) -> tenzro_types::Address {
-            let mut slot = [0u8; 32];
-            slot[..20].copy_from_slice(self.signer.public_key().to_address().as_bytes());
-            tenzro_types::Address::new(slot)
+            tenzro_types::Address::new(tenzro_crypto::account_signature::account_slot(
+                self.signer.verifying_key_bytes(),
+            ))
         }
 
         /// Attach a signed envelope for `method` to `params`, using a fresh
@@ -623,11 +569,14 @@ pub(crate) mod tests {
                 now_ms,
                 &digest,
             );
-            let sig = self.signer.sign(preimage.as_bytes()).unwrap();
+            let sig = self.signer.sign(
+                LABEL_MLDSA65,
+                &message_representative(SignatureContext::A2aEnvelope, preimage.as_bytes()),
+            );
             let fields = serde_json::json!({
                 KEY_SENDER: self.did,
-                KEY_PUBLIC_KEY: hex::encode(self.signer.public_key().as_bytes()),
-                KEY_SIGNATURE: hex::encode(sig.as_bytes()),
+                KEY_PUBLIC_KEY: hex::encode(self.signer.verifying_key_bytes()),
+                KEY_SIGNATURE: hex::encode(&sig),
                 KEY_NONCE: nonce,
                 KEY_TIMESTAMP: now_ms,
             });
@@ -674,7 +623,9 @@ pub(crate) mod tests {
             status: IdentityStatus::Active,
             wallet_address: sender.wallet(),
             wallet_id: String::new(),
-            pq_verifying_key: Vec::new(),
+            ml_dsa_key: Vec::new(),
+            slh_dsa_key: Vec::new(),
+            key_rotation: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             metadata: Default::default(),
@@ -872,85 +823,6 @@ pub(crate) mod tests {
         ));
     }
 
-    /// An account whose key is a hardware P-256 key signs the envelope with
-    /// that key: `r || s` over SHA-256 of the preimage, the public key sent
-    /// as `x || y`, and the wallet is that key's account slot.
-    #[test]
-    fn a_hardware_p256_account_key_signs_the_envelope() {
-        use tenzro_crypto::p256::{P256KeyPair, P256Signer};
-        let pair = P256KeyPair::generate();
-        let signer = P256Signer::from_keypair(&pair);
-        let xy = signer.public_key_bytes();
-        let wallet = tenzro_types::Address::new(tenzro_crypto::composite::account_slot(&xy));
-        let did = "did:tenzro:machine:p256-holder";
-        let sign = |method: &str, mut params: Value, signer: &P256Signer| {
-            let nonce = hex::encode(uuid::Uuid::new_v4().as_bytes());
-            let at = now();
-            let preimage = canonical_preimage(
-                TEST_AUDIENCE,
-                method,
-                &envelope_task_id(method, &params),
-                did,
-                &nonce,
-                at,
-                &params_digest_hex(method, &params).unwrap(),
-            );
-            params["metadata"] = serde_json::json!({
-                KEY_SENDER: did,
-                KEY_PUBLIC_KEY: hex::encode(xy),
-                KEY_SIGNATURE: hex::encode(signer.sign_sha256(preimage.as_bytes()).as_bytes()),
-                KEY_NONCE: nonce,
-                KEY_TIMESTAMP: at,
-            });
-            params
-        };
-
-        let list = sign("ListTasks", serde_json::json!({"contextId": "c"}), &signer);
-        let sender =
-            verify_against_wallet(TEST_AUDIENCE, "ListTasks", &list, wallet, None, now()).unwrap();
-        assert_eq!(sender.did, did);
-        let get = sign("GetTask", serde_json::json!({"id": "t-1"}), &signer);
-        verify_against_wallet(TEST_AUDIENCE, "GetTask", &get, wallet, None, now()).unwrap();
-
-        // Another task id, another wallet and another key are each refused.
-        let mut moved = sign("GetTask", serde_json::json!({"id": "t-1"}), &signer);
-        moved["id"] = serde_json::json!("t-2");
-        assert!(
-            verify_against_wallet(TEST_AUDIENCE, "GetTask", &moved, wallet, None, now()).is_err()
-        );
-        let fresh = sign("GetTask", serde_json::json!({"id": "t-1"}), &signer);
-        let elsewhere = tenzro_types::Address::new([9u8; 32]);
-        assert!(
-            verify_against_wallet(TEST_AUDIENCE, "GetTask", &fresh, elsewhere, None, now())
-                .is_err()
-        );
-        let other = P256Signer::from_keypair(&P256KeyPair::generate());
-        let forged = sign("GetTask", serde_json::json!({"id": "t-1"}), &other);
-        assert!(
-            verify_against_wallet(TEST_AUDIENCE, "GetTask", &forged, wallet, None, now()).is_err()
-        );
-    }
-
-    #[test]
-    fn full_digest_wallet_slot_binds_the_same_key() {
-        let sender = TestSender::new("did:tenzro:machine:env-hw");
-        let slot: [u8; 32] = Sha256::digest(sender.signer.public_key().as_bytes()).into();
-        let mut params = message_params("hello");
-        let t = now();
-        sender.sign("SendMessage", &mut params, t);
-        assert!(
-            verify_against_wallet(
-                TEST_AUDIENCE,
-                "SendMessage",
-                &params,
-                tenzro_types::Address::new(slot),
-                None,
-                t
-            )
-            .is_ok()
-        );
-    }
-
     #[test]
     fn identical_envelope_is_accepted_once() {
         let sender = TestSender::new("did:tenzro:human:env-replay");
@@ -1042,9 +914,11 @@ pub(crate) mod tests {
         assert!(cache.check_and_record(did, nonce, t1));
     }
 
-    /// Attach to an envelope `sign` made the ML-DSA-65 leg of `key`.
-    fn add_pq_leg(method: &str, params: &mut Value, key: &tenzro_crypto::pq::MlDsaSigningKey) {
-        use tenzro_crypto::composite::{SignatureContext, message_representative};
+    /// Attach to an envelope `sign` made the SLH-DSA leg of `key`.
+    fn add_pq_leg(method: &str, params: &mut Value, key: &tenzro_crypto::slh_dsa::SlhDsaSigningKey) {
+        use tenzro_crypto::account_signature::{
+            LABEL_SLH_DSA, SignatureContext, message_representative,
+        };
         let meta = envelope_metadata(method, params);
         let preimage = canonical_preimage(
             TEST_AUDIENCE,
@@ -1056,10 +930,7 @@ pub(crate) mod tests {
             &params_digest_hex(method, params).unwrap(),
         );
         let m_prime = message_representative(SignatureContext::A2aEnvelope, preimage.as_bytes());
-        let leg = key.sign(
-            tenzro_types::signature_scheme::SignatureScheme::default().label(),
-            &m_prime,
-        );
+        let leg = key.sign(LABEL_SLH_DSA, &m_prime).unwrap();
         envelope_metadata_mut(method, params)
             .unwrap()
             .as_object_mut()
@@ -1068,9 +939,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_sender_with_an_enrolled_ml_dsa_key_must_send_its_leg() {
+    fn a_sender_with_an_enrolled_slh_dsa_key_must_send_its_leg() {
         let sender = TestSender::new("did:tenzro:machine:env-pq");
-        let key = tenzro_crypto::pq::MlDsaSigningKey::generate();
+        let key = tenzro_crypto::slh_dsa::SlhDsaSigningKey::generate();
         let enrolled = Some(key.verifying_key_bytes());
         let t = now();
 
@@ -1102,13 +973,13 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(verified.did, sender.did);
 
-        // A leg by another ML-DSA key, or moved to another body, is refused.
+        // A leg by another SLH-DSA key, or moved to another body, is refused.
         let mut other = message_params("hello");
         sender.sign("SendMessage", &mut other, t);
         add_pq_leg(
             "SendMessage",
             &mut other,
-            &tenzro_crypto::pq::MlDsaSigningKey::generate(),
+            &tenzro_crypto::slh_dsa::SlhDsaSigningKey::generate(),
         );
         assert!(matches!(
             verify_against_wallet(
@@ -1146,22 +1017,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_p256_account_key_answers_to_the_keys_its_account_holds_in_chain_state() {
+    fn an_account_key_answers_to_the_slh_dsa_key_its_account_holds_in_chain_state() {
         let mut state = tenzro_vm::StateAdapter::new();
-        let xy = [0x42u8; 64];
-        assert_eq!(account_pq_key(&state, &xy).unwrap(), None);
+        let account_key = [0x42u8; 1952];
+        assert_eq!(
+            tenzro_vm::account_keys::enrolled_slh_dsa_key(&state, &account_key),
+            None
+        );
 
-        let key = tenzro_crypto::pq::MlDsaSigningKey::generate();
-        tenzro_vm::account_keys::set_enrolled_pq_key(
+        let key = tenzro_crypto::slh_dsa::SlhDsaSigningKey::generate();
+        tenzro_vm::account_keys::set_enrolled_slh_dsa_key(
             &mut state,
-            &xy,
+            &account_key,
             key.verifying_key_bytes().to_vec(),
             &mut Vec::new(),
         );
-        let enrolled = account_pq_key(&state, &xy).unwrap();
+        let enrolled = tenzro_vm::account_keys::enrolled_slh_dsa_key(&state, &account_key);
         assert_eq!(enrolled.as_deref(), Some(key.verifying_key_bytes()));
 
-        // The enrolled account's envelope without its ML-DSA-65 leg is refused.
+        // The enrolled account's envelope without its SLH-DSA leg is refused.
         let sender = TestSender::new("did:tenzro:machine:env-chain");
         let t = now();
         let mut stripped = message_params("hello");
@@ -1177,16 +1051,10 @@ pub(crate) mod tests {
             ),
             Err(EnvelopeError::PqLeg(_))
         ));
-
-        tenzro_vm::account_keys::retire_p256(&mut state, &xy, &mut Vec::new());
-        assert!(matches!(
-            account_pq_key(&state, &xy),
-            Err(EnvelopeError::KeyRetired)
-        ));
     }
 
     #[test]
-    fn a_sender_with_no_enrolled_ml_dsa_key_signs_classically_and_sends_no_leg() {
+    fn a_sender_with_no_enrolled_slh_dsa_key_sends_no_leg() {
         let sender = TestSender::new("did:tenzro:machine:env-classical");
         let t = now();
 
@@ -1209,7 +1077,7 @@ pub(crate) mod tests {
         add_pq_leg(
             "SendMessage",
             &mut with_leg,
-            &tenzro_crypto::pq::MlDsaSigningKey::generate(),
+            &tenzro_crypto::slh_dsa::SlhDsaSigningKey::generate(),
         );
         assert!(matches!(
             verify_against_wallet(

@@ -56,7 +56,7 @@ pub async fn retrieve_with_failover(
     operators: &[ReadOperator],
     object_id: &str,
     reader_did: &str,
-    signer: &dyn crate::wallet::HybridSigner,
+    signer: &dyn crate::wallet::AccountSigner,
 ) -> SdkResult<ServedRead> {
     let mut down = Vec::new();
     for op in operators {
@@ -107,7 +107,7 @@ impl StorageClient {
     ///
     /// ```no_run
     /// # use tenzro_sdk::{TenzroClient, config::SdkConfig};
-    /// # async fn run(signer: &dyn tenzro_sdk::wallet::HybridSigner) -> Result<(), Box<dyn std::error::Error>> {
+    /// # async fn run(signer: &dyn tenzro_sdk::wallet::AccountSigner) -> Result<(), Box<dyn std::error::Error>> {
     /// # let client = tenzro_sdk::network::connect_to_network(&tenzro_sdk::network::NetworkOptions::default()).await?;
     /// let storage = client.storage();
     /// let stored = storage
@@ -128,7 +128,7 @@ impl StorageClient {
         class: Option<&str>,
         owner_did: &str,
         placement: Option<&Placement>,
-        signer: &dyn crate::wallet::HybridSigner,
+        signer: &dyn crate::wallet::AccountSigner,
     ) -> SdkResult<StoredObject> {
         let data_b64 = base64::engine::general_purpose::STANDARD.encode(data);
         let mut request = json!({
@@ -167,7 +167,7 @@ impl StorageClient {
         object_id: &str,
         reader_did: &str,
         voucher: Option<&serde_json::Value>,
-        signer: &dyn crate::wallet::HybridSigner,
+        signer: &dyn crate::wallet::AccountSigner,
     ) -> SdkResult<Vec<u8>> {
         let mut request = json!({ "object_id": object_id });
         if let Some(voucher) = voucher {

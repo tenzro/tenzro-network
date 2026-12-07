@@ -222,6 +222,11 @@ pub struct TeeVerifyResult {
     pub platform_id_hex: Option<String>,
     /// The vendor's TCB verdict
     pub tcb_status: Option<String>,
+    /// `provider_datacentre` or `operator_owned`: whether the evidence places
+    /// the machine in a cloud provider's datacentre or leaves it in the
+    /// operator's hands, where attestation does not cover physical attacks
+    #[serde(default)]
+    pub hardware_custody: Option<String>,
     /// The facility the report was bound to, if a claim was presented
     pub facility: Option<String>,
     /// Every measurement register of the verified report

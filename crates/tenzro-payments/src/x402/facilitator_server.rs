@@ -174,7 +174,7 @@ mod tests {
 
     fn request(version: u32) -> FacilitatorRequest {
         let mut req = X402PaymentRequirement::new(
-            "tenzro-hybrid",
+            "tenzro-mldsa65",
             "tenzro:1337",
             "10",
             "09".repeat(20),
@@ -219,14 +219,14 @@ mod tests {
                 "x402Version": 2,
                 "resource": { "url": "https://api.example.com/paid", "description": "d", "mimeType": "application/json" },
                 "accepted": {
-                    "scheme": "tenzro-hybrid", "network": "tenzro:1337", "amount": "10",
+                    "scheme": "tenzro-mldsa65", "network": "tenzro:1337", "amount": "10",
                     "asset": "TNZO", "payTo": "09".repeat(20), "maxTimeoutSeconds": 60,
                     "extra": { "challengeId": "ch" }
                 },
                 "payload": { "signature": "0xdeadbeef" }
             },
             "paymentRequirements": {
-                "scheme": "tenzro-hybrid", "network": "tenzro:1337", "amount": "10",
+                "scheme": "tenzro-mldsa65", "network": "tenzro:1337", "amount": "10",
                 "asset": "TNZO", "payTo": "09".repeat(20), "maxTimeoutSeconds": 60,
                 "extra": { "challengeId": "ch" }
             }
@@ -286,7 +286,7 @@ mod tests {
         assert!(
             kinds
                 .iter()
-                .any(|k| k.scheme == "tenzro-hybrid" && k.network == "tenzro:1337")
+                .any(|k| k.scheme == "tenzro-mldsa65" && k.network == "tenzro:1337")
         );
         assert!(
             !kinds.iter().any(|k| k.scheme == "exact-eip3009"),

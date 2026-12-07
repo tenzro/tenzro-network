@@ -52,7 +52,7 @@ For local development, replace the hostnames with `localhost` and use the ports 
 
 Read operations (block lookups, balances, agent cards, etc.) need no authentication.
 
-Write operations use **OAuth 2.1 + DPoP** (RFC 6749 successor + RFC 9449) on top of Ed25519/Secp256k1 transaction signatures. Onboarding mints an ES256 JWT access token (1h TTL) and an opaque refresh token (30d TTL); the access token is sent as `Authorization: Bearer <token>` and, when DPoP-bound, accompanied by a fresh DPoP proof in the `DPoP` header signed by the holder key whose RFC 7638 thumbprint (`jkt`) was supplied at onboarding.
+Write operations use **OAuth 2.1 + DPoP** (RFC 6749 successor + RFC 9449) on top of ML-DSA-65 transaction signatures. Onboarding mints an ES256 JWT access token (1h TTL) and an opaque refresh token (30d TTL); the access token is sent as `Authorization: Bearer <token>` and, when DPoP-bound, accompanied by a fresh DPoP proof in the `DPoP` header signed by the holder key whose RFC 7638 thumbprint (`jkt`) was supplied at onboarding.
 
 ### Onboarding RPCs
 
@@ -73,7 +73,7 @@ Each call returns `{ identity, wallet, access_token, refresh_token, expires_in, 
 - `tenzro_introspectToken` — RFC 7662 OAuth 2.0 Token Introspection. Returns `{active: true, ...claims}` on success or the minimal `{"active": false}` per RFC 7662 §2.2 when the token is unknown, expired, or revoked.
 - `tenzro_oauthDiscovery` — RFC 8414 / RFC 9728 metadata document. Mirrors `GET /.well-known/openid-configuration`, augmented with AAP extensions (`authorization_details_types_supported`, `aap_claims_supported`, `dpop_signing_alg_values_supported`).
 
-The `dpop_jkt` parameter on every onboarding/refresh/link call is the RFC 7638 SHA-256 thumbprint of the holder's Ed25519 public key. Pass it to bind the issued token to that key — every subsequent privileged call must then carry a DPoP proof signed by the same key. **Strongly recommended.**
+The `dpop_jkt` parameter on every onboarding/refresh/link call is the RFC 7638 SHA-256 thumbprint of the holder's DPoP public key (DPoP is an external format). Pass it to bind the issued token to that key — every subsequent privileged call must then carry a DPoP proof signed by the same key. **Strongly recommended.**
 
 When operating from MCP/SDK/CLI clients, call `tenzro auth refresh` to keep the locally cached token current; the CLI persists the latest tokens to `~/.tenzro/config.json`.
 
@@ -94,41 +94,9 @@ All RPC calls use `POST` with `Content-Type: application/json`. The request body
 
 ### Create a Wallet
 
-Create a wallet bound to a key held in your own hardware: a passkey for a
-human, a TPM 2.0 or Secure Enclave for a machine. The private key never
-leaves the device and the node never sees it.
+The node never creates a wallet or sees its key. A wallet is the ML-DSA-65 key (FIPS 204) the holder derives on their own device: from a passkey's PRF output for a human, or held by or sealed to a TPM 2.0 or Secure Enclave for a machine. The account address derives from that key (first 20 bytes of SHA-256 of `"tenzro/account" || 0x03 || verifying key`, padded to 32). Enroll the key with `tenzro_enrollAccountKey` (MCP tool `enroll_account_key`), proving possession with the ML-DSA-65 and SLH-DSA-SHAKE-192s keys.
 
-```bash
-curl -X POST https://rpc.tenzro.com \
-  -H "Content-Type: application/json" \
-  -d '{
-    "jsonrpc": "2.0",
-    "params": {"key_type": "ed25519"},
-    "id": 1
-  }'
-```
-
-**Response:**
-
-```json
-{
-  "jsonrpc": "2.0",
-  "result": {
-    "wallet_id": "<uuid>",
-    "address": "0x<64 hex chars — 32-byte Tenzro address>",
-    "display_address": "<base58 display form>",
-    "public_key": "<hex>",
-    "key_type": "Ed25519",
-    "threshold": 2,
-    "total_shares": 3
-  },
-  "id": 1
-}
-```
-
-The 32-byte hex `address` is the canonical form used by `eth_getBalance`
-and all transaction RPCs. The `display_address` is a
-human-friendly base58 alias (informational).
+The 32-byte hex `address` is the canonical form used by `eth_getBalance` and all transaction RPCs.
 
 ### Check Balance
 
@@ -1123,14 +1091,14 @@ python tenzro_rpc.py join_network "Alice"
 
 1. Call `tenzro_registerIdentity` with a display name
 3. Fund the wallet with a transfer from an account that holds TNZO
-   sign both legs (Ed25519 + ML-DSA-65) locally and submit via
+   sign with ML-DSA-65 (FIPS 204, context-bound) locally and submit via
    `tenzro_sendRawTransaction` — the node never holds the secret
 
 ### 3. Create agent with delegation scope
 
 1. Register a human identity: `tenzro_registerIdentity` with `identity_type: "human"`
 2. Register a machine identity: `tenzro_registerIdentity` with `identity_type: "machine"` and `controller_did`
-3. Approve the agent's Terms with the root's passkey (`SetAgentTerms`): spending limits, allowed operations, protocols, and chains
+3. Approve the agent's Terms with the root's key, derived from its passkey or held in hardware (`SetAgentTerms`): spending limits, allowed operations, protocols, and chains
 4. Resolve the machine DID to verify: `tenzro_resolveIdentity`
 
 ### 4. Pay for a resource

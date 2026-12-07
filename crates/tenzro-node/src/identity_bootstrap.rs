@@ -154,8 +154,8 @@ pub fn opened_machine_did() -> Option<String> {
     if let Some(did) = DID.get() {
         return Some(did.clone());
     }
-    let signer = MACHINE_SIGNER.get()?.as_deref().ok()?;
-    let did = did_of_key(&signer.public_key_sec1().ok()?);
+    MACHINE_SIGNER.get()?.as_deref().ok()?;
+    let did = did_of_key(&machine_ml_dsa_public()?);
     Some(DID.get_or_init(|| did).clone())
 }
 
@@ -242,12 +242,11 @@ fn hardware_identity_verdict(
     })
 }
 
-/// This machine's identity, `did:tenzro:machine:{id}`, when it has one.
+/// This machine's identity, `did:tenzro:machine:{id}`, when it has one: the
+/// DID its ML-DSA-65 identity key derives.
 pub fn machine_did() -> Option<String> {
-    machine_signer()?
-        .public_key_sec1()
-        .ok()
-        .map(|pk| did_of_key(&pk))
+    machine_signer()?;
+    machine_ml_dsa_public().map(|key| did_of_key(&key))
 }
 
 /// This machine's ML-DSA-65 verifying key, the one its derivation root
@@ -264,18 +263,31 @@ pub fn machine_ml_dsa_public() -> Option<Vec<u8>> {
     .clone()
 }
 
+/// This machine's ML-DSA-65 signature over `digest` under the account-owner
+/// context, by the key its machine identity derives from: what a cluster
+/// acceptance, a local-network binding and a stage link are signed with.
+pub fn machine_sign_digest(digest: &[u8; 32]) -> std::result::Result<Vec<u8>, String> {
+    use tenzro_crypto::account_signature::{LABEL_MLDSA65, SignatureContext, message_representative};
+    let root = tenzro_device_key::DerivationRoot::open_or_create().map_err(|e| e.to_string())?;
+    root.ml_dsa65_sign(
+        MACHINE_KEY_LABEL,
+        LABEL_MLDSA65,
+        &message_representative(SignatureContext::AccountOwner, digest),
+    )
+    .map_err(|e| e.to_string())
+}
+
 /// The registry slot a node fills once its identity registry is up.
 pub type RegistrySlot = Arc<parking_lot::RwLock<Option<Arc<tenzro_identity::IdentityRegistry>>>>;
 
-/// The composite key registered for the machine identity of a validator
-/// whose consensus key has P-256 leg `consensus_p256` (SEC1). `None` when the
-/// registry is not up yet or the machine identity has no registered key: a
-/// validator in that state cannot attest.
+/// The key registered for the machine identity whose ML-DSA-65 key is
+/// `machine_ml_dsa`. `None` when the registry is not up yet or the machine
+/// identity has no registered key: a validator in that state cannot attest.
 pub fn registered_machine_key(
     registry: &RegistrySlot,
-    consensus_p256: &[u8],
-) -> Option<tenzro_crypto::composite::CompositePublicKey> {
-    registered_identity_key(registry, &did_of_key(consensus_p256))
+    machine_ml_dsa: &[u8],
+) -> Option<tenzro_crypto::account_signature::AccountPublicKey> {
+    registered_identity_key(registry, &did_of_key(machine_ml_dsa))
 }
 
 /// The hardware identity key registered for `did`. `None` when the registry
@@ -283,9 +295,9 @@ pub fn registered_machine_key(
 pub fn registered_identity_key(
     registry: &RegistrySlot,
     did: &str,
-) -> Option<tenzro_crypto::composite::CompositePublicKey> {
+) -> Option<tenzro_crypto::account_signature::AccountPublicKey> {
     let registry = registry.read().clone()?;
-    tenzro_identity::identity_key(&registry.resolve(did).ok()?)
+    registry.resolve(did).ok()?.account_key()
 }
 
 /// The genesis validators as boot identities: each validator's machine
@@ -297,8 +309,8 @@ pub fn genesis_boot(genesis: &GenesisConfig) -> Result<Vec<BootIdentity>> {
         .iter()
         .map(|v| {
             let key =
-                hex::decode(v.p256_public_key.trim().trim_start_matches("0x")).map_err(|e| {
-                    NodeError::Config(format!("genesis validator p256_public_key: {e}"))
+                hex::decode(v.ml_dsa_public_key.trim().trim_start_matches("0x")).map_err(|e| {
+                    NodeError::Config(format!("genesis validator ml_dsa_public_key: {e}"))
                 })?;
             let did = did_of_key(&key);
             let entry = match &v.relay {
@@ -651,8 +663,8 @@ pub fn validator_machine(
     v: &tenzro_consensus::ValidatorInfo,
     registered: impl Fn(&tenzro_types::primitives::Address) -> Option<(String, Vec<u8>)>,
 ) -> Option<(String, Vec<u8>)> {
-    if v.public_key.scheme() == tenzro_types::signature_scheme::SignatureScheme::MlDsa65P256 {
-        Some((did_of_key(&v.public_key.p256), v.public_key.ml_dsa.clone()))
+    if v.public_key.scheme() == tenzro_types::signature_scheme::SignatureScheme::MlDsa65 {
+        Some((did_of_key(&v.public_key.ml_dsa), v.public_key.ml_dsa.clone()))
     } else {
         registered(&v.address)
     }
@@ -717,13 +729,9 @@ fn report_sync_health(node: Arc<crate::node::TenzroNode>) {
 const CHAIN_POLICY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Follows, for as long as the node runs, what governance has put in force
-/// on chain:
-/// - hybrid stored records: the moment from which this node signs stored
-///   records with hybrid session keys and requires them of others (see
-///   [`tenzro_crypto::session::set_hybrid_records_from_ms`]);
-/// - machine registration: a validator whose consensus key does not name its
-///   machine (ML-DSA-87 / P-384) registers its machine identity, so peers
-///   hold its endpoint records to the machine's ML-DSA key from the first.
+/// on chain: a validator whose consensus key does not name its machine
+/// (ML-DSA-87) registers its machine identity, so peers hold its endpoint
+/// records to the machine's ML-DSA-65 key from the first.
 pub fn keep_chain_policies(node: Arc<crate::node::TenzroNode>) {
     // Every node registers its own machine identity once the chain has
     // finalized, and keeps trying until it is on chain.
@@ -731,22 +739,10 @@ pub fn keep_chain_policies(node: Arc<crate::node::TenzroNode>) {
     report_sync_health(node.clone());
     tokio::spawn(async move {
         loop {
-            if let Some(chain) = crate::rpc::chain_state_of(&node) {
-                tenzro_crypto::session::set_hybrid_records_from_ms(
-                    tenzro_vm::native::network_param(
-                        &chain,
-                        tenzro_vm::governance::HYBRID_RECORDS_FROM_PARAM,
-                    ),
-                );
-                tenzro_crypto::batch::set_pq_leg_required_from_ms(
-                    tenzro_vm::native::network_param(
-                        &chain,
-                        tenzro_vm::governance::PQ_LEG_REQUIRED_FROM_PARAM,
-                    ),
-                );
-                if let Err(e) = maybe_register_machine(&node, &chain).await {
-                    tracing::warn!(error = %e, "validator machine not registered this round");
-                }
+            if let Some(chain) = crate::rpc::chain_state_of(&node)
+                && let Err(e) = maybe_register_machine(&node, &chain).await
+            {
+                tracing::warn!(error = %e, "validator machine not registered this round");
             }
             tokio::time::sleep(CHAIN_POLICY_INTERVAL).await;
         }
@@ -770,34 +766,29 @@ async fn maybe_register_machine(
     let Some(key) = node.validator_signer() else {
         return Ok(false);
     };
-    if key.public_key().scheme() == tenzro_types::signature_scheme::SignatureScheme::MlDsa65P256 {
+    if key.public_key().scheme() == tenzro_types::signature_scheme::SignatureScheme::MlDsa65 {
         return Ok(false);
     }
     let Some(submitter) = node.ledger_submitter() else {
         return Ok(false);
     };
     let account = submitter.address();
-    let Some(machine) = machine_signer() else {
+    let Some(ml_dsa) = machine_ml_dsa_public() else {
         return Ok(false);
     };
-    let p256 = machine
-        .public_key_sec1()
-        .map_err(|e| e.to_string())?
-        .to_vec();
     let registered = vm::machine_of(chain, account.as_bytes());
-    if registered.as_ref().is_some_and(|m| m.p256 == p256) {
+    if registered.as_ref().is_some_and(|m| m.ml_dsa == ml_dsa) {
         return Ok(false);
     }
     let validator = account.as_bytes().to_vec();
-    let registration =
-        tokio::task::spawn_blocking(move || machine_registration(machine, &validator, p256))
-            .await
-            .map_err(|e| e.to_string())??;
+    let registration = tokio::task::spawn_blocking(move || machine_registration(&validator))
+        .await
+        .map_err(|e| e.to_string())??;
     let tx = tenzro_types::TransactionType::RegisterValidatorMachine {
-        machine_p256: registration.machine.p256,
         machine_ml_dsa: registration.machine.ml_dsa,
-        p256_signature: registration.p256_signature,
+        machine_slh_dsa: registration.machine.slh_dsa,
         ml_dsa_signature: registration.ml_dsa_signature,
+        slh_dsa_signature: registration.slh_dsa_signature,
     };
     crate::rpc::submit_as_validator(node, tx, vm::GAS_VALIDATOR_MACHINE)
         .await
@@ -806,30 +797,36 @@ async fn maybe_register_machine(
     Ok(true)
 }
 
-/// Both machine keys' signatures naming `validator`: the hardware P-256 key
-/// and the ML-DSA-65 key the derivation root derives under the machine
-/// label. A classical root has no post-quantum key to register.
+/// Both machine keys' signatures naming `validator`: the ML-DSA-65 key the
+/// derivation root derives under the machine label, and the
+/// SLH-DSA-SHAKE-192s key it derives beside it.
 fn machine_registration(
-    machine: &dyn HardwareSigner,
     validator: &[u8],
-    p256: Vec<u8>,
 ) -> std::result::Result<tenzro_vm::native::validator_machine::MachineRegistration, String> {
-    use sha2::Digest;
     use tenzro_vm::native::validator_machine as vm;
     let root = tenzro_device_key::DerivationRoot::open_or_create().map_err(|e| e.to_string())?;
     let ml_dsa = root
         .ml_dsa65_public(MACHINE_KEY_LABEL)
         .map_err(|e| e.to_string())?;
-    let message = vm::proof_message(validator, &p256, &ml_dsa);
-    let digest: [u8; 32] = sha2::Sha256::digest(&message).into();
-    let p256_signature = machine.sign_prehash(&digest).map_err(|e| e.to_string())?;
+    let slh_dsa_label = crate::validator_signer::slh_dsa_key_label();
+    let slh_dsa = root
+        .slh_dsa_public(&slh_dsa_label)
+        .map_err(|e| e.to_string())?;
+    let message = vm::proof_message(validator, &ml_dsa, &slh_dsa);
     let ml_dsa_signature = root
         .ml_dsa65_sign(MACHINE_KEY_LABEL, vm::MACHINE_PROOF_CONTEXT, &message)
         .map_err(|e| e.to_string())?;
+    let slh_dsa_signature = root
+        .slh_dsa_sign(
+            &slh_dsa_label,
+            tenzro_crypto::account_signature::LABEL_SLH_DSA,
+            &message,
+        )
+        .map_err(|e| e.to_string())?;
     Ok(vm::MachineRegistration {
-        machine: vm::ValidatorMachine { p256, ml_dsa },
-        p256_signature: p256_signature.to_vec(),
+        machine: vm::ValidatorMachine { ml_dsa, slh_dsa },
         ml_dsa_signature,
+        slh_dsa_signature,
     })
 }
 
@@ -843,7 +840,7 @@ impl tenzro_iroh::MachinePqKey for DerivedMachinePq {
     fn public_key(&self) -> tenzro_iroh::IrohResult<Vec<u8>> {
         self.root
             .ml_dsa65_public(MACHINE_KEY_LABEL)
-            .map(|k| tenzro_types::signature_scheme::SignatureScheme::MlDsa65P256.tag(&k))
+            .map(|k| tenzro_types::signature_scheme::SignatureScheme::MlDsa65.tag(&k))
             .map_err(|e| tenzro_iroh::IrohError::Backend(format!("machine ML-DSA-65 key: {e}")))
     }
 
@@ -868,43 +865,39 @@ impl tenzro_iroh::MachinePqKey for DerivedMachinePq {
     }
 }
 
-/// The machine's hardware P-256 identity key as the channel signer: each
-/// connection's proof is a TPM or Secure Enclave signature, so no key that
-/// can sign is held in this process.
-struct MachineChannelSigner;
+impl tenzro_iroh::MachineKey for DerivedMachinePq {
+    fn public_key(&self) -> tenzro_iroh::IrohResult<Vec<u8>> {
+        self.root
+            .ml_dsa65_public(MACHINE_KEY_LABEL)
+            .map_err(|e| tenzro_iroh::IrohError::Backend(format!("machine ML-DSA-65 key: {e}")))
+    }
 
-impl tenzro_device_key::signer::HardwareSigner for MachineChannelSigner {
-    fn backend(&self) -> tenzro_device_key::signer::HardwareBackend {
-        machine_signer().map_or(tenzro_device_key::signer::HardwareBackend::Tpm, |s| {
-            s.backend()
-        })
+    fn sign(&self, context: &'static [u8], message: &[u8]) -> tenzro_iroh::IrohResult<Vec<u8>> {
+        self.root
+            .ml_dsa65_sign(MACHINE_KEY_LABEL, context, message)
+            .map_err(|e| tenzro_iroh::IrohError::Backend(format!("machine ML-DSA-65 key: {e}")))
     }
-    fn label(&self) -> &str {
-        machine_signer().map_or("", |s| s.label())
-    }
-    fn public_key_sec1(&self) -> tenzro_device_key::Result<[u8; 65]> {
-        machine_signer()
-            .ok_or_else(|| tenzro_device_key::DeviceKeyError::NotFound("machine key".into()))?
-            .public_key_sec1()
-    }
-    fn sign_prehash(
-        &self,
-        digest: &[u8; 32],
-    ) -> tenzro_device_key::Result<tenzro_device_key::DeviceSignature> {
-        machine_signer()
-            .ok_or_else(|| tenzro_device_key::DeviceKeyError::NotFound("machine key".into()))?
-            .sign_prehash(digest)
-    }
+}
+
+/// This machine's ML-DSA-65 key as the signer of its endpoint records: the
+/// key its machine identity derives from. `None` when the derivation root
+/// does not open.
+pub fn machine_key() -> Option<&'static dyn tenzro_iroh::MachineKey> {
+    static KEY: OnceLock<Option<DerivedMachinePq>> = OnceLock::new();
+    KEY.get_or_init(|| {
+        tenzro_device_key::DerivationRoot::open_or_create()
+            .ok()
+            .map(|root| DerivedMachinePq { root })
+    })
+    .as_ref()
+    .map(|k| k as &dyn tenzro_iroh::MachineKey)
 }
 
 /// Binds this node's endpoint records with the machine's ML-DSA-65 key.
 fn bind_records(transport: &IdentityTransport) {
     match tenzro_device_key::DerivationRoot::open_or_create() {
         Ok(root) => {
-            transport.enable_pq_binding(
-                Arc::new(DerivedMachinePq { root }),
-                Arc::new(MachineChannelSigner),
-            );
+            transport.enable_pq_binding(Arc::new(DerivedMachinePq { root }));
             tracing::info!("endpoint records carry the machine's ML-DSA-65 binding");
         }
         Err(e) => tracing::warn!(
@@ -933,7 +926,7 @@ pub fn announce(
         );
         transport.share_with_counterparties(counterparties);
     }
-    tokio::spawn(transport.clone().run(endpoint, machine_signer()));
+    tokio::spawn(transport.clone().run(endpoint, machine_key()));
     remember(transport, config.data_dir.clone());
 }
 
@@ -1070,8 +1063,8 @@ mod tests {
     }
     use crate::config::GenesisValidator;
 
-    /// Each ML-DSA-65 / P-256 validator's records are held to the ML-DSA-65
-    /// key it registered, under the machine identity its P-256 leg derives;
+    /// Each ML-DSA-65 validator's records are held to the ML-DSA-65
+    /// key it registered, under the machine identity its consensus key derives;
     /// a validator of another scheme names no machine identity and is not
     /// pinned.
     #[tokio::test]
@@ -1083,7 +1076,7 @@ mod tests {
             .await
             .unwrap();
         let a = SoftwareTestSigner::from_seed(1).public_key().clone();
-        let b = SoftwareTestSigner::from_seed_with_scheme(2, SignatureScheme::MlDsa87P384)
+        let b = SoftwareTestSigner::from_seed_with_scheme(2, SignatureScheme::MlDsa87)
             .public_key()
             .clone();
         let validators = vec![
@@ -1102,13 +1095,13 @@ mod tests {
         ];
         assert_eq!(pin_validator_pq_keys(&transport, &validators, |_| None), 1);
         assert_eq!(
-            transport.store().pinned_pq_key(&did_of_key(&a.p256)),
+            transport.store().pinned_pq_key(&did_of_key(&a.ml_dsa)),
             Some(a.ml_dsa.clone())
         );
-        assert_eq!(transport.store().pinned_pq_key(&did_of_key(&b.p256)), None);
-        assert!(transport.store().in_epoch_set(&did_of_key(&a.p256)));
+        assert_eq!(transport.store().pinned_pq_key(&did_of_key(&b.ml_dsa)), None);
+        assert!(transport.store().in_epoch_set(&did_of_key(&a.ml_dsa)));
         assert!(
-            !transport.store().in_epoch_set(&did_of_key(&b.p256)),
+            !transport.store().in_epoch_set(&did_of_key(&b.ml_dsa)),
             "a validator that names no machine is not in the committee"
         );
     }
@@ -1124,7 +1117,7 @@ mod tests {
         let transport = IdentityTransport::start(vec![], &[], None, None)
             .await
             .unwrap();
-        let b = SoftwareTestSigner::from_seed_with_scheme(3, SignatureScheme::MlDsa87P384)
+        let b = SoftwareTestSigner::from_seed_with_scheme(3, SignatureScheme::MlDsa87)
             .public_key()
             .clone();
         let address = tenzro_types::primitives::Address::new([3; 32]);
@@ -1239,11 +1232,12 @@ mod tests {
         assert_eq!(MACHINE_KEY_LABEL, tenzro_device_key::IDENTITY_KEY_LABEL);
     }
 
-    fn validator(p256: [u8; 65], relay: Option<&str>) -> GenesisValidator {
+    fn validator(ml_dsa: &[u8], relay: Option<&str>) -> GenesisValidator {
         GenesisValidator {
             address: String::new(),
-            ml_dsa_public_key: String::new(),
-            p256_public_key: hex::encode(p256),
+            ml_dsa_public_key: hex::encode(ml_dsa),
+            slh_dsa_public_key: String::new(),
+            slh_dsa_proof: String::new(),
             node_key: String::new(),
             proof_of_possession: String::new(),
             node_key_proof: String::new(),
@@ -1288,12 +1282,11 @@ mod tests {
 
     #[test]
     fn genesis_validators_are_booted_by_machine_identity() {
-        let mut key = [7u8; 65];
-        key[0] = 0x04;
+        let key = [7u8; 1952];
         let mut genesis = GenesisConfig::default_testnet();
         genesis.validators = vec![
-            validator(key, Some("https://relay.example.org")),
-            validator([4u8; 65], None),
+            validator(&key, Some("https://relay.example.org")),
+            validator(&[8u8; 1952], None),
         ];
         let boot = genesis_boot(&genesis).unwrap();
         assert_eq!(boot[0].did, did_of_key(&key));
@@ -1303,7 +1296,7 @@ mod tests {
         );
         assert_eq!(boot[1].relay, None);
 
-        genesis.validators = vec![validator(key, Some("/ip4/192.0.2.10/tcp/9000"))];
+        genesis.validators = vec![validator(&key, Some("/ip4/192.0.2.10/tcp/9000"))];
         assert!(
             genesis_boot(&genesis).is_err(),
             "a genesis relay must be a URL, not a transport path"

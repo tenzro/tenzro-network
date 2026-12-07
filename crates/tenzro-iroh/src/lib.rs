@@ -111,6 +111,7 @@ pub use discovery::{ALPN_DISCOVERY, DiscoveryStore};
 pub use error::{IrohError, IrohResult};
 pub use identity_gate::{ALPN_ONBOARD, Admit, AlpnAccess, IdentityGate, RegistryView, alpn_access};
 pub use identity_record::{
+    MachineKey,
     BootIdentity, EndpointKey, EndpointRecord, RecordError, RecordScope, RelayRef, parse_boot_list,
 };
 pub use identity_transport::{IdentityTransport, RelayRoleConfig};

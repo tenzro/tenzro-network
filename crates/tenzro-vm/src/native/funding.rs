@@ -937,7 +937,7 @@ mod tests {
             key_type: key_type.into(),
             wallet_id: String::new(),
             wallet_address: Address::new(wallet),
-            pq_verifying_key: Vec::new(),
+            slh_dsa_verifying_key: Vec::new(),
             metadata: Default::default(),
             proof,
         };
@@ -969,11 +969,7 @@ mod tests {
             vec![tag; 32],
             "Ed25519",
             tenzro_types::identity::RegistrationProof::Hardware {
-                signature: tenzro_types::account_signature::CompositeSignature::classical(
-                    tenzro_types::account_signature::ClassicalProof::Raw {
-                        signature: Vec::new(),
-                    },
-                ),
+                signature: tenzro_crypto::AccountSignature::new(Vec::new()),
             },
         );
         addr

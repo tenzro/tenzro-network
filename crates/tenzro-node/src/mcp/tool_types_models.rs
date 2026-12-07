@@ -46,44 +46,32 @@ pub struct InferenceSettlementOutput {
     pub pay_ref: Option<String>,
 }
 
-/// A key or signature with its scheme: `key_type` is `Ed25519` or
-/// `Secp256k1`, `bytes` the raw bytes.
+/// A session key or signature with its scheme: `key_type` is `MlDsa65`,
+/// `bytes` the raw bytes.
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReceiptKeyBytes {
     pub key_type: String,
     pub bytes: Vec<u8>,
 }
 
-/// The P-256 leg of a hardware signature, hex fields.
+/// A hardware identity signature: the ML-DSA-65 signature and, for a key
+/// with an SLH-DSA key, the SLH-DSA leg.
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(tag = "form", rename_all = "snake_case")]
-pub enum ReceiptClassicalProof {
-    Raw {
-        signature: String,
-    },
-    WebAuthn {
-        authenticator_data: String,
-        client_data_json: String,
-        signature: String,
-    },
+pub struct ReceiptAccountSignature {
+    /// The ML-DSA-65 signature, hex.
+    pub ml_dsa: String,
+    /// The SLH-DSA signature, hex, when the signer's key has an SLH-DSA key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slh_dsa: Option<String>,
 }
 
-/// A hardware identity signature: the P-256 leg and, when present, the
-/// ML-DSA-65 leg (hex).
+/// A hardware identity key: the ML-DSA-65 key and, when it has one, the
+/// SLH-DSA key (hex).
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ReceiptCompositeSignature {
-    pub classical: ReceiptClassicalProof,
+pub struct ReceiptAccountKey {
+    pub ml_dsa: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pq: Option<String>,
-}
-
-/// A hardware identity key: the P-256 point and, when enrolled, the ML-DSA-65
-/// key (hex).
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ReceiptCompositeKey {
-    pub p256: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pq: Option<String>,
+    pub slh_dsa: Option<String>,
 }
 
 /// The identity key's statement that a session key may sign for it.
@@ -92,7 +80,7 @@ pub struct ReceiptSessionCertificate {
     pub session_key: ReceiptKeyBytes,
     /// Last valid millisecond since the Unix epoch.
     pub not_after_ms: u64,
-    pub signature: ReceiptCompositeSignature,
+    pub signature: ReceiptAccountSignature,
 }
 
 /// A session-key signature with the certificate binding the session key.
@@ -180,7 +168,7 @@ pub struct InferenceReceiptOutput {
     pub tee: Option<ReceiptTeeEvidence>,
     pub activation_fingerprint: Option<String>,
     pub signed_at_ms: u64,
-    pub public_key: ReceiptCompositeKey,
+    pub public_key: ReceiptAccountKey,
     pub signature: ReceiptSessionSignature,
 }
 
@@ -511,7 +499,7 @@ pub struct TrainingSensorData {
     /// SHA-256 of the payload, hex.
     pub payload_digest: String,
     pub measured_at_ms: u64,
-    pub signature: ReceiptCompositeSignature,
+    pub signature: ReceiptAccountSignature,
 }
 
 /// A `sensor_data` evidence item.
@@ -1183,6 +1171,10 @@ pub enum ProviderStakeCapacity {
         pq_public_key: String,
         /// ML-DSA-65 proof, hex.
         pq_proof: String,
+        /// SLH-DSA-SHAKE-192s verifying key, hex.
+        slh_dsa_public_key: String,
+        /// SLH-DSA-SHAKE-192s proof, hex.
+        slh_dsa_proof: String,
     },
 }
 
@@ -1982,9 +1974,9 @@ pub struct SealedModelManifestOutput {
     pub created_at: u64,
     pub manifest_hash: [u8; 32],
     #[serde(default)]
-    pub signature: Option<ReceiptCompositeSignature>,
+    pub signature: Option<ReceiptAccountSignature>,
     #[serde(default)]
-    pub signer: Option<ReceiptCompositeKey>,
+    pub signer: Option<ReceiptAccountKey>,
 }
 
 // ─── Compute claims ───

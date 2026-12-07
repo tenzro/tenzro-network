@@ -1,6 +1,6 @@
 import type { RpcClient } from "@tenzro/core";
 import { TypedTxClient } from "@tenzro/core";
-import type { HybridSigner } from "@tenzro/core";
+import type { AccountSigner } from "@tenzro/core";
 import type {
   BridgeRouteInfo,
 } from "@tenzro/core";
@@ -56,7 +56,7 @@ export class BridgeClient {
    * `recipient` (hex), as a `Bridge` transaction `signer` signs locally.
    * `asset` names a carried asset (`USDC`); omit it to move TNZO.
    */
-  async send(signer: HybridSigner, targetChain: string, recipient: string, amount: bigint, asset?: string): Promise<unknown> {
+  async send(signer: AccountSigner, targetChain: string, recipient: string, amount: bigint, asset?: string): Promise<unknown> {
     return new TypedTxClient(this.rpc).send(signer, {
       kind: 'Bridge',
       fields: outboundFields(targetChain, recipient, amount, asset),

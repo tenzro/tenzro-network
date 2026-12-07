@@ -47,17 +47,13 @@ fn register(
         identity_type: "machine".into(),
         display_name: String::new(),
         controller_pubkey: controller,
-        key_type: "p256".into(),
+        key_type: "ML-DSA-65".into(),
         wallet_id: String::new(),
         wallet_address: wallet,
-        pq_verifying_key: Vec::new(),
+        slh_dsa_verifying_key: Vec::new(),
         metadata,
         proof: tenzro_types::identity::RegistrationProof::Hardware {
-            signature: tenzro_types::account_signature::CompositeSignature::classical(
-                tenzro_types::account_signature::ClassicalProof::Raw {
-                    signature: Vec::new(),
-                },
-            ),
+            signature: tenzro_crypto::AccountSignature::new(Vec::new()),
         },
     };
     state.set_storage(
@@ -84,7 +80,7 @@ pub(super) fn machine(
     let (probe, root) = evidence(tpm, &[0; 32]);
     let ak = attestation_key_sec1(&probe).unwrap();
     let did = machine_did_for_attestation_key(&ak);
-    let controller = vec![seed; 33];
+    let controller = ml_dsa_key(seed);
     let nonce = [seed; 32];
     let (mut ev, _) = evidence(tpm, &admission_challenge(&did, &controller, &nonce));
     if let Some(other) = ek_of {
@@ -191,7 +187,7 @@ fn identical_providers_earn_in_the_governed_ratio_until_a_revocation_drops_the_l
     let record = hardware_level::read_record(&state, l1.as_bytes()).unwrap();
     assert_eq!(record.stamp.level, HardwareLevel::L1);
     assert_eq!(record.stamp.kind, HardwareKind::Tpm2);
-    assert_eq!(record.stamp.scheme, "ecdsa-p256");
+    assert_eq!(record.stamp.scheme, "ecdsa-p256+ml-dsa-65");
     assert_eq!(record.did, did);
     assert_eq!(record.epoch, 0);
     let (base, bonused) = (provider_paid(&state, &l0, 0), provider_paid(&state, &l1, 0));
@@ -480,14 +476,12 @@ fn a_machine_whose_key_another_machines_tpm_holds_is_level_1_through_that_tpm() 
     use tenzro_tee::holder_attest::{HolderAttestor, admission, possession};
     let mut state = genesis_state();
     let holder = HolderAttestor(SoftTpm::new(0x91));
-    let key = p256::ecdsa::SigningKey::from_slice(&[0x93; 32])
+    let key = tenzro_crypto::MlDsaSigningKey::from_seed(&[0x93; 32])
         .unwrap()
-        .verifying_key()
-        .to_sec1_point(false)
-        .as_bytes()
+        .verifying_key_bytes()
         .to_vec();
     let did = tenzro_types::did_derivation::machine_did(&key);
-    let ask = |request: &[u8]| holder.answer(&key, request).map_err(|e| e.to_string());
+    let ask = |request: &[u8]| holder.answer(&[4u8; 65], request).map_err(|e| e.to_string());
 
     let att = admission(ask, &key, [0x94; 32]).unwrap();
     let (_, root) = evidence(&holder.0, &[0; 32]);
@@ -675,12 +669,12 @@ fn a_real_tpm_answers_the_possession_challenge() {
     assert_eq!(record.possession, quote_hash);
 }
 
-/// Enrols `key` as `did`'s ML-DSA-65 key.
-fn enrol_ml_dsa(state: &mut StateAdapter, did: &str, key: &[u8]) {
+/// Makes `key` the ML-DSA-65 identity key of `did`.
+fn set_identity_key(state: &mut StateAdapter, did: &str, key: &[u8]) {
     let storage_key = identity_storage_key(did);
     let mut record: tenzro_types::identity::RegisterIdentityPayload =
         serde_json::from_slice(&state.get_storage(&SYSTEM_ADDRESS, &storage_key).unwrap()).unwrap();
-    record.pq_verifying_key = key.to_vec();
+    record.controller_pubkey = key.to_vec();
     state.set_storage(
         &SYSTEM_ADDRESS,
         &storage_key,
@@ -728,8 +722,6 @@ fn a_tpm_held_ml_dsa_key_lifts_the_level_to_2_and_an_ml_dsa_attestation_key_to_3
     let (l3, did3) = machine(&mut state, 0xa2, &tpm3, None);
     let l0 = Address::new([0xa0; 32]);
     let (key2, key3) = (ml_dsa_key(0xa1), ml_dsa_key(0xa2));
-    enrol_ml_dsa(&mut state, &did2, &key2);
-    enrol_ml_dsa(&mut state, &did3, &key3);
     let p2 = ml_dsa_payload(&tpm2, &key2, false, &did2, &key2);
     prove(&mut state, &l2, &p2).unwrap();
     let p3 = ml_dsa_payload(&tpm3, &key3, true, &did3, &key3);
@@ -763,9 +755,10 @@ fn a_tpm_held_ml_dsa_key_lifts_the_level_to_2_and_an_ml_dsa_attestation_key_to_3
         base + bps_of(base, u128::from(hardware_level::DEFAULT_LEVEL3_BONUS_BPS))
     );
 
-    enrol_ml_dsa(&mut state, &did2, &ml_dsa_key(0xa9));
-    serve_epoch(&mut state, 1, &[l2, l3], weight, &[(l2, &tpm2)]);
-    assert_eq!(level(&state, &l2).level, HardwareLevel::L1);
+    set_identity_key(&mut state, &did2, &ml_dsa_key(0xa9));
+    serve_epoch(&mut state, 1, &[l2, l3], weight, &[]);
+    // The admission attestation bound the old key: a rotated key needs a new admission.
+    assert_eq!(level(&state, &l2).level, HardwareLevel::L0);
     assert_eq!(level(&state, &l3).level, HardwareLevel::L0);
 }
 
@@ -780,8 +773,6 @@ fn an_ml_dsa_certification_must_be_the_admitted_tpms_over_this_identitys_key() {
     let (wallet, did) = machine(&mut state, 0xb1, &tpm, None);
     let key = ml_dsa_key(0xb1);
     let good = ml_dsa_payload(&tpm, &key, false, &did, &key);
-    assert!(prove(&mut state, &wallet, &good).is_err());
-    enrol_ml_dsa(&mut state, &did, &key);
     let other_key = ml_dsa_key(0xb2);
     for refused in [
         ml_dsa_payload(&SoftTpm::new(0xb3), &key, false, &did, &key),
@@ -893,7 +884,7 @@ fn a_gpu_proven_in_the_epoch_beside_the_tpm_is_level_3() {
         &[(machine, &gpu)],
     );
     assert_eq!(stamp(&state).level, HardwareLevel::L3);
-    assert_eq!(stamp(&state).scheme, "ecdsa-p256+nvidia-device");
+    assert_eq!(stamp(&state).scheme, "ecdsa-p256+ml-dsa-65+nvidia-device");
     serve_epoch_with_gpus(&mut state, 1, &[machine], &[(machine, &tpm)], &[]);
     assert_eq!(stamp(&state).level, HardwareLevel::L1);
     serve_epoch_with_gpus(&mut state, 2, &[machine], &[], &[(machine, &gpu)]);
@@ -1055,17 +1046,13 @@ fn operator(state: &mut StateAdapter, seed: u8) -> (Address, String) {
         identity_type: "human".into(),
         display_name: String::new(),
         controller_pubkey: vec![seed; 33],
-        key_type: "p256".into(),
+        key_type: "ML-DSA-65".into(),
         wallet_id: String::new(),
         wallet_address: wallet,
-        pq_verifying_key: Vec::new(),
+        slh_dsa_verifying_key: Vec::new(),
         metadata: Default::default(),
         proof: tenzro_types::identity::RegistrationProof::Hardware {
-            signature: tenzro_types::account_signature::CompositeSignature::classical(
-                tenzro_types::account_signature::ClassicalProof::Raw {
-                    signature: Vec::new(),
-                },
-            ),
+            signature: tenzro_crypto::AccountSignature::new(Vec::new()),
         },
     };
     state.set_storage(
@@ -1248,7 +1235,7 @@ fn one_operator_proves_many_hosts_and_their_gpus_in_one_transaction() {
     for h in &fleet {
         let record = hardware_level::read_record(&state, h.wallet.as_bytes()).unwrap();
         assert_eq!(record.stamp.level, HardwareLevel::L3, "{}", h.did);
-        assert_eq!(record.stamp.scheme, "ecdsa-p256+nvidia-device");
+        assert_eq!(record.stamp.scheme, "ecdsa-p256+ml-dsa-65+nvidia-device");
         assert_eq!(record.gpus.len(), 8);
         for d in &record.gpus {
             assert_eq!(

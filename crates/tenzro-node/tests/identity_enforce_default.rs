@@ -9,8 +9,8 @@
 use std::sync::Arc;
 
 use tenzro_consensus::{ConsensusConfig, ConsensusError, Mempool};
-use tenzro_crypto::HybridSigner;
-use tenzro_crypto::composite::testing::TestHybridSigner;
+use tenzro_crypto::AccountSigner;
+use tenzro_crypto::account_signature::testing::TestAccountSigner;
 use tenzro_iroh::identity_gate::{Admit, IdentityGate};
 use tenzro_node::identity_gate::{ChainRegistry, OnboardingConfig, install_mempool_gate};
 use tenzro_node::network_profile::{NetworkProfile, onboarding_mode};
@@ -46,14 +46,14 @@ fn transfer_from(sender: u8, nonce: u64) -> SignedTransaction {
         21_000,
         1_000_000_000,
     );
-    let signer = TestHybridSigner::p256_only(1);
+    let signer = TestAccountSigner::new(1);
     let signature = signer
         .sign(
             tenzro_crypto::SignatureContext::Transaction,
             tx.hash().as_bytes(),
         )
         .unwrap();
-    SignedTransaction::new(tx, signer.public_key().p256.clone(), signature)
+    SignedTransaction::new(tx, signer.public_key().ml_dsa.clone(), signature)
 }
 
 /// Writes what RegisterIdentity leaves behind: the identity record and the wallet index.

@@ -54,7 +54,7 @@ class FixtureTest {
         val id = expect.getJSONObject("identity")
         val proven = lc.resolveIdentity(transport, id.getString("did"), clock)!!
         assertEquals(id.getString("controller_key"), proven.controllerKey.hex())
-        assertEquals(id.getString("ml_dsa_key"), proven.mlDsaKey.hex())
+        assertEquals(id.getString("slh_dsa_key"), proven.slhDsaKey.hex())
         assertEquals(id.getString("key_digest"), proven.keyDigest.hex())
         assertEquals(id.getBoolean("revoked"), proven.revoked)
 
@@ -72,7 +72,6 @@ class FixtureTest {
         assertEquals(want.getString("head"), history.head().hex())
         val key = history.keyAt(cp.timestampMs)!!
         assertEquals(want.getLong("version").toULong(), key.version)
-        assertEquals(want.getString("ed25519"), key.ed25519.hex())
         assertNull(history.keyAt(key.effectiveFromMs - 1uL))
     }
 

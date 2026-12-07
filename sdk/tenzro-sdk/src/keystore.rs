@@ -1,13 +1,14 @@
-//! Passkey account keystores, held in consensus state.
+//! Account keystores, held in consensus state.
 //!
 //! A passkey account is its devices plus its keystore on the ledger: the
-//! passkeys that may act for it, its policy, its recovery signers and any
-//! recovery in progress. Every node answers from the same record, so any
-//! linked device works through any node. Changes are `KeystoreUpdate`
-//! transactions approved over [`keystore_digest`], which every SDK computes
-//! the same way; any account may send and pay for one. Passkeys approve in a
-//! browser or on a device (WebAuthn); a hardware recovery signer approves
-//! with [`KeystoreClient::approve_recovery`].
+//! keys that may act for it (each an ML-DSA-65 key that a passkey unlocks on
+//! one device), its policy, its recovery signers and any recovery in
+//! progress. Every node answers from the same record, so any linked device
+//! works through any node. Changes are `KeystoreUpdate` transactions approved
+//! over [`keystore_digest`], which every SDK computes the same way; any
+//! account may send and pay for one. A linked key approves with its
+//! ML-DSA-65 signature, and a recovery signer approves with
+//! [`KeystoreClient::approve_recovery`].
 
 use std::sync::Arc;
 
@@ -18,12 +19,12 @@ use crate::error::{SdkError, SdkResult};
 use crate::rpc::RpcClient;
 use crate::typed_tx::{TxKind, TypedTransaction, TypedTxClient};
 use crate::types::Address;
-use crate::wallet::{HybridSigner, composite_message_representative, composite_signature_json};
+use crate::wallet::{AccountSigner, checked_ml_dsa_key, sign_account};
 
 /// Context recovery signers approve a recovery under.
 pub const RECOVERY_APPROVAL_SIGNATURE_CONTEXT: &[u8] = b"tenzro/identity/recovery-approval";
 
-const UPDATE_DOMAIN: &[u8] = b"tenzro/keystore-update/v1";
+const UPDATE_DOMAIN: &[u8] = b"tenzro/keystore-update/v2";
 
 fn invalid(msg: impl Into<String>) -> SdkError {
     SdkError::InvalidParameter(msg.into())
@@ -64,7 +65,7 @@ fn credential(out: &mut Vec<u8>, c: &Value) -> SdkResult<()> {
 }
 
 const RECOVERY_CODE_DOMAIN: &[u8] = b"tenzro/keystore/recovery-code/v1";
-const RECOVERY_CLAIM_DOMAIN: &[u8] = b"tenzro/keystore/recovery-claim/v1";
+const RECOVERY_CLAIM_DOMAIN: &[u8] = b"tenzro/keystore/recovery-claim/v2";
 
 /// The commitment an account holds on chain `chain_id` for its one-time
 /// recovery code (`code`, 32 bytes hex, kept by its holder);
@@ -224,12 +225,11 @@ impl KeystoreClient {
         self.rpc.call("tenzro_getKeystore", params).await
     }
 
-    /// `tenzro_getAccountSigningKey`: the public keys the P-256 key
-    /// `public_key` (hex `x || y`) signs with for `account` now, as a
-    /// signature by it is judged in a block: `p256`, `ml_dsa` (the
-    /// ML-DSA-65 key enrolled for it, if any) and `rp_id` (the relying party
-    /// a passkey assertion by it must be for, when the account's keystore
-    /// links it). An error says why the key does not act for the account.
+    /// `tenzro_getAccountSigningKey`: the public keys the ML-DSA-65 key
+    /// `public_key` (hex) signs with for `account` now, as a signature by it
+    /// is judged in a block: `ml_dsa` and `slh_dsa` (the SLH-DSA key enrolled
+    /// for it, if any). An error says why the key does not act for the
+    /// account.
     pub async fn account_signing_key(&self, public_key: &str, account: &str) -> SdkResult<Value> {
         self.rpc
             .call(
@@ -254,7 +254,7 @@ impl KeystoreClient {
     pub async fn approve_recovery(
         &self,
         mut update: Value,
-        signer: &dyn HybridSigner,
+        signer: &dyn AccountSigner,
     ) -> SdkResult<Value> {
         let chain_id = update["chain_id"]
             .as_u64()
@@ -265,12 +265,9 @@ impl KeystoreClient {
             text(&update["previous_commitment"], "previous_commitment")?,
             &update["op"],
         )?;
-        let m_prime =
-            composite_message_representative(RECOVERY_APPROVAL_SIGNATURE_CONTEXT, &digest);
-        let (p256, ml_dsa) = signer.sign_composite(&m_prime).await?;
         let approval = json!({
-            "public_key": hex::encode(signer.p256_public_key()),
-            "signature": composite_signature_json(&p256, ml_dsa.as_deref()),
+            "public_key": hex::encode(checked_ml_dsa_key(signer)?),
+            "signature": sign_account(signer, RECOVERY_APPROVAL_SIGNATURE_CONTEXT, &digest).await?,
         });
         update["approvals"]
             .as_array_mut()
@@ -286,7 +283,7 @@ impl KeystoreClient {
     /// at `gas_price`, or at the node's current price (`eth_gasPrice`).
     pub async fn send(
         &self,
-        sender: &dyn HybridSigner,
+        sender: &dyn AccountSigner,
         update: Value,
         from: Option<Address>,
         gas_price: Option<u64>,

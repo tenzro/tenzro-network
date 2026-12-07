@@ -28,7 +28,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tenzro_crypto::batch::{BatchService, RecordSignature, RecordSigner};
-use tenzro_crypto::composite::CompositePublicKey;
+use tenzro_crypto::account_signature::AccountPublicKey;
 use tenzro_types::Address;
 
 use crate::error::{ModelError, Result};
@@ -279,7 +279,7 @@ pub struct ExpertExecutionReceipt {
     /// that `public_key` certified.
     pub signature: RecordSignature,
     /// Holder's hardware identity key, which certified the session key.
-    pub public_key: CompositePublicKey,
+    pub public_key: AccountPublicKey,
 }
 
 /// Canonical receipt signing payload:
@@ -348,7 +348,7 @@ pub struct PendingExpertReceipt {
     provider: Address,
     input_hash: [u8; 32],
     commitment: [u8; 32],
-    public_key: tenzro_crypto::composite::CompositePublicKey,
+    public_key: tenzro_crypto::account_signature::AccountPublicKey,
     ticket: tenzro_crypto::batch::Ticket,
 }
 
@@ -435,7 +435,7 @@ pub fn verify_expert_receipt(
     );
     receipt
         .signature
-        .verify_record_now(&receipt.public_key, &payload)
+        .verify_now(&receipt.public_key, &payload)
         .map_err(|e| ModelError::Other(format!("expert receipt: bad signature: {e}")))
 }
 
@@ -446,8 +446,8 @@ mod tests {
     #[test]
     fn a_batched_receipt_verifies_and_round_trips() {
         use tenzro_crypto::batch::{BatchParams, BatchService};
-        use tenzro_crypto::composite::testing::TestHybridSigner;
-        let id = std::sync::Arc::new(TestHybridSigner::hybrid(51));
+        use tenzro_crypto::account_signature::testing::TestAccountSigner;
+        let id = std::sync::Arc::new(TestAccountSigner::new(51));
         let svc = BatchService::new(
             id,
             BatchParams {
@@ -488,8 +488,8 @@ mod tests {
     #[test]
     fn a_receipt_resolves_on_the_timer_and_the_immediate_path_is_rate_limited() {
         use tenzro_crypto::batch::{BatchParams, BatchService};
-        use tenzro_crypto::composite::testing::TestHybridSigner;
-        let id = std::sync::Arc::new(TestHybridSigner::hybrid(52));
+        use tenzro_crypto::account_signature::testing::TestAccountSigner;
+        let id = std::sync::Arc::new(TestAccountSigner::new(52));
         let svc = BatchService::new(
             id,
             BatchParams {
@@ -590,10 +590,10 @@ mod tests {
 
     #[test]
     fn receipt_signs_and_verifies() {
-        let identity = tenzro_crypto::testing::TestHybridSigner::random();
-        let public_key = tenzro_crypto::composite::HybridSigner::public_key(&identity).clone();
+        let identity = tenzro_crypto::testing::TestAccountSigner::random();
+        let public_key = tenzro_crypto::account_signature::AccountSigner::public_key(&identity).clone();
         let provider =
-            Address::from_bytes(tenzro_crypto::sha256(&public_key.p256).as_bytes()).unwrap();
+            Address::from_bytes(tenzro_crypto::sha256(&public_key.ml_dsa).as_bytes()).unwrap();
         let signer =
             tenzro_crypto::batch::ImmediateRecordSigner::new(std::sync::Arc::new(identity));
 

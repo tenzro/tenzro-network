@@ -18,6 +18,23 @@ use crate::rpc::JsonRpcError;
 /// Where the operator's runtime choice is persisted.
 const VISIBILITY_KEY: &[u8] = b"node_visibility";
 
+/// The effective visibility of a model, with its licence applied.
+///
+/// The one place the licence limit lives. A model whose licence does not
+/// permit paid or public use (`public_ok` is false: non-commercial or
+/// research-only) is never `Public`: a node-wide or per-model `public`
+/// resolves to `Gated`. `Gated` and `Private` are unchanged.
+pub fn resolve_for_licence(
+    resource_override: Option<Visibility>,
+    node: Visibility,
+    public_ok: bool,
+) -> Visibility {
+    match Visibility::resolve(resource_override, node) {
+        Visibility::Public if !public_ok => Visibility::Gated,
+        v => v,
+    }
+}
+
 /// The visibility the operator last set at runtime, if any.
 ///
 /// An unreadable row is ignored with a warning rather than failing startup, and
@@ -56,11 +73,12 @@ fn store(node: &Arc<TenzroNode>, visibility: Visibility) {
 pub fn announced_models(
     served: &dashmap::DashMap<String, Option<Visibility>>,
     node: Visibility,
+    may_be_public: &PublicGuard,
 ) -> (Vec<String>, Vec<String>) {
     let mut announced = Vec::new();
     let mut key_required = Vec::new();
     for e in served.iter() {
-        let visibility = Visibility::resolve(*e.value(), node);
+        let visibility = resolve_for_licence(*e.value(), node, may_be_public(e.key()));
         if visibility.is_announced() {
             announced.push(e.key().clone());
         }
@@ -87,6 +105,32 @@ pub fn persisted_visibility(record: &Value) -> Option<Visibility> {
         .get("visibility")
         .and_then(|v| v.as_str())
         .and_then(Visibility::parse)
+}
+
+/// Answers whether a model's licence lets it be `Public`. False for a
+/// non-commercial or research-only model.
+pub type PublicGuard = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// The explicit-request check: `public` on a model whose licence is
+/// non-commercial or research-only is refused, naming the tier. `gated` and
+/// `private` are allowed. Every path that takes a `visibility` for a model
+/// reads the parameter with [`visibility_override`] and calls this.
+pub(crate) fn refuse_public_for_licence(
+    requested: Option<Visibility>,
+    model_id: &str,
+    public_ok: bool,
+) -> Result<(), JsonRpcError> {
+    if requested == Some(Visibility::Public) && !public_ok {
+        return Err(JsonRpcError {
+            code: -32602,
+            message: format!(
+                "Model '{model_id}' has a non-commercial or research-only licence tier and \
+                 cannot be public. Use --gated or --private."
+            ),
+            data: None,
+        });
+    }
+    Ok(())
 }
 
 /// Read a resource's `visibility` parameter.
@@ -343,8 +387,11 @@ mod tests {
                 "{plain}"
             );
         }
-        let (announced, key_required) =
-            announced_models(&second.served_models, second.visibility());
+        let (announced, key_required) = announced_models(
+            &second.served_models,
+            second.visibility(),
+            &second.public_guard(),
+        );
         for i in 0..MULTIMODAL_LOADERS.len() {
             let gated = format!("gated-{i}");
             assert!(
@@ -361,7 +408,11 @@ mod tests {
         // Public and gated models of every type are announced; private ones
         // are not.
         *second.node_visibility.write() = Visibility::Public;
-        let (announced, _) = announced_models(&second.served_models, second.visibility());
+        let (announced, _) = announced_models(
+            &second.served_models,
+            second.visibility(),
+            &second.public_guard(),
+        );
         for i in 0..MULTIMODAL_LOADERS.len() {
             assert!(announced.contains(&format!("plain-{i}")));
         }
@@ -393,5 +444,68 @@ mod tests {
                 err.message
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod licence_tests {
+    use super::*;
+
+    /// `public` on a non-commercial or research-only model is refused with a
+    /// message naming the tier and the alternatives.
+    #[test]
+    fn public_is_refused_for_a_non_commercial_model() {
+        let err = refuse_public_for_licence(Some(Visibility::Public), "nc-model", false)
+            .expect_err("refused");
+        assert!(err.message.contains("non-commercial or research-only"));
+        assert!(err.message.contains("--gated") && err.message.contains("--private"));
+    }
+
+    #[test]
+    fn permissive_gated_and_private_are_allowed() {
+        assert!(refuse_public_for_licence(Some(Visibility::Public), "m", true).is_ok());
+        assert!(refuse_public_for_licence(None, "m", false).is_ok());
+        for v in [Visibility::Gated, Visibility::Private] {
+            assert!(refuse_public_for_licence(Some(v), "m", false).is_ok());
+        }
+    }
+
+    /// Node-wide public (no override) resolves a non-commercial model to
+    /// gated, and that is what is announced as key-required, not public.
+    #[test]
+    fn node_wide_public_resolves_a_non_commercial_model_to_gated() {
+        let served: dashmap::DashMap<String, Option<Visibility>> = dashmap::DashMap::new();
+        served.insert("nc".into(), None);
+        served.insert("ok".into(), None);
+        served.insert("nc-explicit".into(), Some(Visibility::Public));
+        served.insert("nc-private".into(), Some(Visibility::Private));
+        let guard: PublicGuard = Arc::new(|id| !id.starts_with("nc"));
+        let (announced, key_required) = announced_models(&served, Visibility::Public, &guard);
+        assert_eq!(announced, vec!["nc", "nc-explicit", "ok"]);
+        assert_eq!(key_required, vec!["nc", "nc-explicit"]);
+    }
+}
+
+#[cfg(test)]
+mod resolve_for_licence_tests {
+    use super::{Visibility, resolve_for_licence};
+
+    #[test]
+    fn a_licence_that_bars_public_resolves_public_to_gated() {
+        for (own, node) in [
+            (None, Visibility::Public),
+            (Some(Visibility::Public), Visibility::Private),
+        ] {
+            assert_eq!(resolve_for_licence(own, node, false), Visibility::Gated);
+            assert_eq!(resolve_for_licence(own, node, true), Visibility::Public);
+        }
+        assert_eq!(
+            resolve_for_licence(Some(Visibility::Private), Visibility::Public, false),
+            Visibility::Private
+        );
+        assert_eq!(
+            resolve_for_licence(None, Visibility::Gated, false),
+            Visibility::Gated
+        );
     }
 }

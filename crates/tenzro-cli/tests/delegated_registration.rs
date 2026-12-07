@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use p256::ecdsa::SigningKey;
 use p256::ecdsa::signature::hazmat::PrehashSigner;
-use tenzro_crypto::composite::{HybridSigner, SignatureContext};
+use tenzro_crypto::account_signature::{AccountSigner, SignatureContext};
 use tenzro_device_key::derive::{DerivationRoot, RemoteDerive};
 use tenzro_device_key::remote::{Audit, Grant, HOLDER_OP_CALL, KeyStore, Policy, Provider};
 use tenzro_device_key::{DeviceSignature, HardwareBackend, HardwareSigner};
@@ -65,6 +65,38 @@ impl KeyStore for Tpm {
     }
 }
 
+/// An ML-DSA-65 key held in software, standing in for the account key beside
+/// the provider's P-256 evidence key.
+struct SoftMlDsa(tenzro_crypto::MlDsaSigningKey, String);
+impl SoftMlDsa {
+    fn new(label: &str) -> Self {
+        use sha2::{Digest, Sha256};
+        let seed = Sha256::digest(label.as_bytes());
+        Self(
+            tenzro_crypto::MlDsaSigningKey::from_seed(&seed).unwrap(),
+            label.to_string(),
+        )
+    }
+}
+impl tenzro_device_key::HardwareMlDsaSigner for SoftMlDsa {
+    fn backend(&self) -> HardwareBackend {
+        HardwareBackend::RemoteTpm
+    }
+    fn label(&self) -> &str {
+        &self.1
+    }
+    fn scheme(&self) -> tenzro_types::signature_scheme::SignatureScheme {
+        tenzro_types::signature_scheme::SignatureScheme::MlDsa65
+    }
+    fn verifying_key(&self) -> tenzro_device_key::Result<Vec<u8>> {
+        Ok(self.0.verifying_key_bytes().to_vec())
+    }
+    fn sign(&self, ctx: &[u8], message: &[u8]) -> tenzro_device_key::Result<Vec<u8>> {
+        let ctx: &'static [u8] = Box::leak(ctx.to_vec().into_boxed_slice());
+        Ok(self.0.sign(ctx, message))
+    }
+}
+
 struct Log;
 impl Audit for Log {
     fn record(&self, _client: &[u8], _kind: &str, _outcome: &str) {}
@@ -93,7 +125,7 @@ fn rig() -> &'static Rig {
                     derived: true,
                 },
             )]),
-            allowed_prefixes: vec![tenzro_crypto::composite::COMPOSITE_PREFIX.to_vec()],
+            allowed_prefixes: vec![tenzro_crypto::account_signature::SIGNATURE_PREFIX.to_vec()],
             allow_prehash: false,
             per_minute: 10_000,
             requests_per_minute: 100_000,
@@ -153,18 +185,26 @@ fn delegated_registration_is_signed_through_the_key_holder_and_verifies() {
     let signer = tenzro_cli::keystore::machine_identity_signer(None).unwrap();
     let wallet = tenzro_cli::keystore::node_account(None).unwrap();
 
-    // The keys are the provider's: the CLI process holds none.
-    let provider_key = key_for(&format!(
+    // The keys are the provider's: the CLI process holds none. The ML-DSA-65
+    // key that names the machine and the SLH-DSA key of its root are both
+    // derived in the provider's root.
+    let machine = format!(
         "{LABEL}/{}",
         tenzro_types::did_derivation::MACHINE_KEY_LABEL
-    ));
-    assert_eq!(
-        signer.public_key().p256,
-        provider_key.verifying_key().to_sec1_point(false).as_bytes()[1..]
     );
-    assert!(
-        signer.has_ml_dsa(),
-        "the ML-DSA-65 leg comes from the provider's root"
+    assert_eq!(
+        signer.public_key().ml_dsa,
+        rig.root.ml_dsa65_public(&format!("{machine}/ml-dsa-65")).unwrap()
+    );
+    assert_eq!(
+        signer.public_key().slh_dsa.as_deref(),
+        Some(
+            rig.root
+                .slh_dsa_public(&format!("{machine}/slh-dsa-shake-192s"))
+                .unwrap()
+                .as_slice()
+        ),
+        "the SLH-DSA leg of the identity root comes from the provider's root"
     );
 
     let before = rig.carried.load(Ordering::SeqCst);
@@ -185,7 +225,7 @@ fn delegated_registration_is_signed_through_the_key_holder_and_verifies() {
         key_type,
         wallet_id,
         wallet_address,
-        pq_verifying_key,
+        slh_dsa_verifying_key,
         metadata,
         proof,
     } = tx
@@ -217,7 +257,7 @@ fn delegated_registration_is_signed_through_the_key_holder_and_verifies() {
         key_type,
         wallet_id,
         wallet_address,
-        pq_verifying_key,
+        slh_dsa_verifying_key,
         metadata,
         proof,
     };
@@ -244,7 +284,7 @@ fn a_delegated_attach_carries_the_providers_attestation_for_the_chain_challenge(
     let signer = tenzro_cli::keystore::machine_identity_signer(None).unwrap();
     let wallet = tenzro_cli::keystore::node_account(None).unwrap();
     let did = tenzro_cli::keystore::machine_root_did(&signer);
-    let key = [&[0x04u8][..], &signer.public_key().p256].concat();
+    let key = signer.public_key().ml_dsa.clone();
 
     let tx = tenzro_cli::keystore::machine_attestation_attachment(&signer, wallet, 7).unwrap();
     let tenzro_types::transaction::TransactionType::AttachMachineAttestation { op } =
@@ -267,7 +307,7 @@ fn a_delegated_attach_carries_the_providers_attestation_for_the_chain_challenge(
         &key,
         &op.statement(),
         &op.signature,
-        signer.public_key().pq.as_deref(),
+        signer.public_key().slh_dsa.as_deref(),
     ));
 }
 
@@ -310,7 +350,7 @@ fn a_provider_that_does_not_attest_leaves_the_root_without_an_attestation() {
                         derived: false,
                     },
                 )]),
-                allowed_prefixes: vec![tenzro_crypto::composite::COMPOSITE_PREFIX.to_vec()],
+                allowed_prefixes: vec![tenzro_crypto::account_signature::SIGNATURE_PREFIX.to_vec()],
                 allow_prehash: false,
                 per_minute: 10_000,
                 requests_per_minute: 100_000,
@@ -318,6 +358,10 @@ fn a_provider_that_does_not_attest_leaves_the_root_without_an_attestation() {
             },
         )
     }
+    // The identity root's SLH-DSA key is derived in the provider's root, which
+    // the rig installs for this process; the providers below answer only for
+    // the attestation and the P-256 evidence key.
+    rig();
     let label = format!(
         "{LABEL}/{}",
         tenzro_types::did_derivation::MACHINE_KEY_LABEL
@@ -329,8 +373,21 @@ fn a_provider_that_does_not_attest_leaves_the_root_without_an_attestation() {
             .map(|s| Box::new(s) as Box<dyn HardwareSigner>),
     ];
     for p256 in signers {
-        let signer =
-            tenzro_device_key::HardwareHybridSigner::from_parts(p256.unwrap(), None).unwrap();
+        let ml_dsa = Box::new(SoftMlDsa::new(&label));
+        let slh_dsa = tenzro_device_key::DerivedSlhDsaSigner::open(
+            &tenzro_device_key::HardwareAccountSigner::slh_dsa_label(
+                tenzro_types::did_derivation::MACHINE_KEY_LABEL,
+            ),
+        );
+        let signer = match slh_dsa {
+            Ok(slh_dsa) => tenzro_device_key::HardwareAccountSigner::from_parts_with_slh_dsa(
+                p256.unwrap(),
+                ml_dsa,
+                slh_dsa,
+            ),
+            Err(_) => tenzro_device_key::HardwareAccountSigner::from_parts(p256.unwrap(), ml_dsa),
+        }
+        .unwrap();
         let (_, tx) =
             tenzro_cli::keystore::machine_identity_registration(&signer, [7u8; 32]).unwrap();
         let tenzro_types::transaction::TransactionType::RegisterIdentity { metadata, .. } =
@@ -455,12 +512,11 @@ async fn registration_survives_a_stale_nonce_and_the_node_account_signs_through_
     // The submitted transaction is signed by the node account, which is the
     // provider's key, and the signature verifies over the transaction hash.
     let wallet_label = format!("{LABEL}/machine/wallet");
-    let xy = key_for(&wallet_label)
-        .verifying_key()
-        .to_sec1_point(false)
-        .as_bytes()[1..]
-        .to_vec();
-    assert_eq!(params["public_key"], hex::encode(&xy));
+    let ml_dsa = rig
+        .root
+        .ml_dsa65_public(&format!("{wallet_label}/ml-dsa-65"))
+        .unwrap();
+    assert_eq!(params["public_key"], hex::encode(&ml_dsa));
     let typed: tenzro_types::transaction::TransactionType =
         serde_json::from_value(params["tx_type"].clone()).unwrap();
     let mut tx = tenzro_types::transaction::Transaction::new(
@@ -474,22 +530,15 @@ async fn registration_survives_a_stale_nonce_and_the_node_account_signs_through_
     );
     tx.timestamp = tenzro_types::primitives::Timestamp(params["timestamp"].as_i64().unwrap());
     tx.valid_until = tenzro_types::primitives::Timestamp(params["valid_until"].as_i64().unwrap());
-    let sig: tenzro_crypto::composite::CompositeSignature =
+    let sig: tenzro_crypto::account_signature::AccountSignature =
         serde_json::from_value(params["signature"].clone()).unwrap();
-    let pq = rig
-        .root
-        .ml_dsa65_public(&format!("{wallet_label}/ml-dsa-65"))
-        .unwrap();
-    let public = tenzro_crypto::composite::CompositePublicKey {
-        p256: xy,
-        pq: Some(pq),
-    };
-    tenzro_crypto::composite::verify_composite(
+    let public = tenzro_crypto::account_signature::AccountPublicKey::new(ml_dsa, None).unwrap();
+    tenzro_crypto::account_signature::verify_account_signature(
         &public,
         SignatureContext::Transaction,
         tx.hash().as_bytes(),
         &sig,
-        tenzro_crypto::composite::PqPolicy::Required,
+        tenzro_crypto::account_signature::SlhDsaPolicy::WhenPresent,
     )
     .expect("the node account's signature over the transaction verifies");
 }

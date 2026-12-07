@@ -562,6 +562,7 @@ pub(crate) async fn handle_verify_tee_finality_proof(
         "attestation_valid": attestation.is_ok(),
         "attestation_error": attestation.as_ref().err().map(|e| e.to_string()),
         "tcb_status": attestation.as_ref().ok().map(|v| v.tcb_status.clone()),
+        "hardware_custody": attestation.as_ref().ok().map(|v| v.custody.as_str()),
         "vendor": format!("{:?}", bundle.tee_attestation.vendor),
         "image_id": format!("0x{}", hex::encode(bundle.image_id)),
         "prover_digest": format!("0x{}", hex::encode(bundle.prover_digest)),

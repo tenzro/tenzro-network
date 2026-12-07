@@ -25,9 +25,11 @@
 //! - Binding the first device: the registered credential key must be the key
 //!   the identity DID derives from.
 //! - Binding another device, or unbinding one: a user-verified assertion from
-//!   a device already bound to the identity.
-//! - Moving a delegated machine: a user-verified assertion from a device bound
-//!   to the current controller.
+//!   a device already bound to the identity. The list is this node's own
+//!   record of a person's devices, and the assertion is a login factor for
+//!   changing it: no chain rule reads it as the person's signature.
+//! - Moving a delegated machine: the current controller's ML-DSA-65
+//!   signature over the challenge.
 //! - Moving a machine nobody delegated: a signature by the machine's own
 //!   registered key.
 
@@ -35,7 +37,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tenzro_device_key::signer::{PasskeyAuthorization, PasskeyController, verify_authorization};
+use tenzro_crypto::webauthn::{
+    WebAuthnAssertion, WebAuthnCeremonyType, WebAuthnRelyingParty,
+    verify_webauthn_assertion_require_uv,
+};
 use tenzro_storage::{CF_IDENTITIES, KvStore};
 use tenzro_types::device_binding::{
     BindingPolicy, BoundDevice, DeviceSession, WalletReadiness, custody_counts,
@@ -43,7 +48,7 @@ use tenzro_types::device_binding::{
 };
 
 use crate::node::TenzroNode;
-use crate::passkey_rpc::CustodyOperation;
+use crate::custody_rpc::CustodyOperation;
 use crate::rpc::JsonRpcError;
 
 /// A WebAuthn assertion (`navigator.credentials.get()`) from a bound device.
@@ -152,16 +157,22 @@ fn registration_client_data_hash(
 
 /// Verify a user-verified assertion from a device bound to `identity_did`
 /// over `challenge`, advance that device's signature counter, and return it.
+///
+/// The assertion is a login factor: it shows the person is present at a
+/// device this node already lists for them, and it gates changes to this
+/// node's own device list. It is not a signature of the person's account
+/// and nothing on chain accepts it.
 fn require_bound_device_assertion(
     node: &Arc<TenzroNode>,
     identity_did: &str,
     challenge: &[u8; 32],
     assertion: &DeviceAssertion,
 ) -> Result<BoundDevice, JsonRpcError> {
-    let authz = PasskeyAuthorization {
+    let authz = WebAuthnAssertion {
         authenticator_data: b64("authenticator_data_b64", &assertion.authenticator_data_b64)?,
         client_data_json: b64("client_data_json_b64", &assertion.client_data_json_b64)?,
         signature: b64("signature_b64", &assertion.signature_b64)?,
+        user_handle: None,
     };
     let store = storage(node)?;
     require_bound_device(
@@ -175,7 +186,7 @@ fn require_bound_device_assertion(
     )
 }
 
-/// The same check for the assertion an approval carries, whose fields are
+/// The same login-factor check for the assertion an approval carries, whose fields are
 /// base64url, against a device bound to the node's operator. The approval may
 /// come from an Android app the node lists ([`listed_app_origins`]), as the
 /// operator's phone app makes it, or from the relying party's own page. The
@@ -208,29 +219,26 @@ pub(crate) fn require_operator_assertion(
 /// The Android app origins the node's operator lists in
 /// `TENZRO_WEBAUTHN_RELATED_ORIGINS` (`android:apk-key-hash:<hash>`), the
 /// same entries passkey sign-in accepts; any other entry is left out.
-fn listed_app_origins(node: &TenzroNode) -> Vec<String> {
-    match node.webauthn_validator().map(|v| v.relying_party()) {
-        Some(tenzro_crypto::webauthn::WebAuthnRelyingParty::RegistrableDomain {
-            related_origins,
-            ..
-        }) => related_origins
-            .iter()
-            .filter(|origin| tenzro_crypto::webauthn::is_android_app_origin(origin))
-            .cloned()
-            .collect(),
-        _ => Vec::new(),
-    }
+fn listed_app_origins(_node: &TenzroNode) -> Vec<String> {
+    std::env::var("TENZRO_WEBAUTHN_RELATED_ORIGINS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|origin| tenzro_crypto::webauthn::is_android_app_origin(origin))
+        .map(str::to_string)
+        .collect()
 }
 
 /// The hex credential id and the signed parts of the assertion an approval
 /// carries.
 fn presented(
     assertion: &crate::conditions::Assertion,
-) -> Result<(String, PasskeyAuthorization), JsonRpcError> {
-    let authz = PasskeyAuthorization {
+) -> Result<(String, WebAuthnAssertion), JsonRpcError> {
+    let authz = WebAuthnAssertion {
         authenticator_data: b64url("authenticator_data", &assertion.authenticator_data)?,
         client_data_json: b64url("client_data_json", &assertion.client_data_json)?,
         signature: b64url("signature", &assertion.signature)?,
+        user_handle: None,
     };
     let credential_id = hex::encode(b64url("credential_id", &assertion.credential_id)?);
     Ok((credential_id, authz))
@@ -247,7 +255,7 @@ fn require_bound_device(
     identity_did: &str,
     challenge: &[u8; 32],
     credential_id: &str,
-    authz: &PasskeyAuthorization,
+    authz: &WebAuthnAssertion,
 ) -> Result<BoundDevice, JsonRpcError> {
     let key = device_key(identity_did, credential_id);
     let raw = store
@@ -260,13 +268,30 @@ fn require_bound_device(
         })?;
     let mut device: BoundDevice =
         serde_json::from_slice(&raw).map_err(|e| internal("decode device", e))?;
-    let controller = PasskeyController {
-        public_key_sec1: device.public_key_sec1.clone(),
+    let xy = device
+        .public_key_sec1
+        .get(1..)
+        .filter(|xy| xy.len() == 64)
+        .ok_or_else(|| refused("the bound device has no P-256 passkey key"))?;
+    let relying_party = WebAuthnRelyingParty::RegistrableDomain {
         rp_id: rp_id.to_string(),
-        app_origins: app_origins.to_vec(),
+        related_origins: app_origins.to_vec(),
     };
-    verify_authorization(&controller, challenge, authz)
-        .map_err(|e| refused(format!("device assertion refused: {e}")))?;
+    let expected = {
+        use base64::Engine;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(challenge)
+    };
+    verify_webauthn_assertion_require_uv(
+        authz,
+        xy,
+        &expected,
+        &relying_party,
+        WebAuthnCeremonyType::Get,
+    )
+    .map_err(|e| refused(format!("device assertion refused: {e}")))?;
+    if authz.authenticator_data.len() < 37 {
+        return Err(invalid("authenticatorData has no signature counter"));
+    }
     let counter: [u8; 4] = authz.authenticator_data[33..37]
         .try_into()
         .map_err(|_| invalid("authenticatorData has no signature counter"))?;
@@ -289,36 +314,11 @@ fn require_bound_device(
     Ok(device)
 }
 
-/// Whether `signature` over `digest` verifies under an identity's first
-/// registered key (Ed25519 or P-256).
-fn identity_key_signed(
-    public_keys: &[tenzro_identity::PublicKeyInfo],
-    digest: &[u8; 32],
-    signature: &[u8],
-) -> bool {
-    let Some(key) = public_keys.first() else {
-        return false;
-    };
-    match key.key_type.as_str() {
-        "Ed25519" => {
-            let (Ok(pk), Ok(sig)) = (
-                <[u8; 32]>::try_from(key.public_key.as_slice()),
-                <[u8; 64]>::try_from(signature),
-            ) else {
-                return false;
-            };
-            ed25519_dalek::VerifyingKey::from_bytes(&pk)
-                .map(|vk| {
-                    vk.verify_strict(digest, &ed25519_dalek::Signature::from_bytes(&sig))
-                        .is_ok()
-                })
-                .unwrap_or(false)
-        }
-        "P-256" => {
-            tenzro_device_key::signer::verify_p256_prehash(&key.public_key, digest, signature)
-        }
-        _ => false,
-    }
+/// Whether `signature` is the ML-DSA-65 signature of an identity's key
+/// `ml_dsa_key` over the custody challenge `digest`, under the account-owner
+/// context.
+fn identity_key_signed(ml_dsa_key: &[u8], digest: &[u8; 32], signature: &[u8]) -> bool {
+    tenzro_device_key::signer::verify_authorization(ml_dsa_key, digest, signature).is_ok()
 }
 
 /// Key prefix for a bound device, under `CF_IDENTITIES`.
@@ -482,7 +482,7 @@ pub(crate) async fn handle_bind_device(
 ) -> Result<Value, JsonRpcError> {
     use sha2::{Digest, Sha256};
 
-    let req: BindDeviceRequest = crate::passkey_rpc::parse_params(params)?;
+    let req: BindDeviceRequest = crate::custody_rpc::parse_params(params)?;
     if req.identity_did.trim().is_empty() {
         return Err(invalid("identity_did is required"));
     }
@@ -638,7 +638,7 @@ pub(crate) async fn handle_list_bound_devices(
     node: &Arc<TenzroNode>,
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
-    let req: ListBoundDevicesRequest = crate::passkey_rpc::parse_params(params)?;
+    let req: ListBoundDevicesRequest = crate::custody_rpc::parse_params(params)?;
     let devices = list_devices(node, &req.identity_did)?;
     let readiness = wallet_readiness(&devices, &req.identity_did, None);
 
@@ -687,7 +687,7 @@ pub(crate) async fn handle_revoke_bound_device(
     node: &Arc<TenzroNode>,
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
-    let req: RevokeBoundDeviceRequest = crate::passkey_rpc::parse_params(params)?;
+    let req: RevokeBoundDeviceRequest = crate::custody_rpc::parse_params(params)?;
     let challenge = consume_challenge(
         node,
         &req.challenge_id,
@@ -738,7 +738,7 @@ pub(crate) async fn handle_wallet_readiness(
     node: &Arc<TenzroNode>,
     params: Option<Value>,
 ) -> Result<Value, JsonRpcError> {
-    let req: WalletReadinessRequest = crate::passkey_rpc::parse_params(params)?;
+    let req: WalletReadinessRequest = crate::custody_rpc::parse_params(params)?;
     let devices = list_devices(node, &req.identity_did)?;
     let readiness = wallet_readiness(
         &devices,
@@ -788,10 +788,10 @@ pub struct TransferOwnershipRequest {
     /// `transfer_machine_ownership`, account = hex of the machine DID,
     /// target = hex of the new owner DID.
     pub challenge_id: String,
-    /// Controller transfer: an assertion over the challenge from a device
-    /// bound to the controller.
+    /// Controller transfer: the controller's ML-DSA-65 signature over the
+    /// challenge digest, hex.
     #[serde(default)]
-    pub authorization: Option<DeviceAssertion>,
+    pub controller_signature_hex: Option<String>,
     /// Hardware-root transfer: the machine's own registered key's signature
     /// over the challenge digest, hex.
     #[serde(default)]
@@ -820,7 +820,7 @@ pub(crate) async fn handle_transfer_machine_ownership(
         IdentityData, MachineAnchor, OwnershipTransfer, TransferAuthority,
     };
 
-    let req: TransferOwnershipRequest = crate::passkey_rpc::parse_params(params)?;
+    let req: TransferOwnershipRequest = crate::custody_rpc::parse_params(params)?;
     let registry = node.identity_registry().ok_or_else(|| JsonRpcError {
         code: -32000,
         message: "Identity registry not initialized".to_string(),
@@ -865,10 +865,23 @@ pub(crate) async fn handle_transfer_machine_ownership(
             let controller_did = req.controller_did.clone().ok_or_else(|| {
                 invalid("controller_did is required for a controller-authorised transfer")
             })?;
-            let assertion = req.authorization.as_ref().ok_or_else(|| {
-                refused("a controller-authorised transfer needs an assertion from the controller's device")
-            })?;
-            require_bound_device_assertion(node, &controller_did, &challenge, assertion)?;
+            let signature = req
+                .controller_signature_hex
+                .as_deref()
+                .map(|h| hex::decode(h.trim_start_matches("0x")))
+                .transpose()
+                .map_err(|e| invalid(format!("controller_signature_hex is not hex: {e}")))?
+                .ok_or_else(|| {
+                    refused("a controller-authorised transfer needs the controller's ML-DSA-65 signature")
+                })?;
+            let controller = registry
+                .resolve(&controller_did)
+                .map_err(|e| invalid(format!("cannot resolve {controller_did}: {e}")))?;
+            if !identity_key_signed(&controller.ml_dsa_key, &challenge, &signature) {
+                return Err(refused(
+                    "the signature does not verify under the controller's registered key",
+                ));
+            }
             TransferAuthority::Controller { controller_did }
         }
         "machine_key" => {
@@ -881,7 +894,7 @@ pub(crate) async fn handle_transfer_machine_ownership(
                 .ok_or_else(|| {
                     refused("a hardware-authorised transfer needs the machine's own signature")
                 })?;
-            if !identity_key_signed(&identity.public_keys, &challenge, &signature) {
+            if !identity_key_signed(&identity.ml_dsa_key, &challenge, &signature) {
                 return Err(refused(
                     "the machine signature does not verify under the machine's registered key",
                 ));
@@ -934,7 +947,9 @@ pub(crate) async fn handle_transfer_machine_ownership(
 mod tests {
     use super::*;
     use p256::ecdsa::SigningKey;
-    use tenzro_device_key::signer::{FLAG_UP, FLAG_UV};
+    /// Authenticator data flags: user present, user verified.
+    const FLAG_UP: u8 = 0x01;
+    const FLAG_UV: u8 = 0x04;
     use tenzro_types::device_binding::{
         Aaguid, AttestationEvidence, AttestationFormat, KeyProtection,
     };
@@ -1134,40 +1149,27 @@ mod tests {
         );
     }
 
-    fn machine(key_type: &str, public_key: Vec<u8>) -> Vec<tenzro_identity::PublicKeyInfo> {
-        vec![tenzro_identity::PublicKeyInfo {
-            key_id: "key-1".into(),
-            key_type: key_type.into(),
-            public_key,
-            purposes: vec![],
-        }]
-    }
-
     /// A hardware-root transfer is authorised by the machine's own key, not
     /// by knowing its (public) hardware root.
     #[test]
     fn only_the_machines_own_key_authorises_a_hardware_root_transfer() {
-        use ed25519_dalek::Signer;
+        use tenzro_crypto::account_signature::testing::TestAccountSigner;
+        use tenzro_crypto::account_signature::{AccountSigner as _, SignatureContext};
         let digest = [5u8; 32];
-        let sk = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]);
-        let m = machine("Ed25519", sk.verifying_key().to_bytes().to_vec());
-        let good = sk.sign(&digest).to_bytes();
-        assert!(identity_key_signed(&m, &digest, &good));
-        assert!(!identity_key_signed(&m, &[6u8; 32], &good));
-        let other = ed25519_dalek::SigningKey::from_bytes(&[4u8; 32])
-            .sign(&digest)
-            .to_bytes();
-        assert!(!identity_key_signed(&m, &digest, &other));
-        assert!(!identity_key_signed(
-            &machine("X25519", vec![0; 32]),
-            &digest,
-            &good
-        ));
-        assert!(!identity_key_signed(
-            &machine("Ed25519", vec![]),
-            &digest,
-            &good
-        ));
+        let machine_key = TestAccountSigner::new(3);
+        let key = machine_key.public_key().ml_dsa.clone();
+        let good = machine_key.sign_ml_dsa(SignatureContext::AccountOwner, &digest);
+        assert!(identity_key_signed(&key, &digest, &good));
+        assert!(!identity_key_signed(&key, &[6u8; 32], &good));
+        let other = TestAccountSigner::new(4).sign_ml_dsa(SignatureContext::AccountOwner, &digest);
+        assert!(!identity_key_signed(&key, &digest, &other));
+        // A signature under another context is not an authorization.
+        let wrong_context = machine_key.sign_ml_dsa(SignatureContext::Transaction, &digest);
+        assert!(!identity_key_signed(&key, &digest, &wrong_context));
+        // The machine's P-256 key authorises nothing.
+        let p256 = machine_key.sign_external(&digest).unwrap();
+        assert!(!identity_key_signed(machine_key.external_public_key(), &digest, &p256));
+        assert!(!identity_key_signed(&[], &digest, &good));
     }
 
     #[test]
@@ -1216,7 +1218,7 @@ mod tests {
 
     #[test]
     fn a_missing_params_value_is_an_invalid_params_error_not_a_panic() {
-        let e = crate::passkey_rpc::parse_params::<ListBoundDevicesRequest>(None).unwrap_err();
+        let e = crate::custody_rpc::parse_params::<ListBoundDevicesRequest>(None).unwrap_err();
         assert_eq!(e.code, -32602);
     }
 
@@ -1356,7 +1358,7 @@ mod tests {
         ] {
             let refused = checked_listing(&store, &listed, &CHALLENGE, &from_app).unwrap_err();
             assert!(
-                refused.message.contains("another origin"),
+                refused.message.contains("origin"),
                 "{}",
                 refused.message
             );
